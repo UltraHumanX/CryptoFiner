@@ -1,0 +1,156 @@
+"""MapUV sampling for the full-resolution affine drag preview."""
+import math
+
+import bpy
+import gpu
+import numpy as np
+
+from . import ops
+
+
+def transform(g):
+    angle = math.radians(g.image_rotation)
+    k = 100.0 / g.image_scale
+    a, b = math.cos(angle) * k, math.sin(angle) * k
+    x, y = 0.5 + g.image_x / 100, 0.5 + g.image_y / 100
+    return a, b, 0.5-a*x-b*y, 0.5+b*x-a*y
+
+
+def configure(info):
+    info.sampler(3, "FLOAT_2D", "fillUV")
+    info.sampler(4, "FLOAT_2D", "fillImage")
+    info.sampler(6, "FLOAT_2D", "fillKernel")
+    info.push_constant("FLOAT", "fillHalf")
+    info.push_constant("FLOAT", "fillByte")
+    info.push_constant("FLOAT", "acesCG")
+
+
+SOURCE = """
+float fillQuantize(float x) {
+    if (fillHalf == 0.) return x;
+    // AUTO stores the UV result and intermediate colors at half precision.
+    if (abs(x) < 0.00006103515625) {
+        return sign(x)*floor(abs(x)*16777216.)/16777216.;
+    }
+    return uintBitsToFloat(floatBitsToUint(x) & 0xffffe000u);
+}
+vec4 fillQuantize4(vec4 p) {
+    return vec4(fillQuantize(p.r), fillQuantize(p.g),
+                fillQuantize(p.b), fillQuantize(p.a));
+}
+vec4 fillTexel(ivec2 p) {
+    if (any(lessThan(p,ivec2(0))) ||
+        any(greaterThanEqual(p,textureSize(fillImage,0)))) return vec4(0.);
+    vec4 value = texelFetch(fillImage,p,0);
+    // Read byte sRGB exactly. Display textures can have a second rounding
+    // in a non-Rec709 working space, particularly visible in dark colors.
+    if (fillByte != 0.) {
+        vec3 rgb = value.rgb;
+        if (fillByte==1.) rgb = mix(rgb/12.92,pow((rgb+.055)/1.055,vec3(2.4)),step(vec3(.04045),rgb));
+        if (acesCG>0.) rgb = mat3(.61309737,.07019365,.02061560,
+                                  .33952257,.91635388,.10956997,
+                                  .04737889,.01345195,.86981446)*rgb;
+        value.rgb = rgb*value.a;
+    }
+    value = fillQuantize4(value);
+    return value;
+}
+vec4 sampleFill(ivec2 texel, vec4 transform) {
+    vec3 v = texelFetch(fillUV,texel,0).xyz;
+    vec2 coord = vec2(fillQuantize(dot(v.xy,transform.xy)+transform.z),
+                      fillQuantize(dot(v.xy,vec2(-transform.y,transform.x))+transform.w));
+    vec2 pos = coord*vec2(textureSize(fillImage,0))-.5;
+    // Bilinear sampler with transparent extension on both axes.
+    if (any(lessThanEqual(pos,vec2(-1.))) ||
+        any(greaterThanEqual(pos,vec2(textureSize(fillImage,0))))) return vec4(0.);
+    ivec2 i = ivec2(floor(pos));
+    // MapUV uses native filtering. Some GPUs round the four combined
+    // weights even when both axis fractions are exact. Sample one basis
+    // vector per corner to recover this device's actual bilinear weights.
+    vec2 f = fract(pos);
+    vec4 a = fillTexel(i), b = fillTexel(i+ivec2(1,0));
+    vec4 c = fillTexel(i+ivec2(0,1)), d = fillTexel(i+ivec2(1,1));
+    vec4 p;
+    if (fillHalf != 0.) {
+        vec4 t = textureLod(fillKernel,(f+.5)*.5,0.);
+        p = a*t.x + b*t.y + c*t.z + d*t.w;
+    } else {
+        p = mix(mix(a,b,f.x),mix(c,d,f.x),f.y);
+    }
+    p = fillQuantize4(p*fillQuantize(v.z));
+    if (p.a == 0.) return vec4(0.);
+    // The compositor unpremultiplies after MapUV and then converts to sRGB.
+    vec3 linear = vec3(fillQuantize(p.r/p.a),fillQuantize(p.g/p.a),fillQuantize(p.b/p.a));
+    // Blender 5.3 Color.from_scene_linear_to_rec709_linear basis in ACEScg.
+    if (acesCG>0.) linear = mat3(1.70505095,-.13025630,-.02400335,
+                                -.62179118,1.14080465,-.12896927,
+                                -.08325812,-.01054782,1.15297246)*linear;
+    vec3 magnitude = abs(linear);
+    vec3 color = sign(linear)*mix(magnitude*12.92,
+                                1.055*pow(magnitude,vec3(1./2.4))-.055,
+                                step(vec3(.0031308), magnitude));
+    return fillQuantize4(vec4(color,p.a));
+}
+"""
+
+
+def prepare(state, g):
+    """Keep only the ROI UVs and static source texture for this drag."""
+    uv, valid = ops.uv_pass, getattr(ops, "uv_valid", None)
+    image = g.image
+    width, height = state["size"]
+    if uv is None or uv.shape != (height, width, 2) or valid is None or valid.shape != (height, width):
+        return False
+    if (image is None or image.source not in {"FILE", "GENERATED"}
+            or image.type not in {"IMAGE", "UV_TEST"} or image.is_multiview
+            or bpy.data.colorspace.working_space not in {"Linear Rec.709","ACEScg"}):
+        return False
+    # GPU image textures convert byte sRGB to linear as sampled. Float image
+    # buffers are already premultiplied in Blender's working color space.
+    space = image.colorspace_settings.name
+    if (space not in {"sRGB", "Linear Rec.709"}
+            or image.is_float and space != "Linear Rec.709"
+            or image.alpha_mode == "CHANNEL_PACKED"):
+        return False
+    iw, ih = image.size
+    h, w = state["weight"].shape
+    if (not iw or not ih or image.channels != 4
+            or state["weight"].size*52 + iw*ih*16 > 192*1024**2):
+        return False
+    x, y = state["offset"]
+    roi = np.empty((h, w, 4), np.float32)
+    roi[..., :2] = uv[y:y+h, x:x+w]
+    roi[..., 2] = valid[y:y+h, x:x+w]
+    roi[..., 3] = 0.
+    if not np.isfinite(roi).all():
+        return False
+    state["fill_source"] = image
+    state["fill_byte"] = 0 if image.is_float else (1 if space=="sRGB" else 2)
+    state["fill_uv_data"] = roi
+    return True
+
+
+def bind(shader, state):
+    if "fill_uv_tex" not in state:
+        basis = gpu.types.Buffer("FLOAT",16,np.eye(4,dtype=np.float32).ravel())
+        kernel = gpu.types.GPUTexture((2,2),format="RGBA16F",data=basis)
+        kernel.filter_mode(True)
+        state["fill_kernel"] = kernel
+        data = state.pop("fill_uv_data")
+        h, w = data.shape[:2]
+        buffer = gpu.types.Buffer("FLOAT",data.size,data.ravel())
+        state["fill_uv_tex"] = gpu.types.GPUTexture((w,h),format="RGBA32F",data=buffer)
+        src = state.pop("fill_source")
+        if state["fill_byte"]:
+            pixels = np.empty(len(src.pixels),np.float32)
+            src.pixels.foreach_get(pixels)
+            buf = gpu.types.Buffer("FLOAT",pixels.size,pixels)
+            state["fill_image_tex"] = gpu.types.GPUTexture(tuple(src.size),format="RGBA8",data=buf)
+        else:
+            state["fill_image_tex"] = gpu.texture.from_image(src)
+    shader.uniform_float("acesCG",float(bpy.data.colorspace.working_space=="ACEScg"))
+    shader.uniform_float("fillByte", float(state["fill_byte"]))
+    shader.uniform_float("fillHalf", float(state["half_coords"]))
+    shader.uniform_sampler("fillUV", state["fill_uv_tex"])
+    shader.uniform_sampler("fillImage", state["fill_image_tex"])
+    shader.uniform_sampler("fillKernel", state["fill_kernel"])
