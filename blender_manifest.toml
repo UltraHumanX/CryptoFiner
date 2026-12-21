@@ -1,0 +1,14 @@
+schema_version = "1.0.0"
+
+id = "crypto_color_bridge"
+version = "0.4.1"
+name = "CryptoFiner"
+tagline = "Colour by Cryptomatte masks in Blender or Photoshop"
+maintainer = "UltraHumanX"
+type = "add-on"
+blender_version_min = "5.3.0"
+license = ["SPDX:GPL-3.0-or-later"]
+tags = ["Render", "Compositing"]
+
+[permissions]
+files = "Saves the render, masks and PSD; runs a script in Photoshop"
