@@ -1,0 +1,139 @@
+"""Run with the same private scene arguments as blender_rapid_tabs.py."""
+import sys
+from pathlib import Path
+sys.path.insert(0,str(Path(__file__).parent))
+import blender_rapid_tabs as f
+
+p,g,ctx=f.p,f.g,f.ctx
+key=("wipe",)
+flex=p._flex
+sizes=[]
+centers=[]
+def measure(c,k,*args,**kwargs):
+    rect=flex(c,k,*args,**kwargs)
+    if k==key:
+        sizes.append(tuple(v/c.u for v in rect))
+        centers.append(rect[1]+rect[3]/2)
+    return rect
+p._flex=measure
+
+def exercise():
+    f.bpy.ops.render.render()
+    f.area.spaces.active.image=f.bpy.data.images["Render Result"]
+    deadline=f.time.perf_counter()+45
+    while not f.ops.read_count or f.grade.busy():
+        assert f.time.perf_counter()<deadline
+        yield .025
+    yield .45
+    f.click(("compare",))
+    yield .5
+    assert p.ui.wipe==.5
+    rest=sizes[-1][2]
+    x,_=f.hit(key)
+    y=round(centers[-1])
+    u=p.ui.overlay_scale
+    for sign in (-1,1):
+        extra=round(x+sign*(rest/2+5)*u)
+        assert p._find(extra,y)[0]==key,(extra,y,[hit for hit in p.ui.hits if hit[0]==key])
+        assert p._find(round(x+sign*(rest/2+7)*u),y)[0]!=key
+        assert p._find(extra,y+round(40*u))[0]!=key
+    g.invoke(None,ctx,f.event(extra,y))
+    assert p.ui.press==key and p.ui.wipe==.5
+    g.exit(None,ctx,True)
+    yield .6
+    # Compare identical image-space distances at three actual editor zooms.
+    f.result["reach"]=[]
+    for ratio in (.5,2.,1.):
+        # Even the editor corner can fall within the projected radius.
+        g.test_select(None,ctx,(3,-1))
+        assert f.bpy.ops.image.view_zoom_ratio(ratio=ratio)=={"FINISHED"}
+        yield .45
+        x,y=f.hit(key)
+        center=centers[-1]
+        y+=80
+        p.ui.keep_hover=f.time.perf_counter()+1.4
+        reach=p.ui.wipe_zone[2]/2
+        f.result["reach"].append(reach)
+        assert abs(reach-1200*ratio)<1,(ratio,reach)
+        assert abs(sizes[-1][2]-rest)<.05
+        for distance,low,high in ((1220,-2,2),(1040,2,7),(618,35,45),(32,76,84)):
+            near=x-round(distance*ratio)
+            g.test_select(None,ctx,(near,y))
+            assert p.ui.hover!=key and p._find(near,y)[0]!=key
+            yield .18
+            assert low<centers[-1]-center<high,(ratio,distance,centers[-1]-center)
+            assert p.ui.wipe==.5
+    x+=5
+    f.result["early_follow"]=True
+    p._act(ctx,("compare_magnet",))
+    yield .5
+    assert abs(p.ui.wipe_zone[2]-26*p.ui.overlay_scale)<.01 and abs(centers[-1]-center)<1
+    p.ui.keep_hover=f.time.perf_counter()+1.2
+    g.test_select(None,ctx,(x,y))
+    assert p.ui.hover==key
+    yield .18
+    assert abs(centers[-1]-y)<2. and p.ui.wipe==.5,centers[-5:]
+    y-=120
+    g.test_select(None,ctx,(x,y))
+    yield .18
+    assert abs(centers[-1]-y)<2.,centers[-5:]
+    hover=sizes[-1][2]
+    assert hover>rest+2,(rest,hover)
+    g.invoke(None,ctx,f.event(x,y))
+    g.modal(None,ctx,f.event(x,y),set())
+    assert abs(p.ui.wipe-.5)<1e-8
+    yield .2
+    grab=sizes[-1][2]
+    assert grab>hover+1,(grab,hover)
+    x0,_,x1,_=p._frame_on_screen(ctx)
+    for sign in (-1,1):
+        edge=x0 if sign<0 else x1
+        g.modal(None,ctx,f.event(round(edge+sign*90),y+60),set())
+        yield .23
+        assert p.ui.wipe==float(sign>0)
+        assert abs(centers[-1]-(y+60))<1.
+        assert sizes[-1][2]>grab+2 and p.ui.gesture.pull_x*sign>0
+    g.modal(None,ctx,f.event(x+36,y),set())
+    target=.5+36/(x1-x0)
+    assert abs(p.ui.wipe-target)<1e-8
+    g.exit(None,ctx,False)
+    assert p.ui.anim.bubbles[key].moving
+    g.test_select(None,ctx,(3,3))
+    yield .65
+    assert abs(sizes[-1][2]-rest)<.05
+    assert abs(centers[-1]-center)<.05
+    x,y=f.hit(key)
+    g.invoke(None,ctx,f.event(x,y))
+    g.modal(None,ctx,f.event(x-45,y),set())
+    g.exit(None,ctx,True)
+    assert abs(p.ui.wipe-target)<1e-8
+    p._act(ctx,("compare_magnet",))
+    yield .2
+    assert p.ui.wipe_zone
+    layer=f.settings.layers.add()
+    layer.paint="IMAGE"
+    layer.enabled=True
+    layer.image=f.bpy.data.images.new("UV drag probe",width=16,height=16)
+    layer.image_scale=100
+    path=("picture",f"layer:{len(f.settings.layers)-1}")
+    p.ui.open["gradients"]=True
+    p._inspect(f.settings,path)
+    f.area.tag_redraw()
+    yield .7
+    x,y=f.hit(key)
+    point=(x-100,y+90)
+    p.ui.keep_hover=f.time.perf_counter()+1.
+    g.test_select(None,ctx,point)
+    assert p.ui.hover==("uvdrag",)+path,p.ui.hover
+    yield .25
+    assert abs(centers[-1]-point[1])<5
+    before=(layer.image_x,layer.image_y)
+    g.invoke(None,ctx,f.event(*point))
+    g.modal(None,ctx,f.event(x-60,y-70),set())
+    yield .25
+    assert p.ui.press==("uvdrag",)+path and (layer.image_x,layer.image_y)!=before
+    assert abs(centers[-1]-(y-70))<5 and p.ui.wipe==target
+    g.exit(None,ctx,False)
+    f.result["uv_drag"]=True
+    f.result.update(ok=True,rest=rest,hover=hover,grab=grab,samples=len(sizes))
+f.steps=exercise()

@@ -1,0 +1,297 @@
+"""M01 pixel regressions, executed by Blender with --background --factory-startup."""
+import importlib
+from pathlib import Path
+import sys
+import tempfile
+
+import bpy
+import numpy as np
+
+root = Path(__file__).resolve().parents[2]
+sys.path.insert(0, str(root.parent))
+addon = importlib.import_module(root.name)
+grade = addon.grade
+addon.register()
+scene = bpy.context.scene
+bpy.ops.object.select_all(action='SELECT')
+bpy.ops.object.delete(use_global=False)
+scene.render.engine = 'CYCLES'
+scene.cycles.samples = 1
+scene.cycles.use_denoising = False
+scene.render.resolution_x = 96
+scene.render.resolution_y = 32
+scene.render.resolution_percentage = 100
+scene.render.threads_mode = 'FIXED'
+scene.render.threads = 4
+scene.world.color = (0, 0, 0)
+bpy.ops.object.camera_add(location=(0, 0, 5))
+scene.camera = bpy.context.object
+scene.camera.data.type = 'ORTHO'
+scene.camera.data.ortho_scale = 6
+colors = np.array([[.25, .20, .15], [.60, .12, .02], [.22, .22, .22]])
+for i, color in enumerate(colors):
+    bpy.ops.mesh.primitive_plane_add(size=2, location=(2*(i-1), 0, 0))
+    obj = bpy.context.object
+    obj.name = f'patch{i}'
+    mat = bpy.data.materials.new(obj.name)
+    mat.use_nodes = True
+    nodes = mat.node_tree.nodes
+    nodes.clear()
+    emission = nodes.new('ShaderNodeEmission')
+    emission.inputs['Color'].default_value = (*color, 1)
+    mat.node_tree.links.new(emission.outputs[0], nodes.new('ShaderNodeOutputMaterial').inputs[0])
+    obj.data.materials.append(mat)
+scene.view_layers[0].use_pass_cryptomatte_object = True
+scene.view_settings.view_transform = 'Standard'
+settings = scene.crypto_color
+settings.layer = 'CryptoObject'
+grade.enter(scene)
+scene.render.compositor_device = 'GPU' if '--gpu' in sys.argv else 'CPU'
+item = settings.items.add()
+item.name = 'patch0'
+item.typical = colors[0]
+grade.rebuild(scene)
+
+
+def pixels(tmp, label):
+    bpy.ops.render.render()
+    path = str(Path(tmp) / (label + '.png'))
+    addon.ops._save_render(bpy.data.images['Render Result'], scene, path, 'PNG16')
+    img = bpy.data.images.load(path, check_existing=False)
+    try:
+        data = np.empty(len(img.pixels), np.float32)
+        img.pixels.foreach_get(data)
+        return data.reshape(32, 96, 4)
+    finally:
+        bpy.data.images.remove(img)
+
+
+def centers(p):
+    return p[16, [16, 48, 80], :3]
+
+
+def delta(a, b):
+    return float(np.max(np.abs(a-b)))
+
+
+with tempfile.TemporaryDirectory() as tmp:
+    base = pixels(tmp, 'base')
+    np.testing.assert_allclose(centers(base), colors, atol=3e-5)
+    print('BASE', centers(base), flush=True)
+    settings.vignette = -60
+    settings.vignette_size = 30
+    hard_soft = (10, 90)
+    frames = []
+    yy, xx = np.indices(base.shape[:2])
+    edge = 2*np.hypot((xx+.5)/96-.5, (yy+.5)/32-.5)
+    for softness in hard_soft:
+        settings.vignette_soft = softness
+        result = pixels(tmp, f'feather{softness}')
+        t = np.clip((edge-.30)/(.01*softness), 0, 1)
+        expected = base[:, :, :3]*(1-.6*(t*t*(3-2*t)))[:, :, None]
+        # Avoid noisy geometry seams between the three patches.
+        np.testing.assert_allclose(result[16, [16,48,80], :3],
+                                   expected[16, [16,48,80]], atol=2e-2)
+        frames.append(result)
+    print('FEATHER', delta(*frames), flush=True)
+    assert delta(*frames) > .1
+    settings.vignette = 0
+    # Legacy values are preserved but never update the graph. Old look and recipe
+    # fields are accepted without being emitted in newly saved presets.
+    settings.g_vibrance = 80
+    item.vibrance = -80
+    assert 'g_vibrance' not in addon.presets._look_values(settings)
+    assert 'vibrance' not in addon.presets._recipe_values(item)
+    for kind, values in (("LOOK", {"g_vibrance": -20, "g_exposure": .5}),
+                         ("RECIPE", {"vibrance": 20, "exposure": .25})):
+        path = str(Path(tmp) / (kind + '.json'))
+        addon.presets._write(path, values)
+        original = addon.presets.path_of
+        addon.presets.path_of = lambda *_: path
+        try:
+            assert bpy.ops.crypto_color.apply_preset(kind=kind, name='legacy') == {'FINISHED'}
+        finally:
+            addon.presets.path_of = original
+    assert settings.g_vibrance == 80 and item.vibrance == -80
+    assert settings.g_exposure == .5 and item.exposure == .25
+    settings.g_exposure = item.exposure = 0
+    assert delta(base, pixels(tmp, 'legacy_values')) < 4e-5
+
+    # Simulate the old connected global/object compositor chain and reload
+    # the project to exercise the actual load handler migration.
+    tree = grade.tree_of(scene)
+    hue = tree.nodes[grade.PREFIX + 'Hue'].outputs[0]
+    vignette = tree.nodes[grade.PREFIX + 'Vignette'].inputs['Image']
+    previous = hue
+    for name in ('Vibrance', 'Vibrance 0'):
+        old = tree.nodes.new('CompositorNodeExposure')
+        old.name = grade.PREFIX + name
+        old.inputs['Exposure'].default_value = .5
+        tree.links.new(previous, old.inputs['Image'])
+        previous = old.outputs[0]
+    tree.links.new(previous, vignette)
+    assert delta(base, pixels(tmp, 'legacy_connected')) > .05
+    old_file = str(Path(tmp) / 'legacy.blend')
+    bpy.ops.wm.save_as_mainfile(filepath=old_file)
+    bpy.ops.wm.open_mainfile(filepath=old_file)
+    scene = bpy.context.scene
+    settings = scene.crypto_color
+    item = settings.items['patch0']
+    assert settings.g_vibrance == 80 and item.vibrance == -80
+    assert not any(n.name.startswith(grade.PREFIX + 'Vibrance') for n in grade.tree_of(scene).nodes)
+    assert delta(base, pixels(tmp, 'legacy_migrated')) < 4e-5
+    print('LEGACY VIBRANCE BYPASS PASS', flush=True)
+    controls = {
+        'g_exposure': 0.5, 'g_contrast': 35, 'g_brightness': 35,
+        'g_gamma': 1.4, 'g_offset': .06, 'g_highlights': 35,
+        'g_shadows': 35, 'g_whites': 35, 'g_blacks': 35,
+        'g_temperature': 40, 'g_tint': 40, 'g_hue': .15,
+        'g_saturation': .4, 'level_black': 12, 'level_white': 85,
+        'level_middle': 1.4, 'grain': 40, 'vignette': -50,
+    }
+    controls_local = {'exposure': .5, 'highlights': 35, 'shadows': 35,
+                      'hue': .15, 'saturation': .4, 'contrast': 35,
+                      'temperature': 40, 'tint': 40}
+    for owner, values in ((settings, controls), (item, controls_local)):
+        for key, value in values.items():
+            default = owner.bl_rna.properties[key].default
+            setattr(owner, key, value)
+            result = pixels(tmp, key)
+            change = delta(base, result)
+            print('CONTROL', key, change, centers(result), flush=True)
+            assert change > 1e-4, key
+            setattr(owner, key, default)
+            restored = pixels(tmp, key+'_neutral')
+            assert delta(base, restored) < 4e-5, key
+    # Local Feather changes the width of the masked adjustment boundary.
+    item.exposure = .5
+    item.feather = 0
+    sharp = pixels(tmp, 'mask_sharp')
+    item.feather = 10
+    blurred = pixels(tmp, 'mask_blurred')
+    print('MASK FEATHER', delta(sharp, blurred), flush=True)
+    assert delta(sharp, blurred) > 1e-3
+    item.exposure = 0
+    item.feather = item.bl_rna.properties['feather'].default
+    settings.glare = True
+    settings.glare_threshold = .05
+    settings.glare_strength = 0
+    no_glare = pixels(tmp, 'no_glare')
+    np.testing.assert_allclose(no_glare, base, atol=4e-5)
+    settings.glare_strength = 70
+    glow = pixels(tmp, 'glare')
+    print('GLARE STRENGTH', delta(no_glare, glow), flush=True)
+    assert delta(no_glare, glow) > 1e-3
+    for key, value in (('glare_threshold', .5), ('glare_size', 0), ('glare_saturation', 0),
+                       ('glare_tint', (.5, .8, 1.))):
+        previous = getattr(settings, key)
+        if key == 'glare_tint':
+            previous = tuple(previous)
+        setattr(settings, key, value)
+        changed = pixels(tmp, key)
+        print('GLARE', key, delta(glow, changed), flush=True)
+        assert delta(glow, changed) > 1e-4, key
+        setattr(settings, key, previous)
+    settings.glare = False
+    settings.g_exposure = .5
+    settings.vignette = -60
+    addon.panel._reset(scene, settings, ('g_exposure', 'vignette', 'vignette_size', 'vignette_soft'))
+    assert delta(base, pixels(tmp, 'reset')) < 4e-5
+    print('RESET PASS', flush=True)
+
+    # The export helper chooses Viewer when Blender provides it, Render Result
+    # otherwise. Verify its saved pixels against the committed render result.
+    settings.g_exposure = .5
+    result = pixels(tmp, 'preview_reference')
+    preview = addon.ops.graded_image()
+    print('PREVIEW SOURCE', preview.name, preview.type, preview.has_data, flush=True)
+    preview_path = str(Path(tmp) / 'preview_export.png')
+    addon.ops._save_render(preview, scene, preview_path, 'PNG16')
+    preview_file = bpy.data.images.load(preview_path, check_existing=False)
+    try:
+        data = np.empty(len(preview_file.pixels), np.float32)
+        preview_file.pixels.foreach_get(data)
+        np.testing.assert_allclose(data.reshape(result.shape), result, atol=4e-5)
+    finally:
+        bpy.data.images.remove(preview_file)
+    settings.g_exposure = 0
+    # Direct property edits use Blender's global undo stack. Push the exact
+    # state before and after the edit, as the panel's scheduled undo callback does.
+    bpy.context.preferences.edit.use_global_undo = True
+    bpy.ops.ed.undo_push(message='M01 neutral')
+    settings.g_exposure = .5
+    bpy.ops.ed.undo_push(message='M01 exposure')
+    assert bpy.ops.ed.undo.poll()
+    bpy.ops.ed.undo()
+    scene = bpy.context.scene
+    settings = scene.crypto_color
+    assert settings.g_exposure == 0
+    np.testing.assert_allclose(pixels(tmp, 'undo'), base, atol=4e-5)
+    assert bpy.ops.ed.redo.poll()
+    bpy.ops.ed.redo()
+    scene = bpy.context.scene
+    settings = scene.crypto_color
+    assert settings.g_exposure == .5
+    np.testing.assert_allclose(pixels(tmp, 'redo'), result, atol=4e-5)
+    settings.g_exposure = 0
+    print('UNDO/REDO PASS', flush=True)
+    # Transparent antialiased boundary: changing straight color must preserve
+    # alpha and yield the same graded color as the opaque interior.
+    scene.render.film_transparent = True
+    scene.cycles.samples = 32
+    patch = bpy.data.objects['patch0']
+    patch.scale.x = .86
+    transparent = pixels(tmp, 'transparent')
+    settings.g_exposure = .5
+    transparent_graded = pixels(tmp, 'transparent_graded')
+    np.testing.assert_allclose(transparent_graded[:, :, 3], transparent[:, :, 3], atol=4e-5)
+    partial = (transparent[:, :32, 3] > .1) & (transparent[:, :32, 3] < .9)
+    assert np.any(partial)
+    # PNG reload exposes premultiplied RGB, so compare partial-coverage
+    # samples to analytic straight color after dividing by coverage.
+    expected = transparent[:, :32, :3][partial] / transparent[:, :32, 3][partial, None] * 2**.5
+    actual = transparent_graded[:, :32, :3][partial] / transparent_graded[:, :32, 3][partial, None]
+    print('ALPHA', partial.sum(), 'partial pixels', actual[:4], flush=True)
+    np.testing.assert_allclose(actual, expected, atol=.003)
+    settings.g_exposure = 0
+    patch.scale.x = 1
+    scene.render.film_transparent = False
+    scene.cycles.samples = 1
+    # Nonseparable blend modes use Photoshop's luminosity and saturation, with
+    # chroma scaled to fit the gamut. Inputs here are display-space RGB.
+    tree = grade.tree_of(scene)
+    output = next(n for n in tree.nodes if n.bl_idname == 'NodeGroupOutput')
+    weights = np.array([.3, .59, .11])
+    def nonseparable(kind, base_rgb, top_rgb):
+        hue = top_rgb if kind == 'HUE' else base_rgb
+        sat = np.ptp(base_rgb if kind == 'HUE' else top_rgb)
+        spread = np.ptp(hue)
+        chroma = (hue-hue.min()) * sat/spread if spread > 0 else np.zeros(3)
+        lum = base_rgb @ weights
+        value = chroma - chroma @ weights + lum
+        low, high = value.min(), value.max()
+        if low < 0:
+            value = lum + (value-lum)*lum/(lum-low)
+        if high > 1:
+            value = lum + (value-lum)*(1-lum)/(high-lum)
+        return value
+
+    for kind in ('HUE', 'SATURATION'):
+        for j, (a, b) in enumerate(((colors[0], colors[1]), (colors[1], colors[0]),
+                                     (colors[2], colors[1]), (colors[1], colors[2]),
+                                     (np.array([.9,.9,.1]), np.array([0.,0.,1.])))):
+            x, y = [tree.nodes.new('CompositorNodeRGB') for _ in range(2)]
+            x.outputs[0].default_value = (*a, 1)
+            y.outputs[0].default_value = (*b, 1)
+            blend = grade._blend(tree, kind, x.outputs[0], y.outputs[0])
+            tree.links.new(blend, output.inputs[0])
+            # Raw view stores display values in PNG, whose image loader decodes
+            # to linear. Undo that decode here to compare the blend in its space.
+            measured = centers(pixels(tmp, f'{kind}{j}'))[0]
+            measured = np.where(measured <= .0031308, 12.92*measured, 1.055*measured**(1/2.4)-.055)
+            expected = nonseparable(kind, a, b)
+            print('BLEND', kind, j, measured, expected, flush=True)
+            np.testing.assert_allclose(measured, expected, atol=4e-5)
+
+addon.unregister()
+print('M01 GRADE PASS', scene.render.compositor_device, flush=True)

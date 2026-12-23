@@ -1,0 +1,82 @@
+name: Paired Blender builds
+on:
+  workflow_dispatch:
+
+permissions:
+  contents: read
+concurrency:
+  group: paired-${{ github.ref }}
+  cancel-in-progress: true
+env:
+  PYTHONUTF8: '1'
+  PYTHONDONTWRITEBYTECODE: '1'
+
+jobs:
+  native:
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - os: windows-2025
+            target: x86_64-pc-windows-gnu
+          - os: macos-15
+            target: aarch64-apple-darwin
+    runs-on: ${{ matrix.os }}
+    timeout-minutes: 30
+    steps:
+      - uses: actions/checkout@v7
+        with:
+          persist-credentials: false
+          fetch-depth: 0
+      - uses: actions/setup-python@v6
+        with:
+          python-version: '3.13'
+      - run: python -m pip install numpy==2.3.5
+      - run: rustup toolchain install 1.100.1-${{ matrix.target }} --profile minimal --component llvm-tools-preview
+      - run: rustup override set 1.100.1-${{ matrix.target }}
+      - run: python -B tools/build_candidate.py
+      - uses: actions/upload-artifact@v6
+        with:
+          name: native-${{ matrix.target }}
+          if-no-files-found: error
+          path: |
+            dist/CryptoFiner-*.zip
+            dist/CryptoFiner-*.json
+
+  pair:
+    needs: native
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    steps:
+      - uses: actions/checkout@v7
+        with:
+          persist-credentials: false
+      - uses: actions/setup-python@v6
+        with:
+          python-version: '3.13'
+      - uses: actions/download-artifact@v8
+        with:
+          pattern: native-*
+          merge-multiple: true
+          path: dist/pair
+      - run: python -B tools/release_pair.py dist/pair
+      - run: python -B tests/test_catalog.py dist/pair/*-Windows-x64.zip dist/pair/*-macOS-arm64.zip
+      - run: python -B -m unittest discover -s tests -p 'test_release*.py'
+      - run: python -B tests/test_updates.py
+      - name: Review handoff
+        shell: bash
+        run: |
+          {
+            echo "## Test both ZIPs from $GITHUB_SHA"
+            echo "Run $GITHUB_RUN_ID · Verify Vulkan on Windows and Metal on Apple Silicon."
+            echo '~~~json'
+            cat dist/pair/manifest.json
+            echo '~~~'
+            cat dist/pair/notes.md
+          } >> "$GITHUB_STEP_SUMMARY"
+      - uses: actions/upload-artifact@v6
+        with:
+          name: pair-${{ github.sha }}
+          path: dist/pair/
+          if-no-files-found: error
+          overwrite: true
