@@ -58,3 +58,15 @@ $report = Join-Path $env:TEMP 'cryptofiner-startup.json'
 ```
 
 Use the test scripts' arguments and fixtures for additional checks. GPU preview behavior requires a Blender session with the relevant graphics backend. Record the Blender version, operating system, GPU and exact ZIP tested.
+
+## Automated Windows comparison
+
+Run from the checkout with Blender 5.3's Python and NumPy, an interactive Windows desktop and OptiX on an RTX 5080. Supply a packed test scene with the existing Blender test layout, the robo-eyes material and its 6622 × 3157 texture. The runner creates disposable profiles and a scene copy beside the fixture. It needs a GNU Rust toolchain with rust-lld and rust-objcopy, plus a matching MSVC target sysroot, bin/link.exe and the MSVC and Windows SDK libraries in lib.
+
+```powershell
+& $python -B tools/run_regression.py --scene $scene --rust $gnuToolchain --msvc $msvcRoot
+```
+
+By default the freshly built GNU DLL is the reference. Use `--baseline $trustedWindowsZip` for a packaged reference including its Python code. Use `--cases drag pixels uv layers` for a subset. Native checks and Python suites still run. The console prints the report directory and verdict. Read `summary.txt` first, then the named errors. Run `tools/regression_summary.py` with the report directory to recompute the verdict offline.
+
+FAIL returns a nonzero exit code. REVIEW flags timing or telemetry concerns for inspection. Timing runs avoid GPU readback during movement. Separate pixel runs compare exact frame hashes and decoded PNG pixels. VRAM covers the entire GPU. Screenshots are local diagnostic evidence and may contain private content.

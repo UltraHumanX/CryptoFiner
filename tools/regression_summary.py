@@ -1,0 +1,209 @@
+"""Summarize a finished run offline. No Blender startup or GPU readback."""
+
+import json
+import statistics
+import sys
+from pathlib import Path
+
+
+def load(path):
+    return json.loads(path.read_text(encoding="utf8"))
+
+
+def metrics(data):
+    rows = {}
+    for g in data.get("gestures", []):
+        key = f"drag-{len(rows) + 1}-{g['key']}"
+        rows[key] = g
+    for row in data.get("layers", []):
+        rows[f"{row['paint']}-{row['count']}"] = row
+    return rows
+
+
+def summarize(folder):
+    state = load(folder / "progress.json")
+    errors = state["errors"].copy()
+    warnings = []
+    builds = state["builds"]
+    names = ["gnu", "msvc-lto"]
+    lines = [
+        f"GNU -> MSVC LTO | DLL {builds['gnu']['bytes']} -> {builds['msvc-lto']['bytes']} bytes"
+    ]
+    summary = {
+        "builds": builds,
+        "cases": {},
+        "warnings": warnings,
+        "errors": errors,
+        "git": state["git"],
+        "run": folder.name,
+        "selected": state["cases"],
+        "core_sha256": state.get("core_sha256"),
+        "baseline_zip_sha256": state.get("baseline_zip_sha256"),
+        "scene": state["scene"],
+    }
+    peaks = {key: {"peak_rss_mb": 0, "board_mb": 0} for key in names}
+    expected = ["gnu-native", "msvc-lto-native", "bench", "m03", "m04"]
+    expected.extend(key + "-" + case for case in state["cases"] for key in names)
+    for label in expected:
+        if label not in state["passed"] and label not in errors:
+            errors[label] = "Missing or interrupted check"
+    if "bench" in state["passed"]:
+        try:
+            bench = load(folder / "bench.json")
+            if len(bench["ms"]) != 9 or set(bench["digests"]) != set(bench["ms"]):
+                raise ValueError("Incomplete native checks")
+            times = {
+                k: [statistics.median(row[n]) for n in names] for k, row in bench["ms"].items()
+            }
+            summary["native_ms"] = times
+            summary["motion_max_delta"] = bench["cpu_ui"]
+            for k, (a, b) in times.items():
+                if b > a * 1.10:
+                    warnings.append(f"{k}: median +{(b / a - 1) * 100:.1f}%")
+        except (OSError, ValueError, KeyError, TypeError, ZeroDivisionError) as exc:
+            errors["bench"] = f"Cannot read performance data: {exc}"
+    matched = 0
+    for case in state["cases"]:
+        labels = [key + "-" + case for key in names]
+        if not all(k in state["passed"] for k in labels):
+            continue
+        try:
+            a, b = [load(folder / (k + ".json")) for k in labels]
+        except (OSError, ValueError) as exc:
+            errors[case] = f"Cannot read evidence: {exc}"
+            continue
+        for key, data in zip(names, (a, b)):
+            if not data.get("ok") or data.get("error"):
+                errors[key + "-" + case] = "Invalid result"
+            if case not in ("adjustments", "safety") and data.get("dll") != builds[key]["sha256"]:
+                errors[key + "-" + case] = "Invalid result or DLL"
+            for field in peaks[key]:
+                peaks[key][field] = max(peaks[key][field], data.get(field, 0))
+        for field in (
+            "renderer",
+            "input_sha256",
+            "devices",
+            "blender",
+            "output_pixels",
+            "frame",
+            "proxy",
+            "resolution",
+            "undo_redo",
+        ):
+            if a.get(field) != b.get(field):
+                errors[case + "-" + field] = f"Different {field}"
+        left, right = metrics(a), metrics(b)
+        if left.keys() != right.keys():
+            errors[case] = "Different layer or gesture cases"
+        if case in ("drag", "pixels") and len(left) != 4:
+            errors[case] = "Missing gestures"
+        if case in ("uv", "layers") and len(left) != (2 if case == "uv" else 5):
+            errors[case] = "Missing layer tests"
+        if case == "uv" and any(len(row.get("output_pixels", [])) != 2 for row in (a, b)):
+            errors[case] = "Missing full-resolution images"
+        if case in ("uv", "layers", "pixels"):
+            if not (a.get("input_sha256") and b.get("input_sha256")):
+                errors[case + "-input"] = "Missing source render digest"
+            summary.setdefault("source_renders", {})[case] = [
+                row.get("input_sha256") for row in (a, b)
+            ]
+            field, samples = ("samples", 8) if case == "pixels" else ("pixels", 2)
+            if any(len(row.get(field, [])) != samples for row in [*left.values(), *right.values()]):
+                errors[case] = "Missing GPU samples"
+        aggregates = []
+        if case == "response":
+            fields = (
+                "png_ms",
+                "toggle_ms",
+                "mask_ms",
+                "max_frame_gap_ms",
+                "reset_ms",
+                "different_pixels",
+            )
+            if any(field not in row for field in fields for row in (a, b)):
+                errors[case] = "Missing response data"
+                continue
+            summary["cases"][case] = {
+                key: {field: row[field] for field in fields} for key, row in zip(names, (a, b))
+            }
+            for key, row in zip(names, (a, b)):
+                if row["different_pixels"]:
+                    errors[key + "-response"] = "Output differs from reference"
+                if row["max_frame_gap_ms"] > 100:
+                    warnings.append(f"{key} response gap >100ms")
+        for key, data in zip(names, (a, b)):
+            intervals = [v for row in metrics(data).values() for v in row["intervals_ms"]]
+            if not intervals:
+                if case in ("drag", "pixels", "uv", "layers"):
+                    errors[key + "-" + case] = "Missing draw intervals"
+                continue
+            values = sorted(intervals)
+            count = sum(r["draws"] for r in metrics(data).values())
+            total = len(metrics(data)) * (120 if case in ("drag", "pixels") else 32)
+            item = {
+                "updates": count,
+                "requested": total,
+                "updates_per_second": round(1000 / statistics.mean(values), 1),
+                "p95_ms": round(values[(95 * len(values) - 1) // 100], 2),
+                "worst_ms": round(max(values), 2),
+                "over33": sum(x > 33 for x in values),
+                "over100": sum(x > 100 for x in values),
+            }
+            if count < total:
+                warnings.append(f"{key} {case}: {count}/{total} updates")
+            if item["over100"] or count < total * 0.90:
+                errors[key + "-" + case] = "Severe preview stall or missed draws"
+            elif item["over33"]:
+                warnings.append(f"{key} {case}: {item['over33']} gaps >33ms")
+            aggregates.append(item)
+        for label in left.keys() & right.keys():
+            for field in ("samples", "pixels"):
+                x, y = left[label].get(field, []), right[label].get(field, [])
+                if x != y:
+                    errors[case + "-" + label] = "Different GPU pixel hashes"
+                else:
+                    matched += len(x)
+        if aggregates and len(aggregates) == 2:
+            summary["cases"][case] = dict(zip(names, aggregates))
+            x, y = aggregates
+            if case != "pixels" and y["p95_ms"] > 1.15 * x["p95_ms"]:
+                warnings.append(f"{case}: p95 increased >15%")
+            if case != "pixels":
+                lines.append(
+                    f"{case}: {x['updates']}/{x['requested']} -> {y['updates']}/{y['requested']}, p95 {x['p95_ms']} -> {y['p95_ms']} ms, max {x['worst_ms']} -> {y['worst_ms']} ms"
+                )
+        if case == "drag" and len(aggregates) == 2:
+            for key, data in zip(names, (a, b)):
+                summary["cases"][case][key]["timer"] = data["timer"]
+                summary["cases"][case][key]["settle_ms"] = [r["settled"] for r in data["gestures"]]
+                gaps = {k: v["worst"] for k, v in data["timer"].items() if v["over100"]}
+                if gaps:
+                    warnings.append(
+                        f"{key} UI gaps >100ms: " + ", ".join(f"{p} {v}ms" for p, v in gaps.items())
+                    )
+    summary["matching_gpu_frames"] = matched
+    summary["memory_mib"] = peaks
+    if not all(d["board_mb"] for d in peaks.values()):
+        warnings.append("GPU memory unavailable")
+    lines.append(
+        f"Identical GPU samples: {matched} | Peak process RAM / device-wide VRAM (MiB): "
+        + " -> ".join(f"{v['peak_rss_mb'] or '?'} / {v['board_mb'] or '?'}" for v in peaks.values())
+    )
+    summary["passed"] = len(state["passed"])
+    status = "FAIL" if errors else ("REVIEW" if warnings else "PASS")
+    summary["status"] = status
+    lines.insert(
+        0,
+        f"{status} | {len(state['passed'])}/{len(expected)} checks ran successfully, {len(errors)} errors, {len(warnings)} warnings",
+    )
+    lines.extend("WARN " + w for w in warnings)
+    lines.extend(f"FAIL {k}: {v}" for k, v in errors.items())
+    (folder / "summary.json").write_text(json.dumps(summary, indent=2) + "\n", encoding="utf8")
+    text = "\n".join(lines)
+    (folder / "summary.txt").write_text(text + "\n", encoding="utf8")
+    print(text)
+    return int(bool(errors))
+
+
+if __name__ == "__main__":
+    sys.exit(summarize(Path(sys.argv[1])))

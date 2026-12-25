@@ -69,6 +69,7 @@ def check_outputs(scene, image, item):
         viewer.pixels.foreach_get(pixels)
         assert copied==clip.encode(pixels.reshape(2000,2000,4),[])
         f.result["copy_original"]=True
+    f.result["output_pixels"] = captured
     f.result.update(save_original=True,photoshop_payload=True)
 
 
@@ -201,6 +202,8 @@ def exercise():
                 assert ui.drag_preview and ui.drag_preview["stationary_tex"] is atlas
                 frames.append(np.array(ui.drag_preview["output"].read(), dtype=np.float32, copy=True))
             assert not np.array_equal(*frames[:2]), (count,paint)
+            assert all(np.isfinite(frame).all() for frame in frames)
+            hashes = [hashlib.sha256(frame).hexdigest() for frame in frames]
             assert generation == f.grade._compositing["started"]
         finally:
             p._set_fill_value(st,path,layer,"opacity",original)
@@ -208,6 +211,7 @@ def exercise():
             d.finish(scene,ui)
         del frames
         results.append(dict(count=count,paint=paint,ready_ms=ready_ms,press_ms=press_ms,
+                            pixels=hashes, intervals_ms=(np.diff(ticks)*1000).tolist(),
                             draws=len(ticks),p95_ms=round(float(np.percentile(np.diff(ticks)*1000,95)),2)))
         del atlas
         yield .15
