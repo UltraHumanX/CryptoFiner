@@ -141,9 +141,9 @@ def layout(u,top,full,foot,head,scroll,t):
         out=(ct.c_float*5)()
         lib.panel_layout(out,u,top,full,foot,head,scroll,t)
         return tuple(out)
-    h=min(full+foot+head,top-12*u)
+    h=max(0.,min(full+foot+head,top-12*u))
     room=max(3,h-foot-head)
-    return h,room,min(max(0,scroll),max(0,full-room)),(360-288*t)*u,(h-foot)*(1-t)+40*u*t
+    return h,room,min(max(0,scroll),max(0,full-room)),(360-288*t)*u,max(0.,(h-foot)*(1-t)+40*u*t)
 
 def drag(value,lo,hi,width,fine=False):
     if not all(np.isfinite(v) for v in (value,lo,hi,width)) or lo>hi or width<0:

@@ -47,6 +47,13 @@ def _author(scene):
     return scene.crypto_color.author or getpass.getuser()
 
 
+def _pass_name(scene, _now):
+    active = bpy.context.view_layer
+    if active and active.id_data == scene and active.use:
+        return active.name
+    return next((layer.name for layer in scene.view_layers if layer.use), scene.view_layers[0].name)
+
+
 # (token, label, value(scene, now)) in the order of the C4D token menu.
 # Blender has no takes, render-setting presets or user pass names: those map
 # to the closest thing (scene, view layer).
@@ -54,8 +61,8 @@ TOKENS = (
     ("$prj", "Project name", lambda s, t: _blend_name()),
     ("$camera", "Camera", lambda s, t: s.camera.name if s.camera else "camera"),
     ("$take", "Scene", lambda s, t: s.name),
-    ("$pass", "View Layer", lambda s, t: bpy.context.view_layer.name),
-    ("$userpass", "View Layer (same as $pass)", lambda s, t: bpy.context.view_layer.name),
+    ("$pass", "View Layer", _pass_name),
+    ("$userpass", "View Layer (same as $pass)", _pass_name),
     ("$frame", "Frame number, 0001", None),
     ("$rs", "Scene name", lambda s, t: s.name),
     ("$res", "Resolution, 1920X1080", lambda s, t: "%dX%d" % _resolution(s)),
@@ -237,6 +244,7 @@ def register():
 
 
 def unregister():
+    _restore(None)
     bpy.types.RENDER_PT_output.remove(_append_to_output_panel)
     for handlers, fn in HANDLERS:
         if fn in handlers:

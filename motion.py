@@ -5,6 +5,7 @@ from typing import NamedTuple
 
 TRAVEL = (21.6, .78)
 FOLLOW = (96., 1.)
+SLIDER_TRAVEL = (39., .82)
 PRESS = (62., .82)
 RELEASE = (38., .72)
 HOVER = (48., .82)
@@ -195,7 +196,7 @@ DURATIONS={
     "action":ACTION_TIME, "collapse":FOLD_TIME, "reveal":REVEAL_TIME,
 }
 CONTROL_CHANNELS=frozenset(("press","pressed","lift","hot","over","handle","switch",
-                            "reveal","button","tab_capture","enter"))
+                            "reveal","button","tab_capture","enter","slider_track"))
 
 
 def resize_time(distance):
@@ -334,6 +335,11 @@ class Gesture:
         dt=now-self.last
         if dt<=0:return
         self.last=now
+        # Match cf_gesture even on release, when held is already false.
+        if dt>.25 and self.n:
+            self.vx=self.vy=self.tx=self.ty=0.
+            self.n=0
+            return
         # Exact displacement and velocity for damping ratio 0.78.
         decay=math.exp(-28*dt)
         co=decay*math.cos(22*dt)
@@ -600,6 +606,15 @@ class Runtime:
         self.controls.pop(key,None)
         self.states[key]=(value,value,self.now() if now is None else now)
 
+    def slider_position(self,key,target):
+        """Only rail clicks travel. External edits and drags take effect immediately."""
+        item=self.controls.get(key)
+        if item is None:return target
+        if item[1].target!=target:
+            self.discard(key)
+            return target
+        return self.ease(key,target)
+
     def track(self,key,target,preset,*,initial=None,pool=None):
         """Drive a named scalar; the caller owns the semantic value and bounds."""
         if pool is None:pool=self.channels
@@ -785,6 +800,7 @@ class Runtime:
             else:preset=BUTTON_IN if target>end else BUTTON_OUT
         elif channel=="switch":
             preset=FOLLOW if dragging else SWITCH
+        elif channel=="slider_track":preset=SLIDER_TRAVEL
         elif channel=="reveal":preset=REVEAL
         elif channel=="enter":preset=POP
         elif channel in ("press","pressed"):preset=PRESS if target else RELEASE
@@ -870,11 +886,12 @@ class Runtime:
         spring=self.pills.get(("tab",))
         if spring:
             now=self.now()
-            spring.aim(target,now,FOLLOW if dragging else TRAVEL)
+            spring.aim(target,now,FOLLOW if dragging else INSPECTOR_OPEN)
             self.request(now+.035)
 
     def pill(self,key,dest,active,last,dragging):
-        position=self.track(key,dest,FOLLOW if dragging else TRAVEL,initial=active,pool=self.pills)
+        travel=INSPECTOR_OPEN if key==("tab",) else TRAVEL
+        position=self.track(key,dest,FOLLOW if dragging else travel,initial=active,pool=self.pills)
         return max(0.,min(last,position)),self.pills[key].strain(.25,.12)
 
     def fold_height(self,region,main_h,compact_h,fold,rise,u):
@@ -905,9 +922,11 @@ class Runtime:
         pending.clear()
 
     def panel_extent(self,key,wanted,scale,moving):
-        if moving or self.resizing:self.snap(key,wanted)
+        # Section reveals already supply a per-frame extent. For tab changes
+        # use the inspector spring and keep its velocity on rapid retargets.
+        if moving or self.resizing:self.reset_track(key)
         self.resizing=moving
-        return self.ease(key,wanted,scale=scale)
+        return self.track(key,wanted,INSPECTOR_OPEN)
 
     def landing(self,start):
         phase=(self.now()-start)/RELEASE_TIME

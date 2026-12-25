@@ -180,9 +180,6 @@ cython_debug/
 .cursorignore
 .cursorindexingignore
 
-# Local offline reference generated from tools/component_* and runtime sources.
-/CryptoFiner-Components.html
-
 /cf310.dylib
 /dist/
 

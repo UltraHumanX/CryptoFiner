@@ -3,6 +3,7 @@ import importlib
 from pathlib import Path
 import sys
 import tempfile
+from unittest.mock import patch
 
 import bpy
 import numpy as np
@@ -90,6 +91,24 @@ with tempfile.TemporaryDirectory() as folder:
     ops.colorspace.bake_view_lut(scene, str(Path(folder)/"view.cube"), ops._save_render, size=5)
     assert old.read_bytes() == b"untouched"
     assert (Path(folder)/"view.cube").is_file()
+    # A worker or journal failure must not publish the new paths into RNA.
+    before = [(item.name, item.mask_file, item.saturation) for item in settings.items]
+    saved = last.read_bytes()
+    def partial(path, *_):
+        Path(path).write_bytes(b"partial")
+        raise OSError("forced PNG failure")
+    for fault in (patch.object(ops.crypto, "write_png", partial),
+                  patch.object(ops.managed_files, "_publish", side_effect=OSError("forced journal failure"))):
+        with fault:
+            try:
+                bpy.ops.crypto_color.read_masks()
+                raise AssertionError("An incomplete batch was accepted")
+            except RuntimeError as exc:
+                assert "Could not write masks" in str(exc), exc
+        assert before == [(it.name, it.mask_file, it.saturation) for it in settings.items]
+        assert last.read_bytes() == saved and foreign.read_bytes() == b"artist"
+    assert bpy.ops.crypto_color.read_masks() == {"FINISHED"}
+    assert not settings.status and not last.exists()
     for lease in ops.managed_files._leases.values():
         lease.close()
 addon.unregister()

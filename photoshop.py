@@ -104,10 +104,12 @@ function makeColorLookup(name, cubePath) {
 }
 
 function findOpenDoc(path) {
-    var target = new File(path).fsName.toLowerCase();
+    var target = new File(path).fsName;
     for (var i = 0; i < app.documents.length; i++) {
         try {
-            if (app.documents[i].fullName.fsName.toLowerCase() == target) return app.documents[i];
+            var actual = app.documents[i].fullName.fsName;
+            if (actual == target || (File.fs == "Windows" && actual.toLowerCase() == target.toLowerCase()))
+                return app.documents[i];
         } catch (e) {} // unsaved document has no fullName
     }
     return null;
@@ -177,7 +179,11 @@ JSX_BUILD = r"""
         var existing = findOpenDoc(psdPath);
         if (existing) {
             if (existing.saved) existing.close(SaveOptions.DONOTSAVECHANGES);
-            else psdPath = DATA.psdAlt; // keep the user's unsaved edits untouched
+            else {
+                psdPath = DATA.psdAlt;
+                if (new File(psdPath).exists || findOpenDoc(psdPath))
+                    return fail("The alternate PSD already exists. Try again.");
+            }
         }
         var doc = app.open(new File(DATA.beauty));
         if (doc.mode != DocumentMode.RGB) doc.changeMode(ChangeMode.RGB);
@@ -196,6 +202,15 @@ JSX_BUILD = r"""
         opts.layers = true;
         opts.embedColorProfile = true; // the file must say it is sRGB on every machine
         doc.saveAs(new File(psdPath), opts, false);
+        // A configured executable has no return channel. Only acknowledge
+        // the document that Photoshop actually saved, after saveAs succeeds.
+        if (DATA.receipt) {
+            if (findOpenDoc(psdPath) != doc) return fail("Could not verify the saved PSD.");
+            var receipt = new File(DATA.receipt);
+            if (!receipt.open("w")) return fail("Could not confirm the saved PSD.");
+            try { receipt.write(psdPath == DATA.psd ? "primary" : "alternate"); }
+            finally { receipt.close(); }
+        }
         return WARNINGS.length ? "Warning: " + WARNINGS.join("\n") : "";
     } catch (e) {
         return fail(e + (e.line ? " (line " + e.line + ")" : ""));
@@ -261,11 +276,7 @@ function topLayers(doc, test) {
     app.preferences.rulerUnits = Units.PIXELS;
     var src = null;
     try {
-        // The document on screen when it is one of ours (it may be a "Save As"
-        // copy of the built PSD), else the PSD Blender built.
-        var doc = null;
-        if (app.documents.length && findGroup(app.activeDocument, DATA.group)) doc = app.activeDocument;
-        if (!doc) doc = findOpenDoc(DATA.psd);
+        var doc = findOpenDoc(DATA.psd);
         if (!doc) {
             var f = new File(DATA.psd);
             if (!f.exists) return fail("Missing file " + f.fsName + ". Select New PSD to rebuild");

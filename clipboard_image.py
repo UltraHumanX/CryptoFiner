@@ -92,6 +92,9 @@ def publish(payload, sequence):
                     del handles[kind]
             if len(handles) == 2:
                 raise ct.WinError(ct.get_last_error())
+            if handles:
+                missing = "PNG" if fmt in handles else "DIBV5"
+                raise OSError("%s failed. Copy again." % missing)
         finally:
             user.CloseClipboard()
     finally:

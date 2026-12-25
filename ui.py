@@ -2,7 +2,7 @@
 
 import bpy
 from . import grade, icons
-from .ops import missing_passes, enable_required
+from .ops import missing_passes, enable_required, pass_status
 
 
 def _note_view(self, context):
@@ -59,17 +59,17 @@ class CCB_OT_preflight(bpy.types.Operator):
     bl_label="CryptoFiner · Render Passes"
     bl_options={"INTERNAL"}
     enable: bpy.props.BoolProperty(name="Enable missing passes",default=True)
-    all_types: bpy.props.BoolProperty(name="Include all Cryptomatte types",default=True)
+    all_types: bpy.props.BoolProperty(name="Include all Cryptomatte types and UV",default=False)
 
     def invoke(self,context,event):
         if not grade.is_on(context.scene) or bpy.app.is_job_running("RENDER") or not missing_passes(context):
             return {"PASS_THROUGH"}
         self.enable=True
-        self.all_types=True
+        self.all_types=False
         return context.window_manager.invoke_props_dialog(self,width=340,confirm_text="Render")
 
     def draw(self,context):
-        layer=grade.view_layer(context.scene,context.view_layer)
+        layer=context.view_layer
         self.layout.label(text=layer.name+" · Missing passes",icon_value=icons.value("INFO"))
         self.layout.label(text=" + ".join(missing_passes(context)))
         self.layout.prop(self,"enable")
@@ -95,14 +95,12 @@ class CCB_PT_view3d_main(bpy.types.Panel):
         row=self.layout.row()
         row.scale_y=1.6
         row.operator("crypto_color.open_editor")
-        layer=grade.view_layer(context.scene,context.view_layer)
-        self.layout.prop(layer,"ccb_all_passes",text="All Cryptomatte + UV")
-        missing=missing_passes(context)
-        if missing:
-            box=self.layout.box()
-            box.label(text="Missing: "+" + ".join(missing),icon_value=icons.value("INFO"))
-            box.operator("crypto_color.enable_passes",text="Enable Missing Passes")
-        else:self.layout.label(text="Required passes enabled",icon_value=icons.value("CHECKMARK"))
+        state, detail = pass_status(context)
+        box = self.layout.box()
+        box.label(text=context.view_layer.name)
+        box.label(text=detail, icon_value=icons.value("CHECKMARK" if state == "READY" else "INFO"))
+        if state == "MISSING":
+            box.operator("crypto_color.enable_passes")
 
 
 classes = (CCB_OT_preflight, CCB_OT_open_editor, CCB_PT_view3d_main)

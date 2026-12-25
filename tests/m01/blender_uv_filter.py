@@ -33,9 +33,30 @@ assert budget_state["fill_byte"] == 3
 bpy.data.images.remove(large)
 large_float = bpy.data.images.new("4K float budget", 4096, 4096, alpha=True, float_buffer=True)
 large_float.colorspace_settings.name = "Linear Rec.709"
-assert not preview.prepare(dict(size=(8, 8), weight=np.ones((8, 8), np.float32), offset=(0, 0)),
+assert preview.prepare(budget_state, SimpleNamespace(image=large_float))
+assert budget_state["fill_proxy"] == (256,256)
+# The 384 MiB bound covers source, proxy and actual destination together.
+preview.ops.uv_pass = np.broadcast_to(np.float32(0), (2048,2048,2))
+preview.ops.uv_valid = np.broadcast_to(np.float32(1), (2048,2048))
+assert not preview.prepare(dict(size=(2048,2048), weight=preview.ops.uv_valid, offset=(0,0)),
                            SimpleNamespace(image=large_float))
 bpy.data.images.remove(large_float)
+
+# Transparent green must not bleed into the filtered red texels.
+test_image = bpy.data.images.new("UV proxy", 1024, 512, alpha=True)
+test_image.alpha_mode = "STRAIGHT"
+data = np.empty((512,1024,4),np.float32)
+data[:,::2] = (1,0,0,.5)
+data[:,1::2] = (0,1,0,0)
+test_image.pixels.foreach_set(data.ravel())
+test_image.update()
+filtered = preview._downscale(test_image,(256,128))
+sample = np.array(filtered.read(),dtype=np.float32).reshape(-1,4)
+np.testing.assert_allclose(sample[:,3],128/255/2,atol=.001)
+red = (.61309737,.07019365,.02061560) if aces else (1.,0.,0.)
+np.testing.assert_allclose(sample[:,:3],sample[:,3:]*np.array(red),atol=.001)
+assert tuple(test_image.size)==(1024,512)
+bpy.data.images.remove(test_image)
 
 # A single bright corner next to black exposes rounded bilinear weights
 # after the linear-to-sRGB transfer. Probe all four corners and clip edges.
@@ -50,7 +71,7 @@ coords = np.array([[.6015625,.03515625], [.875,.35546875],
                    [-.25,.5], [1.5,.75], [2.,.5]], np.float32)
 uv = np.ones((1,len(coords),4),np.float32)
 uv[0,:,:2] = (coords+.5)/2
-state = dict(fill_uv_data=uv, fill_source=image, fill_byte=1, half_coords=True)
+state = dict(fill_window={"data":uv}, fill_source=image, fill_byte=1, half_coords=True)
 
 info = gpu.types.GPUShaderCreateInfo()
 info.vertex_in(0,"VEC2","pos")
@@ -92,7 +113,7 @@ if not aces:
 image.colorspace_settings.name = "Non-Color"
 image.pixels.foreach_set(np.array([.1,.2,.3,1, .7,.4,.8,1, .9,.1,.4,1, .2,.7,.5,1],np.float32))
 image.update()
-state=dict(fill_uv_data=uv,fill_source=image,fill_byte=3,half_coords=True)
+state=dict(fill_window={"data":uv},fill_source=image,fill_byte=3,half_coords=True)
 with fb.bind():
     fb.clear(color=(1.,1.,1.,1.))
     gpu.state.viewport_set(0,0,len(coords),1)
@@ -113,7 +134,7 @@ grade = importlib.import_module(root.name + ".grade")
 image.alpha_mode="STRAIGHT"
 image.pixels.foreach_set(np.array([.1,.2,.3,.4, .7,.4,.8,.7, .9,.1,.4,1, .2,.7,.5,0],np.float32))
 image.update()
-state=dict(fill_uv_data=uv,fill_source=image,fill_byte=3,half_coords=True)
+state=dict(fill_window={"data":uv},fill_source=image,fill_byte=3,half_coords=True)
 actual_info=gpu.types.GPUShaderCreateInfo()
 actual_info.vertex_in(0,"VEC2","pos")
 actual_info.fragment_out(0,"VEC4","frag")

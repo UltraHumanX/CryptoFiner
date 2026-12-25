@@ -796,15 +796,16 @@ def put_curve(node, stored):
     node.mapping.update()
 
 
-def set_curve(scene, stored):
-    """Put a curve on the live node and let the compositor know."""
+def set_curve(scene, stored, *, refresh=True):
+    """Apply a curve. Preset transactions refresh once after all fields are set."""
     settings = scene.crypto_color
     settings.curves = stored
     node = curve_node(scene)
     if node is not None:
         put_curve(node, stored)
         node.inputs["Factor"].default_value = 1.0  # setting a socket is what updates the tree
-    request(scene)
+    if refresh:
+        request(scene)
 
 
 def _glowing(settings):
@@ -842,7 +843,7 @@ def _add_glare(tree, source, render):
     return picture.outputs[0], alpha
 
 
-def _stack_key(settings, render, omit_tail=None, previous_layer=None, removed=()):
+def _stack_key(settings, render, omit_tail=None, previous_layer=None, removed=(), moved=None):
     stacks = []
     for owner in (settings, *settings.items):
         layers = [(g.paint, g.image.name if g.image else "") for g in owner.layers]
@@ -852,6 +853,10 @@ def _stack_key(settings, render, omit_tail=None, previous_layer=None, removed=()
         if owner == omit_tail:
             layers.pop()
         stacks.append((owner.stack_mode, layers))
+    if moved:
+        index,source,target=moved
+        layers=stacks[index+1][1]
+        layers.insert(source,layers.pop(target))
     for index, slot, paint, name in reversed(removed):
         if not -1 <= index < len(settings.items) or not 0 <= slot <= len(stacks[index+1][1]):
             return None
@@ -861,6 +866,66 @@ def _stack_key(settings, render, omit_tail=None, previous_layer=None, removed=()
 
 _UV_PARTS=("Map", "UV components", "UV coords", "UV row0", "UV row1",
            "UV add0", "UV add1", "Straight", "sRGB")
+
+
+def _move_fill(tree, render, settings, nodes, moved):
+    """Relink a single ordinary stack without replacing its texture or grade nodes."""
+    index,source,target=moved
+    if not -1<=index<len(settings.items):return False
+    owner=settings if index<0 else settings.items[index]
+    lo,hi=sorted((source,target))
+    count=len(owner.layers)
+    if owner.stack_mode!="PASS" or not 0<=lo<hi<count:return False
+    if tree.get("cf_stack")!=_stack_key(settings,render,moved=moved):return False
+    key="Global" if index<0 else str(index)
+    prefix=PREFIX+"Layer "+key+" "
+    stems=[prefix]+[PREFIX+label+" Layer "+key+" " for label in ("Image",*_UV_PARTS)]
+    before=nodes.get(prefix+str(lo-1) if lo else PREFIX+("Picture grad2" if index<0 else "grad2 "+key))
+    after=nodes.get(prefix+str(hi+1) if hi+1<count else PREFIX+"Stack "+key)
+    if not before or not after:return False
+    # Validate the complete affected run before changing any link. No RNA
+    # references cross event boundaries or survive an undo.
+    groups=[]
+    for i in range(lo,hi+1):
+        block=[nodes.get(stem+str(i)) for stem in stems]
+        node=block[0]
+        if not node or "Image" not in node.inputs or (any(block[1:]) and not all(block[1:])):
+            return False
+        incoming=node.inputs["Image"].links
+        outgoing=node.outputs[0].links
+        previous=groups[-1][0] if groups else before
+        expected=after if i==hi else nodes.get(prefix+str(i+1))
+        if (len(incoming)!=1 or incoming[0].from_node!=previous or
+                len(outgoing)!=1 or outgoing[0].to_node!=expected):
+            return False
+        groups.append(block)
+    lifted=groups[source-lo]
+    node=lifted[0]
+    upstream=node.inputs["Image"].links[0].from_socket
+    downstream=node.outputs[0].links[0].to_socket
+    if source<target:
+        end=groups[-1][0]
+        entry=end.outputs[0]
+        exit_socket=entry.links[0].to_socket
+        step=1
+    else:
+        exit_socket=groups[0][0].inputs["Image"]
+        entry=exit_socket.links[0].from_socket
+        step=-1
+    # Free just the lifted slot. Shift each neighbour into the gap, keeping
+    # all UV chains and the links between consecutive neighbours intact.
+    def rename(block,slot):
+        for stem,part in zip(stems,block):
+            if part:part.name=stem+str(slot)
+    rename(lifted,"moving")
+    for slot in range(source,target,step):
+        rename(groups[slot+step-lo],slot)
+    rename(lifted,target)
+    # Detach first, so no intermediate graph contains a cycle.
+    tree.links.new(upstream,downstream)
+    tree.links.new(entry,node.inputs["Image"])
+    tree.links.new(node.outputs[0],exit_socket)
+    return True
 
 
 def _remove_fills(tree, render, settings, nodes, removed):
@@ -1473,7 +1538,7 @@ def _temperature_inputs(node):
     return temperature[0], tint[0]
 
 
-def sync(scene, removed=()):
+def sync(scene, removed=(), *, moved=None):
     """Synchronize sliders and supported stack edits; rebuild other topology changes."""
     global _writes
     tree = tree_of(scene)
@@ -1494,7 +1559,9 @@ def sync(scene, removed=()):
     render = _base_nodes(tree)[0]
     signature = _stack_key(settings, render)
     if tree.get("cf_stack") != signature:
-        if removed:
+        if moved:
+            changed=_move_fill(tree,render,settings,nodes,moved)
+        elif removed:
             changed=_remove_fills(tree,render,settings,nodes,removed)
         else:
             changed=(_append_fill(tree,render,settings,nodes) or
@@ -1626,9 +1693,11 @@ _warm_tick=None
 def _free():
     now = time.perf_counter()
     if _compositing["running"]:
-        # Recover a missing completion callback, never interrupt a slow job.
-        return (now - _compositing["since"] > STUCK
-                and not bpy.app.is_job_running("COMPOSITE"))
+        if now - _compositing["since"] <= STUCK or bpy.app.is_job_running("COMPOSITE"):
+            return False
+        # A dropped post/cancel callback must also retire the stale generation.
+        # Otherwise busy() and the released preview can wait indefinitely.
+        _composite_ended()
     return now >= _compositing["due"]
 
 
@@ -1667,6 +1736,8 @@ def _apply_edit(scene, handle):
         return _apply_fill_edit(scene,handle[1:])
     if handle[0] == "delete":
         return sync(scene,handle[1:])
+    if handle[0] == "move":
+        return sync(scene,moved=handle[1:])
     settings = scene.crypto_color
     tree = tree_of(scene)
     local = handle[0] == "mask"
@@ -1732,7 +1803,7 @@ def _settle_tick():
 def busy():
     """A picture is on its way: whatever needs the finished one waits for this."""
     state = _compositing
-    return (state["waiting"] is not None or state["running"] or time.perf_counter() < state["due"]
+    return (state["waiting"] is not None or not _free()
             or _settle["scene"] is not None or _warming)
 
 

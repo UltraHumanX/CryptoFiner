@@ -50,9 +50,9 @@ for dpi in (1.,1.25,2.):
     assert abs(panel._panel_scale(mock,3840,2160)-dpi*default)<1e-6
     mock.preferences.addons[panel.__package__]=SimpleNamespace(preferences=SimpleNamespace(interface_scale=100))
     assert abs(panel._panel_scale(mock,3840,2160)-dpi)<1e-6
-for name, code in zip(("INK","PANEL","PILL","TRACK","TEXT","TEXT_DOWN","ACCENT_HOT",
+for name, code in zip(("INK","ON_WHITE","PANEL","PILL","TRACK","TEXT","TEXT_DOWN","ACCENT_HOT",
                        "FILLED","ACCENT_DOWN","ALERT","ALERT_DOWN"),
-                      "121214 1C1C1F 27272B 333338 F1F1F2 D8D8D9 8266FF 6E52ED 5F47CC D4233C B81F34".split(), strict=True):
+                      "121214 101012 1C1C1F 29292E 333338 F1F1F2 D8D8D9 8266FF 6E52ED 5F47CC D4233C B81F34".split(), strict=True):
     assert getattr(panel,name) == panel.hexc(code)
 assert panel.PILL[0] < panel.DETAIL_ROW[0] < panel.TRACK[0] < panel.ROW[0] < panel.PILL_ON[0]
 original = (scene.view_settings.view_transform, scene.view_settings.look)
@@ -65,6 +65,7 @@ def spacing():
         assert result["body_edges"] == [0, 0], result
         assert result["insets"] == [16, 16, 16], result
         result["empty_card"] = True
+        result["ok"] = True
     except Exception:
         result["ok"] = False
         result["error"] = traceback.format_exc()
@@ -90,10 +91,10 @@ def notifications():
             slots([single],0.)
             slots([both],.5)
             partial=ui.anim.pass_frame(both[1],.54)
-            assert partial[0]==1. and 0.<partial[-1]<1.
+            assert partial[:4]==[0.,1.,0.,0.] and 0.<partial[-1]<1.
             slots([single],.54)
             assert ui.anim.pass_frame(single[1],.54)==partial
-            assert ui.anim.pass_frame(single[1],1.)==[1.,0.,0.,0.]
+            assert ui.anim.pass_frame(single[1],1.)==[0.,1.,0.,0.,0.]
             assert not ui.anim.notice_motion["passes"][0].moving
             ui.anim.notice_motion={}
             assert slots([a],0.)[0][1] == 0.
@@ -123,15 +124,15 @@ def notifications():
             ui.anim.notice_motion = prior
             ui.feedback = feedback
             ui.anim.pass_weights=weights
-        panel.ops.missing_passes = lambda ctx: ["Object"]
+        panel.ops.missing_passes = lambda ctx, *, offer_uv: ["Object"]
         area.tag_redraw()
         yield .45
         fixed_box=ui.notice_boxes[0]
-        panel.ops.missing_passes = lambda ctx: ["Object","UV"]
+        panel.ops.missing_passes = lambda ctx, *, offer_uv: ["Object","UV"]
         area.tag_redraw()
         yield .12
         assert ui.notice_boxes[0]==fixed_box
-        panel.ops.missing_passes = lambda ctx: ()
+        panel.ops.missing_passes = lambda ctx, *, offer_uv: ()
         panel.updates.offer = lambda ctx: "1.2.3"
         panel._feedback("A01")
         ctx.scene.crypto_color.status = "Press F12 to render"
@@ -149,8 +150,10 @@ def notifications():
                     stable = ui.notice_boxes[:]
                     assert len({(w,h) for x,y,w,h in stable}) == 1
                 assert ui.notice_boxes == stable
-                top = ui.box[1] + ui.box[3]
+                # Notices are pinned to the editor even during panel rebound.
+                top = region.height - panel.EDITOR_MARGIN * ui.overlay_scale
                 assert abs(ui.notice_boxes[0][0] - (region.height-top)) < .1
+                assert abs(ui.notice_boxes[0][1]+ui.notice_boxes[0][3]-top)<.1
                 for x,y,w,h in ui.notice_boxes:
                     assert y+h <= top+.1 and y>=0, ui.notice_boxes
                     top=y
@@ -181,12 +184,18 @@ def notifications():
         ctx.scene.crypto_color.layer = "CryptoMaterial"
         for name in addon.ops.PASS_PROPS.values():setattr(layer,name,False)
         layer.use_pass_uv = True
-        assert missing(ctx) == ["Object","Material","Asset"]
+        assert missing(ctx) == ["Material"]
         assert bpy.ops.crypto_color.enable_passes() == {"FINISHED"}
-        assert layer.ccb_all_passes and not missing(ctx)
+        assert not layer.ccb_all_passes and not missing(ctx)
+        assert layer.use_pass_combined and layer.use_pass_uv and layer.use_pass_cryptomatte_material
+        assert not layer.use_pass_cryptomatte_object and not layer.use_pass_cryptomatte_asset
         assert ctx.scene.crypto_color.status == "Press F12 to render"
+        layer.use_pass_cryptomatte_material = False
+        layer.ccb_all_passes = True
+        assert layer.ccb_all_passes and all(getattr(layer, p) for p in addon.ops.PASS_PROPS.values())
         layer.ccb_all_passes = False
-        assert layer.use_pass_uv and len(missing(ctx)) == 3
+        assert layer.use_pass_uv and missing(ctx) == ["Material"]
+        assert not any(getattr(layer, p) for p in addon.ops.PASS_PROPS.values())
         result["passes"] = result["notices"] = True
     finally:
         panel.ops.missing_passes, panel.updates.offer = missing, offer
@@ -206,7 +215,10 @@ def collapsed():
             heights=result.pop("fold_heights")
             positions=result.pop("tab_positions")
             assert len(positions)>2 and len(set(positions))==1,positions
-            assert max(heights)>72.25 and min(heights)<72.,heights
+            # The logical capsule stops at 72. Its painted surface rebounds
+            # around the stable hit box instead of shrinking the hit target.
+            assert max(heights)>72.25 and abs(min(heights)-72.)<.01,heights
+            assert max(result["rebound"])>72.25
             result["fold_range"]=[min(heights),max(heights)]
             assert abs(result["folded_radius"]-36.)<1e-5,result
             result["folded_notice"] = True
@@ -340,18 +352,27 @@ def verify():
             assert (settings.grade_view, settings.grade_look) == ("ACES 2.0", "None")
             tree = addon.grade.tree_of(scene)
             assert tree and panel._begin_panel_edit(ctx, slider) and addon.grade.tree_of(scene) == tree
-            result["ok"] = True
             original_shape=panel.Canvas.shape
             heights=[]
             positions=[]
             original_text=panel.Canvas.text
             def record_text(canvas,x,y,s,*args,**style):
                 if not canvas.dry and s=="Global":
-                    positions.append((round(x),round(y)))
+                    # Since 4bf7375 labels follow the fold pulse. The tab anchor
+                    # and the logical hit centers must remain stationary.
+                    left, part, _ = ui.tab_limits
+                    center = left + part * .5
+                    assert abs(x - (center - part * getattr(canvas, "tab_pulse", 0.))) < .01
+                    positions.append((round(center),round(y)))
                 return original_text(canvas,x,y,s,*args,**style)
             panel.Canvas.text=record_text
             result["tab_positions"]=positions
+            result["rebound"]=[]
             def record_fold(canvas,x,y,w,h,fill,radius=0.,*args,**style):
+                if not canvas.dry and fill is panel.PANEL and canvas.fold==1 and w>ui.box[2]:
+                    assert abs(x+w/2-ui.box[0]-ui.box[2]/2)<.01
+                    assert abs(y+h/2-ui.box[1]-ui.box[3]/2)<.01
+                    result["rebound"].append(h/canvas.u)
                 if not canvas.dry and fill is panel.PANEL and (x,y,w,h)==ui.box:
                     heights.append(h/canvas.u)
                     result["folded_radius"]=radius/canvas.u

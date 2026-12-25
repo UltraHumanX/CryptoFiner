@@ -57,7 +57,7 @@ Blender 5.3 or newer is required. Intel Macs are unsupported. Photoshop integrat
 
 </details>
 
-This checkout contains 0.8.3 source. For the stable 0.8.4 source, see [v0.8.4](https://github.com/UltraHumanX/CryptoFiner/tree/7beaed2ddd1da83d38d2612c99a42c36834b5044).
+This checkout contains 0.8.5 development source. For the stable 0.8.4 source, see [v0.8.4](https://github.com/UltraHumanX/CryptoFiner/tree/7beaed2ddd1da83d38d2612c99a42c36834b5044).
 
 ## Quick start
 

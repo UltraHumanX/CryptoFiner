@@ -59,6 +59,12 @@ def connect(context):
         libraries = (LIBRARY,)
     else:
         raise RuntimeError("No compatible CryptoFiner package for this Blender process.")
+    info = getattr(sys.modules.get(__package__), "bl_info", {})
+    current = info.get("version")
+    if current is None:
+        manifest = Path(__file__).with_name("blender_manifest.toml")
+        current = tuple(map(int, tomllib.loads(manifest.read_text(encoding="utf-8"))["version"].split(".")))
+    minimum = max(minimum, tuple(current))
     if not bpy.app.online_access:
         raise RuntimeError("Enable Allow Online Access in Blender Preferences first.")
     prefs = context.preferences
@@ -87,6 +93,7 @@ def connect(context):
     entries = json.loads(index.read_text(encoding="utf-8"))["data"]
     versions = {item["version"] for item in entries if item["id"] == PACKAGE
                 and item["type"] == "add-on" and item.get("platforms") == [platform]
+                and len(item["version"].split(".")) == 3
                 and tuple(map(int, item["version"].split("."))) >= minimum}
     if not versions:
         raise RuntimeError(f"No compatible {platform} update. Keep the local installation.")

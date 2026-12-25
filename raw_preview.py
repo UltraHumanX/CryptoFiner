@@ -4,7 +4,6 @@ The color transforms come directly from Blender's OpenColorIO configuration.
 The compositor continues to own the final image and all spatial render effects.
 """
 from functools import lru_cache
-import json
 import re
 
 import bpy
