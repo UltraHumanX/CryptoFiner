@@ -136,21 +136,42 @@ def _counted(ids):
 
 
 def decode(path, layer_suffix, fallback_names=(), min_pixels=16, view_layer="",check=lambda:None,
-           *, on_passes=None):
+           *, on_passes=None, rgb_passes=(), on_snapshot=None, optional_rgb_passes=(), optional_groups=()):
     """Read the EXR once and return (layer_base, width, height, masks, combined).
     masks is a list of dicts {name, hash, pixels, mask(float32 ROI), window(rows,
     cols: the slices it touches)} sorted by area, combined the render as HxWx4.
-    `view_layer` says which one to take when the file has several."""
+    `view_layer` says which one to take when the file has several. If all
+    requested RGB groups are available, on_snapshot receives their immutable
+    planes from the same decode. The optional RGB family is included only as
+    a complete, aligned set. Missing light groups leave masks usable."""
     check()
     buf=exr.read_file(path, check=check)
     check()
     header = exr.read_header(buf)
     layers = list_layers(header)
+    plan = None
+    if rgb_passes and on_snapshot is not None:
+        # Validate independent families before decoding once. A missing glass
+        # channel must not discard a complete receiver or the surface lights.
+        try:
+            plan = exr._pass_plan(header, view_layer, rgb_passes, check)
+        except exr.ExrError:
+            pass
+        if plan:
+            for family in (optional_rgb_passes, *optional_groups):
+                if not family:
+                    continue
+                try:
+                    plan = exr._pass_plan(header, view_layer, (*plan.groups, *family), check)
+                except exr.ExrError:
+                    continue
     if on_passes is not None:
         # Report actual channel coverage without retaining the EXR buffer or
         # manifest. A valid pass may have no masks above the area threshold.
         names = {channel[0] for channel in header["channels"]}
         available = {base for base, pairs in layers.items() if pairs}
+        if plan:
+            available.update(view_layer + "." + name for name in plan.groups)
         for suffix, components in ((".Combined.", "RGBA"), (".UV.", "UV")):
             for name in names:
                 if name.endswith(suffix + components[0]) and all(name[:-1] + c in names for c in components):
@@ -165,11 +186,14 @@ def decode(path, layer_suffix, fallback_names=(), min_pixels=16, view_layer="",c
     uvnames=[base.rsplit(".",1)[0]+".UV."+axis for axis in "UV"]
     validity=base.rsplit(".",1)[0]+".UV.A"
     wanted.update((*uvnames,validity))
+    if plan:
+        wanted.update(plan.wanted)
     windows = {part["dataWindow"] for part in header["parts"]
                if any(exr._full_name(part, c[0]) in wanted for c in part["channels"])}
     if len(windows) != 1:
         raise exr.ExrError("Unaligned pass windows")
-    header, ch = exr.read_channels(path, wanted=wanted.__contains__, buf=buf,check=check)
+    ch = exr._read_validated(buf, header, wanted.__contains__, check)
+    del buf
 
     check()
     if not all(c in ch for c in beauty):
@@ -191,6 +215,8 @@ def decode(path, layer_suffix, fallback_names=(), min_pixels=16, view_layer="",c
         masks[0]["uv_pass"]=np.stack([ch[k][::-1] for k in uvnames],axis=-1)
         if validity in ch:
             masks[0]["uv_valid"]=np.ascontiguousarray(ch[validity][::-1],dtype=np.float32)
+    if plan and masks:
+        on_snapshot(exr._freeze_passes(plan, ch, check))
     return base, width, height, masks, combined
 
 

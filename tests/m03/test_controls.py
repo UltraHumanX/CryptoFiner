@@ -78,7 +78,7 @@ def panel_functions(source):
 def view_for(env):
     view = SimpleNamespace(anim=motion.Runtime(native, lambda _: None, lambda: view.time),
                            time=1., region=1, tab="mask", wipe=None, press=None, hover=None, hits=[],
-                           adjustments=True, sheet=None, box=None, side_box=None, sheet_box=None, gesture=None)
+                           adjustments=True, sheet=None, box=None, side_box=None, advanced_box=None, sheet_box=None, gesture=None)
     env["ui"] = view
     return view
 
@@ -233,8 +233,8 @@ class ControlTests(unittest.TestCase):
     def test_notice_fades_in_place_and_releases_capture(self):
         from unittest.mock import patch
         rect=(16,720,360,64)
-        self.ui.box=self.ui.side_box=self.ui.sheet_box=None
-        for field in ("box","side_box","sheet_box"):
+        self.ui.box=self.ui.side_box=self.ui.advanced_box=self.ui.sheet_box=None
+        for field in ("box","side_box","advanced_box","sheet_box"):
             for depth,alpha in ((0,1.),(6,.625),(12,.25),(60,.25),(0,1.)):
                 setattr(self.ui,field,(376-depth,720,200,90))
                 self.assertAlmostEqual(self.p._notice_opacity(rect,1.),alpha)
@@ -516,6 +516,7 @@ class ControlTests(unittest.TestCase):
             c.x0, c.x1 = 20, 340
             drawn = []
             with patch.dict(self.env, _icon=lambda c,name,x,*a,**kw: drawn.append((name,x)),
+                            ops=SimpleNamespace(lighting_for=lambda scene: None),
                             _gradient=lambda *_: None, _field=lambda *_: None):
                 self.p._background_controls(c, ctx)
             self.assertEqual(drawn, [(name,32) for name in ["custom_equalizer", *icons]])

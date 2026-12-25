@@ -5,8 +5,6 @@ Derive related dimensions here, never from animated paint bounds.
 """
 from functools import lru_cache
 
-SYSTEM_NAME = "Ultra System 1.0"
-
 
 @lru_cache(128)
 def hexc(h, a=1.0):

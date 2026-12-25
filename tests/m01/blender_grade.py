@@ -3,6 +3,7 @@ import importlib
 from pathlib import Path
 import sys
 import tempfile
+from unittest.mock import patch
 
 import bpy
 import numpy as np
@@ -74,10 +75,63 @@ def delta(a, b):
     return float(np.max(np.abs(a-b)))
 
 
+def check_light_splice():
+    # Exercise the actual Blender sockets independently of EXR/session setup.
+    # Use Combined for both factors and reuse the fixture's single matte.
+    tree = grade.tree_of(scene)
+    render, _ = grade._base_nodes(tree)
+    first = (0, "diffuse_direct", (.25, .5, .75))
+    second = (1, "diffuse_direct", (-.5, 0., .5))
+    label = grade._LIGHT + "1 diffuse_direct "
+
+    def apply(*edits):
+        nodes = {n.name: n for n in tree.nodes}
+        nodes[grade.PREFIX + "Factor 1"] = nodes[grade.PREFIX + "Factor 0"]
+        with patch.object(grade, "light_edits", return_value=edits):
+            grade._sync_lighting(tree, nodes, render, settings)
+
+    with patch.object(addon.ops, "lighting_for", return_value=object()), \
+            patch.dict(grade.LIGHT_PASSES, diffuse_direct=("Image", "Image")):
+        apply(second)
+        tree.nodes[label + "add"]["kept"] = True
+        apply(first, second)
+        assert tree.nodes[label + "add"].get("kept")
+        weight = tree.nodes[label + "weight"]
+        assert weight.inputs[0].links[0].from_node.name == grade._LIGHT + "0 diffuse_direct color"
+        assert label + "color" not in tree.nodes
+        apply(second)
+        assert tree.nodes[label + "add"].get("kept")
+        assert weight.inputs[0].links[0].from_node == tree.nodes[label + "color"]
+        assert grade._mix_sockets(tree.nodes[label + "add"])[0].links[0].from_socket == grade._source(tree, render)
+        apply()
+        assert not any(n.name.startswith(grade._LIGHT) for n in tree.nodes)
+        assert tree.nodes[grade.PREFIX + "Straight"].inputs[0].links[0].from_socket == grade._source(tree, render)
+
+
+check_light_splice()
 with tempfile.TemporaryDirectory() as tmp:
     base = pixels(tmp, 'base')
     np.testing.assert_allclose(centers(base), colors, atol=3e-5)
     print('BASE', centers(base), flush=True)
+    # Append two batches to an empty and then populated stack. Compare each
+    # incremental graph to a complete rebuild without losing the user nodes.
+    for owner in (settings, item):
+        for batch in range(2):
+            anchor = grade.tree_of(scene).nodes[grade.PREFIX + "Curves"].as_pointer()
+            for paint in ("SOLID", "GRADIENT"):
+                g = owner.layers.add()
+                g.paint, g.enabled, g.opacity = paint, True, 43
+                g.color_a, g.color_b = (.1,.9,.3), (.85,.24,.68)
+                g.angle = 40 + batch*75
+            grade.sync(scene)
+            assert grade.tree_of(scene).nodes[grade.PREFIX + "Curves"].as_pointer() == anchor
+            fast = pixels(tmp, "append")
+            assert delta(fast, base) > .01
+            grade.rebuild(scene)
+            np.testing.assert_array_equal(fast, pixels(tmp, "rebuild"))
+        owner.layers.clear()
+        grade.rebuild(scene)
+    np.testing.assert_array_equal(base, pixels(tmp, "reset_stack"))
     settings.vignette = -60
     settings.vignette_size = 30
     hard_soft = (10, 90)

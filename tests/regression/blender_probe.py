@@ -19,6 +19,12 @@ tests = Path(__file__).resolve().parents[1]
 sys.path.insert(0, str(tests / "m02"))
 import blender_rapid_tabs as f
 
+if case != "tabs":
+    # The tab animation fixture instruments every draw call. Restore the
+    # actual add-on controls for performance and manual interaction.
+    f.p.Canvas.shape, f.p._flex = f.original_shape, f.original_flex
+    f.p._pills, f.p._slider, f.p._elastic = f.original_pills, f.original_slider, f.original_elastic
+
 mac = sys.platform == "darwin"
 if mac:
     library = Path(f.p.native.lib._name)
@@ -35,7 +41,12 @@ prefs.refresh_devices()
 for device in prefs.devices:
     device.use = device.type == prefs.compute_device_type and (mac or "5080" in device.name)
 assert any(device.use for device in prefs.devices), f"{prefs.compute_device_type} unavailable"
+# Every GUI render requests real radiance channels. Feed a non-neutral
+# contribution through each editable stress scenario, including its repeats.
+f.scene.render.engine = "CYCLES"
 f.scene.cycles.device = "GPU"
+f.settings.light_pass = True
+f.settings.light_transmission = True
 f.scene.cycles.seed = 42
 f.scene.cycles.use_animated_seed = False
 if case in ("pixels", "uv", "layers"):
@@ -50,6 +61,13 @@ if case in ("pixels", "uv", "layers"):
     def freeze_render(image, scene, path, kind, *args, **kwargs):
         result = save_render(image, scene, path, kind, *args, **kwargs)
         if kind == "EXR" and Path(path).name == "render.exr":
+            if case == "uv":
+                # Blender's compositor reads the live Render Result even when
+                # the mask worker is given a frozen EXR. Compare this input too.
+                live = f.addon.exr.PassCache(0).read(path, f.ctx.view_layer.name, ())
+                destination = Path(os.environ["CF_FRAMES"]) / "inputs"
+                destination.mkdir(exist_ok=True)
+                np.save(destination / "combined", np.stack(live.combined, axis=-1)[::-1])
             if os.environ["CF_VARIANT"] != "repeat" and not shared.exists():
                 shutil.copyfile(path, shared)
             else:
@@ -59,10 +77,10 @@ if case in ("pixels", "uv", "layers"):
     f.ops._save_render = freeze_render
     store_masks = f.ops._store_mask_map
 
-    def capture_input(masks, scene=None, owners=None, combined=None, display=None):
+    def capture_input(masks, scene=None, owners=None, combined=None, display=None, *args, **kwargs):
         if masks and combined is not None and "input_sha256" not in f.result:
             f.result["input_sha256"] = hashlib.sha256(np.ascontiguousarray(combined)).hexdigest()
-        return store_masks(masks, scene, owners, combined, display)
+        return store_masks(masks, scene, owners, combined, display, *args, **kwargs)
 
     f.ops._store_mask_map = capture_input
 f.result.update(
@@ -185,6 +203,44 @@ def controls(layer, path):
     yield from slide(("wheel_drag",), -70, -50)
 
 
+def install_cache_check(d, scene, ctx, phase):
+    from types import SimpleNamespace
+
+    checked = f.result["cache_parity"] = []
+    render = d._render
+    seen = set()
+
+    def compare(state, cache, *, warm=False):
+        result = render(state, cache, warm=warm)
+        if not warm or not d.is_global_adjustment(state) or state["revision"] in seen:
+            return result
+        seen.add(state["revision"])
+        before, phase[0] = phase[0], "cold_check"
+        try:
+            verify(state, cache)
+        finally:
+            phase[0] = before
+        return result
+
+    def verify(state, cache):
+        # Compare the baseline prediction as well as the calibrated output.
+        # Equal outputs alone could hide a stale stationary tile.
+        dummy = SimpleNamespace(drag_preview=None, wipe=None, clip=False)
+        d.begin(ctx, dummy, None, ("picture",), adjustment="warm", use_ready=False)
+        cold = dummy.drag_preview
+        assert cold
+        cold["current"] = cold["origin"]
+        render(cold, cache, warm=True)
+        for field in ("raw_previous_tex", "output"):
+            a = np.array(state[field].read(), dtype=np.float32, copy=True)
+            b = np.array(cold[field].read(), dtype=np.float32, copy=True)
+            assert np.array_equal(a.view(np.uint32), b.view(np.uint32)), field
+            del a, b
+        checked.append(state["revision"])
+
+    d._render = compare
+
+
 def stress():
     bpy, sc, st, p, ctx, g = f.bpy, f.scene, f.settings, f.p, f.ctx, f.g
     ui = p.ui
@@ -218,8 +274,10 @@ def stress():
     phase = ["setup"]
     maxima = f.result["stage_max_ms"] = {}
 
-    def profile(name):
-        original = getattr(d, name)
+    counters = f.result["stage_calls"] = {}
+
+    def profile(name, module=d):
+        original = getattr(module, name)
 
         def measure(*args, **kwargs):
             started = time.perf_counter()
@@ -227,11 +285,12 @@ def stress():
                 return original(*args, **kwargs)
             finally:
                 label = phase[0] + "." + name
+                counters[label] = counters.get(label, 0) + 1
                 maxima[label] = max(
                     maxima.get(label, 0), round(1000 * (time.perf_counter() - started), 2)
                 )
 
-        setattr(d, name, measure)
+        setattr(module, name, measure)
 
     for name in (
         "warmup",
@@ -243,6 +302,8 @@ def stress():
         "finish",
     ):
         profile(name)
+    profile("rebuild", f.grade)
+    profile("_append_fill", f.grade)
     heartbeat = {}
     clock = [time.perf_counter()]
 
@@ -292,6 +353,9 @@ def stress():
         finally:
             bpy.app.timers.unregister(watch)
         return
+    if case == "cache":
+        # Run expensive readbacks separately from timed drags.
+        install_cache_check(d, sc, ctx, phase)
     clean = case != "pixels"
 
     results = []
@@ -404,6 +468,10 @@ def stress():
         phase[0] = "between"
         print("DRAG", key, len(ticks), r["p95"], r["worst"], flush=True)
     bpy.app.timers.unregister(watch)
+    if case == "cache":
+        assert len(f.result["cache_parity"]) >= 3, f.result["cache_parity"]
+        assert not counters.get("between._stationary_atlas"), counters
+        assert not counters.get("setup.rebuild"), counters
     f.result["timer"] = {
         k: {
             "n": len(v),
@@ -416,16 +484,133 @@ def stress():
     f.result["ok"] = True
 
 
-if case in ("drag", "pixels", "quality", "motion"):
+if case in ("drag", "pixels", "quality", "motion", "cache"):
     f.steps = stress()
 elif case != "tabs":
     runpy.run_path(str(tests / os.environ["CF_SCRIPT"]))
 
 
+def settled():
+    timeout = time.monotonic() + 30
+    yield .18
+    while f.grade.busy() or f.ops.reading:
+        assert time.monotonic() < timeout, "Lighting commit timed out"
+        yield .025
+
+
+def light_gesture():
+    """Drive the same Advanced Edit control before layers, transforms and UV."""
+    yield from settled()
+    p, ui, scene, settings = f.p, f.p.ui, f.scene, f.settings
+    session = f.ops.lighting_for(scene)
+    assert session is not None, (case, "No Cycles light passes", settings.status)
+    f.area.spaces.active.image = f.ops.viewer_image()
+    saved = ui.tab, settings.index, ui.list_top, ui.no_active
+    ui.folded = ui.no_active = False
+    f.area.tag_redraw()
+    yield .45
+    if ui.tab != "mask":
+        f.click(("tab", 1))
+        yield .45
+    index = max((i for i, it in enumerate(settings.items) if it.enabled),
+                key=lambda i: settings.items[i].pixels * max(session.influence[i].values()))
+    item = settings.items[index]
+    importance = session.influence[index]
+    key = max(importance, key=importance.get)
+    assert importance[key] > 0., importance
+    target = settings.layer, item.name
+    ui.list_top = max(0, index-1)
+    f.area.tag_redraw()
+    yield .45
+    f.click(("mask", index))
+    yield .4
+    f.click(("advanced", *target))
+    yield .65
+    slider = ("slider", "light", *target, "light_" + key)
+    q = f.hit(slider)
+    source = f.ops.viewer_image()
+    before = np.empty(len(source.pixels), np.float32)
+    source.pixels.foreach_get(before)
+    generation = f.grade._compositing["started"]
+    draws = p.drag_preview.draws
+    f.g.invoke(None, f.ctx, f.event(*q))
+    assert ui.drag_preview and ui.drag_preview.get("adjustment") == "light"
+    # Finish away from neutral and keep this edit during the entire case.
+    yield from f.glide(q, 45, 0, 60)
+    yield from f.glide((q[0]+45, q[1]), -81, 0, 90)
+    frames = p.drag_preview.draws-draws
+    assert frames >= 90 and generation == f.grade._compositing["started"], (frames, generation)
+    f.g.exit(None, f.ctx, False)
+    yield from settled()
+    edits = f.grade.light_edits(settings)
+    assert edits and any(i == index and k == key for i, k, _ in edits)
+    after = np.empty_like(before)
+    f.ops.viewer_image().pixels.foreach_get(after)
+    assert np.array_equal(before[3::4], after[3::4])
+    affected = np.any(before.reshape(-1,4) != after.reshape(-1,4), axis=1)
+    changed = int(affected.sum())
+    assert changed, "Light control did not change the Viewer"
+    mask, (ys, xs) = session.masks[index]
+    # Blender pixels are bottom up. Check both the crop and holes in the mask.
+    inside = affected.reshape(session.mixer.base.shape[:2])[::-1][ys, xs]
+    outside = changed - int(np.count_nonzero(inside & (mask > 0)))
+    assert not outside, (case, "Lighting escaped the mask", outside)
+    del before, after, affected, inside
+    f.result["light_stack"] = dict(target=item.name, key=key, draws=frames, changed=changed,
+                                    gain=getattr(item,"light_"+key), active=True, previews=0,
+                                    outside=outside, alpha_exact=True)
+    print("LIGHT ACTIVE", case, f.result["light_stack"], flush=True)
+    f.click(("close_advanced",))
+    yield .25
+    ui.tab, settings.index, ui.list_top, ui.no_active = saved
+    ui.scroll = 0.
+    f.area.tag_redraw()
+    yield .45
+    return edits
+
+
 # Capture after timed work, never inside a drag or between timed samples.
 def instrument(steps):
+    edits = None
+    last_state = None
     try:
-        yield from steps
+        for pause in steps:
+            yield pause
+            # Advanced performs its own multi-pass sweep. The render case
+            # intentionally invalidates the first result before recovering.
+            if case in {"advanced", "render"}:
+                continue
+            if edits is None:
+                if f.ops.read_count:
+                    edits = yield from light_gesture()
+                continue
+            state = getattr(f.p.ui, "drag_preview", None)
+            if not state or "released" in state:
+                last_state = None
+                continue
+            if state.get("raw_input"):
+                assert state.get("light_edits") == edits, (case, "Stale replay lighting")
+                if state.get("shown") is not None:
+                    assert state.get("light_uploaded") == edits, (case, "Unlit GPU input")
+            elif id(state) != last_state:
+                prefix = f.ops.display_prefix
+                assert prefix and prefix[0] == f.ops._prefix_signature(f.ctx.scene), "Unlit display input"
+            if id(state) != last_state:
+                f.result["light_stack"]["previews"] += 1
+                last_state = id(state)
+        if case == "render":
+            # Use only the successful render following the cancel callback.
+            edits = yield from light_gesture()
+        if case == "feedback":
+            assert edits and f.result["reset"] and not f.grade.light_edits(f.ctx.scene.crypto_color)
+            f.result["light_stack"]["reset_exact"] = True
+        elif case != "advanced":
+            # Undo/redo can replace the original scene RNA object.
+            scene = f.ctx.scene
+            assert edits and f.grade.light_edits(scene.crypto_color) == edits, (case, "Light edit lost")
+            assert f.grade.tree_of(scene).get("cf_light_stack"), (case, "Missing compositor light branch")
+            if case in {"drag", "quality", "pixels", "cache", "uv", "layers"}:
+                assert f.result["light_stack"]["previews"], (case, "No lit replay checked")
     finally:
         try:
             bpy.ops.screen.screenshot(filepath=str(output.with_suffix(".png")))
@@ -433,4 +618,5 @@ def instrument(steps):
             f.result["capture_error"] = str(exc)
 
 
-f.steps = instrument(f.steps)
+if os.environ.get("CF_TEST_INTERACTIVE") != "1":
+    f.steps = instrument(f.steps)

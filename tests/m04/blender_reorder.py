@@ -20,9 +20,10 @@ def exercise():
     s.layer="CryptoObject"
     scene.cycles.device="GPU"
     prefs=ctx.preferences.addons["cycles"].preferences
-    prefs.compute_device_type="OPTIX"
+    prefs.compute_device_type="METAL" if sys.platform=="darwin" else "OPTIX"
     prefs.refresh_devices()
-    for device in prefs.devices:device.use=device.type=="OPTIX" and "5080" in device.name
+    for device in prefs.devices:
+        device.use=device.type==prefs.compute_device_type and (sys.platform=="darwin" or "5080" in device.name)
     assert any(d.use for d in prefs.devices)
     assert bpy.ops.render.render()=={"FINISHED"}
     deadline=clock()+75

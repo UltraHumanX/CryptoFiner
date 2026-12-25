@@ -35,7 +35,7 @@ class UVEditor(unittest.TestCase):
         self.ctx = NS(scene=NS(as_pointer=lambda: 3), view_layer=NS(use_pass_uv=True))
         self.path = ("mask", 0, "layer:0")
         self.ui = NS(inspector=self.path, image_move=self.path, overlay_scale=1.5,
-                     uv_layer=42, press_version=5, box=None, side_box=None, sheet_box=None,
+                     uv_layer=42, press_version=5, box=None, side_box=None, advanced_box=None, sheet_box=None,
                      hits=[], size_hidden=False, sheet=None, line=None)
         self.screen = (-13., 27., 787., 507.)
         env = dict(np=np, math=math, ops=self.ops, ui=self.ui, props=NS(muted=False),
@@ -45,6 +45,17 @@ class UVEditor(unittest.TestCase):
                    INK=(0, 0, 0), GUIDE=0, ACCENT_DOWN=0, TEXT=0)
         exec(CODE, env)
         self.p = NS(**env)
+
+    def test_retired_light_slider_does_not_capture_next_press(self):
+        self.ui.advanced = ("CryptoObject", "Other")
+        self.ui.advanced_box = (80, 90, 150, 100)
+        for key, expected in (
+                (("slider", "light", "CryptoObject", "Cube", "light_emission"), ("background",)),
+                (("number", "light", "CryptoObject", "Cube", "light_emission"), ("background",)),
+                (("section", "light"), ("section", "light")),
+                (("slider", "light", "CryptoObject", "Other", "light_emission"), None)):
+            self.ui.hits = [(key, 100, 110, 50, 25, None)]
+            self.assertEqual(self.p._find(120, 120)[0], expected or key)
 
     def frame(self):
         return self.p._uv_frame(self.ctx, self.settings, self.path)
@@ -156,7 +167,7 @@ class UVEditor(unittest.TestCase):
 
     def test_controls_remain_reachable_at_high_zoom_and_under_inspector(self):
         canvas=NS(u=1.,width=800,height=550)
-        self.ui.presented=NS(box=(640,100,150,420),side_box=(510,100,120,420),sheet_box=None)
+        self.ui.presented=NS(box=(640,100,150,420),side_box=(510,100,120,420),advanced_box=None, sheet_box=None)
         center=np.array((400.,250.))
         for p in ((1050.,950.),(610.,370.),(-500.,-900.),(405.,1000.)):
             corner=np.array(p)
@@ -171,7 +182,7 @@ class UVEditor(unittest.TestCase):
         # 1600 x 900 recording, with a second panel over the right half.
         self.ui.box=(1220,140,365,735)
         self.ui.side_box=(850,84,364,791)
-        self.ui.presented=NS(box=self.ui.box,side_box=self.ui.side_box,sheet_box=None)
+        self.ui.presented=NS(box=self.ui.box,side_box=self.ui.side_box,advanced_box=None, sheet_box=None)
         canvas=NS(u=1.,width=1600,height=900,hit=lambda *args: self.ui.hits.append(args),shape=Mock())
         self.screen=(0.,0.,1600.,900.)
         self.g.image_scale=73.45

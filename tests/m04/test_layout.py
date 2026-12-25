@@ -37,6 +37,9 @@ class LayoutTests(unittest.TestCase):
                            layer="OBJECT", grade_view="VIEW", min_pixels=5, out_dir="/tmp")
         self.context = NS(scene=NS(crypto_color=self.settings, ccb_preview=NS(image=None, stops=[])),
                           area=NS(tag_redraw=Mock()))
+        self.settings.id_data=self.context.scene
+        self.context.scene.render=NS(engine="CYCLES")
+        self.settings.light_pass=False
         self.p.update(ui=self.ui, _owner=lambda st, path: st, _undo_step=Mock(),
                       _close_inspector=Mock(), grade=NS(request=Mock(), curve_node=lambda _: None),
                       _compare_magnet=lambda _: True, _scale_percent=lambda _: 100,
@@ -89,6 +92,7 @@ class LayoutTests(unittest.TestCase):
         self.p["_picture_tab"](c,self.settings,self.context)
         self.assertFalse(any(s[1]=="Fill Opacity" for s in seen))
         self.assertEqual([s for s in seen if s[1]=="Show Clipping"],[("settings","Show Clipping")])
+        self.assertEqual([s for s in seen if s[1]=="Light Passes"],[("settings","Light Passes")])
         self.assertIn(("gradients",False),seen)
         self.assertIn(("effects",False),seen)
         self.assertIn(("settings",True),seen)

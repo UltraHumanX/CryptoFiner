@@ -37,9 +37,11 @@ class PassStatus(unittest.TestCase):
         self.images = Images({"Render Result": self.image})
         self.env = dict(bpy=NS(data=NS(images=self.images)), rendering=Mock(return_value=False),
                         _render_failed=False, re=re, grade=NS(view_layer=lambda scene, layer: layer))
-        load(self.env, "ops.py", {"_PASS_FLAGS", "PASS_PROPS", "_render_config", "_pass_data",
+        load(self.env, "ops.py", {"_BASE_FLAGS", "_LIGHT_FLAGS", "_TRANSMISSION_FLAGS", "_PASS_FLAGS",
+                                 "lighting", "_retained_lighting", "PASS_PROPS", "_render_config", "_pass_data",
                                  "NO_RENDER", "_pass_source", "_needs_uv", "_pass_requirements",
-                                 "enable_required", "missing_passes", "pass_status"})
+                                 "enable_required", "missing_passes", "pass_status",
+                                 "configure_lighting", "_wants_lighting", "_matching_lighting", "lighting_for"})
 
     def state(self):
         return self.env["pass_status"](self.context)[0]
@@ -74,6 +76,96 @@ class PassStatus(unittest.TestCase):
         self.assertEqual(self.state(), "STALE")
         self.data("Beauty.CryptoAsset")
         self.assertEqual(self.state(), "READY")
+
+    def test_lighting_requires_opt_in_and_cycles(self):
+        flags = self.env["_LIGHT_FLAGS"]
+        configure = self.env["configure_lighting"]
+        for prop in flags.values():
+            setattr(self.layer, prop, False)
+        self.assertFalse(configure(self.context))
+        self.settings.light_pass = True
+        self.scene.render.engine = "BLENDER_EEVEE"
+        self.assertFalse(configure(self.context))
+        self.assertTrue(all(not getattr(self.layer, prop) for prop in flags.values()))
+        self.scene.render.engine = "CYCLES"
+        self.assertTrue(configure(self.context))
+        self.assertTrue(all(getattr(self.layer, prop) for prop in flags.values()))
+        self.assertTrue(configure(self.context))
+        self.layer.update_render_passes.assert_called_once_with()
+        self.assertTrue(self.enable())
+        self.data()
+        self.assertEqual(self.state(), "STALE")
+        self.data(*("Beauty." + name for name in flags))
+        self.assertEqual(self.state(), "READY")
+        self.settings.light_pass = False
+        self.assertFalse(configure(self.context))
+        self.assertTrue(all(getattr(self.layer, prop) for prop in flags.values()))
+
+    def test_lighting_session_checks_source_and_matte(self):
+        self.settings.light_pass = True
+        self.settings.layer = "CryptoMaterial"
+        self.settings.items = [NS(name="Mat")]
+        self.env["bpy"].context = self.context
+        self.env["_can_read"] = lambda scene: True
+        self.image.has_data = True
+        session = NS(origin=self.env["_pass_source"](self.scene), layer="CryptoMaterial",
+                     names=("Mat",), view_layer="Beauty")
+        self.env["lighting"] = session
+        current = self.env["lighting_for"]
+        self.assertIs(current(self.scene), session)
+        for obj, attr, value in ((self.settings, "layer", "CryptoObject"),
+                                 (self.settings.items[0], "name", "Other"),
+                                 (self.layer, "name", "Different"),
+                                 (self.scene, "frame_current", 2),
+                                 (self.image.render_slots, "active_index", 1),
+                                 (self.scene.render, "engine", "BLENDER_EEVEE")):
+            old = getattr(obj, attr)
+            setattr(obj, attr, value)
+            self.assertIsNone(current(self.scene))
+            setattr(obj, attr, old)
+        self.assertIs(current(self.scene), session)
+
+    def test_transmission_flags_are_separate_and_toggles_preserve_valid_data(self):
+        configure = self.env["configure_lighting"]
+        base = self.env["_LIGHT_FLAGS"]
+        glass = self.env["_TRANSMISSION_FLAGS"]
+        self.layer.use_pass_shadow_catcher = False
+        for prop in (*base.values(), *glass.values()):
+            setattr(self.layer, prop, False)
+        self.settings.light_transmission = True
+        self.assertFalse(configure(self.context))
+        self.assertTrue(self.enable())
+        self.assertFalse(any(getattr(self.layer, p) for p in (*base.values(), *glass.values())))
+        self.settings.light_pass = True
+        self.settings.light_transmission = False
+        self.assertTrue(configure(self.context))
+        self.assertFalse(any(getattr(self.layer, p) for p in glass.values()))
+        self.settings.light_transmission = True
+        self.assertEqual(self.env["missing_passes"](self.context), list(glass))
+        self.assertTrue(configure(self.context))
+        self.assertTrue(all(getattr(self.layer, p) for p in glass.values()))
+        self.assertFalse(self.layer.use_pass_shadow_catcher)
+        self.data(*("Beauty." + name for name in base))
+        self.assertEqual(self.state(), "STALE")
+        self.data(*("Beauty." + name for name in (*base, *glass)))
+        self.assertEqual(self.state(), "READY")
+        self.env["bpy"].context = self.context
+        self.env["_can_read"] = lambda scene: True
+        session = NS(origin=self.env["_pass_source"](self.scene), layer="CryptoObject",
+                     names=(), view_layer="Beauty", transmission=True)
+        self.env["lighting"] = session
+        self.settings.light_pass = False
+        self.assertFalse(configure(self.context))
+        self.assertIsNone(self.env["lighting"])
+        self.settings.light_pass = True
+        self.assertTrue(configure(self.context))
+        self.assertIs(self.env["lighting"], session)
+        self.settings.light_pass = False
+        configure(self.context)
+        self.scene.frame_current += 1
+        self.settings.light_pass = True
+        configure(self.context)
+        self.assertIsNone(self.env["lighting"])
 
     def test_missing_matte_offers_uv_without_requiring_it_for_other_edits(self):
         self.settings.layer = "CryptoMaterial"

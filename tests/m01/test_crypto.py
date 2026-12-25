@@ -1,9 +1,13 @@
 """Standalone Cryptomatte fixtures; no bpy needed."""
 import importlib
+import ast
 import json
 from pathlib import Path
+import struct
 import sys
+import tempfile
 import types
+from typing import NamedTuple
 from unittest.mock import patch
 
 import numpy as np
@@ -33,12 +37,18 @@ header = dict(channels=[(name,2,1,1) for name in channels],
 header["parts"] = [dict(metadata={},dataWindow=(42,-2,46,0),channels=header["channels"])]
 assert crypto.list_layers({"channels":[(prefix+"00.R",2,1,1)]})[prefix] == []
 with patch.object(crypto.exr,"read_file",return_value=b""), \
-     patch.object(crypto.exr,"read_header",return_value=header), \
-     patch.object(crypto.exr,"read_channels",return_value=(header,channels)):
+     patch.object(crypto.exr,"read_header",return_value=header) as parse, \
+     patch.object(crypto.exr,"_read_validated",return_value=channels) as batch:
     for backend in (native.lib,None):
         native.lib = backend
         assert crypto.mmh3_32(b"",42) == 0x087fcd5c
+        parse.reset_mock()
+        batch.reset_mock()
         _,w,h,masks,image = crypto.decode("", "CryptoObject",min_pixels=1,view_layer="Left")
+        parse.assert_called_once_with(b"")
+        batch.assert_called_once()
+        assert batch.call_args.args[1] is header
+        assert not batch.call_args.args[2]("Left.DiffDir.R")
         assert (w,h) == (5,3) and len(masks)==1
         m = masks[0]
         assert m["name"]=="Box" and m["offset"]==(1,3) and m["pixels"]==2
@@ -54,4 +64,87 @@ with patch.object(crypto.exr,"read_file",return_value=b""), \
             else:
                 raise AssertionError("Mismatched or non-finite data accepted")
             channels["Left.Combined.R"][0,0] = 1
+
+def check_light_worker():
+    """Run the actual worker and parser without loading bpy or a native backend."""
+    env = dict(crypto=crypto, NamedTuple=NamedTuple,
+               light_mix=importlib.import_module("cf_fixture.light_mix"),
+               gradient_mask=importlib.import_module("cf_fixture.gradient_mask"))
+    tree = ast.parse((root / "ops.py").read_text(encoding="utf-8"))
+    tree.body = [node for node in tree.body if isinstance(node, (ast.ClassDef, ast.FunctionDef))
+                 and node.name in ("LightingSession", "_decode_render")]
+    exec(compile(tree, "ops.py", "exec"), env)
+    worker = env["_decode_render"]
+
+    def attr(name, kind, value):
+        return name.encode() + b'\0' + kind.encode() + b'\0' + struct.pack('<i', len(value)) + value
+
+    def encode(planes):
+        names = sorted(planes)
+        chlist = b"".join(n.encode() + b"\0" + struct.pack("<iB3xii", 2, 0, 1, 1) for n in names)
+        window = struct.pack("<iiii", 0, 0, 4, 2)
+        head = (struct.pack("<II", crypto.exr.MAGIC, 2) + attr("channels", "chlist", chlist + b"\0")
+                + attr("dataWindow", "box2i", window) + attr("displayWindow", "box2i", window)
+                + attr("compression", "compression", b"\0") + b"\0")
+        blocks = [struct.pack("<ii", y, 20 * len(names)) + b"".join(planes[n][y].tobytes() for n in names)
+                  for y in range(3)]
+        return head + b"".join(struct.pack("<Q", len(head) + 24 + y*len(blocks[0]))
+                               for y in range(3)) + b"".join(blocks)
+
+    with tempfile.TemporaryDirectory() as folder:
+        path = Path(folder) / "render.exr"
+        args = path, "CryptoMaterial", ["Box"], 1, "Left"
+        planes = {k.replace("CryptoObject", "CryptoMaterial"): v.copy() for k, v in channels.items()}
+        path.write_bytes(encode(planes))
+        decoded, session = worker(args, (), True, [])
+        assert session is None and len(decoded[3]) == 1
+        for name in env["light_mix"].EMBEDDED:
+            for c in "RGB":
+                planes[f"Left.{name}.{c}"] = np.full((3, 5), .5, np.float32)
+        planes["Left.Combined.A"][1, 3] = .8
+        path.write_bytes(encode(planes))
+        with patch.object(crypto.exr, "read_file", wraps=crypto.exr.read_file) as read, \
+             patch.object(crypto.exr, "read_header", wraps=crypto.exr.read_header) as parse, \
+             patch.object(crypto.exr, "_read_part", wraps=crypto.exr._read_part) as batch:
+            observed = []
+            decoded, session = worker(args, (123,), True, observed)
+            read.assert_called_once()
+            parse.assert_called_once()
+            batch.assert_called_once()
+        assert session.names == ("Box",) and session.layer == "CryptoMaterial"
+        assert "Left.Emission" in observed[0] and session.origin == (123,)
+        assert not session.masks[0][0].flags.writeable
+        np.testing.assert_array_equal(session.masks[0][0], [[.9375]])
+        assert session.influence[0]["diffuse_direct"] == .25
+        assert session.influence[0]["emission"] == .5
+        assert session.influence[0]["transmission_direct"] == 0.
+        assert not session.transmission
+        np.testing.assert_array_equal(session.mixer.base, decoded[4][::-1])
+        assert worker(args, (), False, [])[1] is None
+        for name in env["light_mix"].TRANSMISSION:
+            for c in "RGB":
+                planes[f"Left.{name}.{c}"] = np.full((3, 5), .25, np.float32)
+        # A partial set must not combine similar names or neighboring layers.
+        missing = planes.pop("Left.Transmission Color.B")
+        planes["Other.Transmission Color.B"] = missing
+        planes["Left.My Transmission Color.B"] = missing
+        path.write_bytes(encode(planes))
+        observed = []
+        _, partial = worker(args, (), True, observed)
+        assert not partial.transmission and partial.influence == session.influence
+        assert "Left.Transmission Direct" not in observed[0]
+        planes["Left.Transmission Color.B"] = missing
+        path.write_bytes(encode(planes))
+        observed = []
+        with patch.object(crypto.exr, "_read_part", wraps=crypto.exr._read_part) as batch:
+            _, glass = worker(args, (), True, observed)
+            batch.assert_called_once()
+        assert glass.transmission and glass.influence[0]["transmission_direct"] == .0625
+        assert glass.influence[0]["transmission_indirect"] == .0625
+        assert glass.influence[0]["diffuse_direct"] == .25
+        assert all("Left." + name in observed[0] for name in env["light_mix"].TRANSMISSION)
+        assert worker(args, (), False, [])[1] is None
+
+
+check_light_worker()
 print("M01 crypto PASS")

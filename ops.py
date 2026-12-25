@@ -5,6 +5,7 @@ import struct
 import tempfile
 import threading
 import time
+from typing import NamedTuple
 
 import sys
 import bpy
@@ -14,7 +15,7 @@ from . import native, managed_files
 from bpy.app.handlers import persistent
 from mathutils import Color
 
-from . import colorspace, crypto, grade, photoshop, props, tokens
+from . import colorspace, crypto, grade, gradient_mask, light_mix, photoshop, props, tokens
 
 PASS_PROPS = {"CryptoObject": "use_pass_cryptomatte_object",
               "CryptoMaterial": "use_pass_cryptomatte_material",
@@ -368,7 +369,15 @@ def script_items(settings):
             for it in settings.items]
 
 
-_PASS_FLAGS = {"Combined": "use_pass_combined", **PASS_PROPS, "UV": "use_pass_uv"}
+_LIGHT_FLAGS = {"Diffuse Direct": "use_pass_diffuse_direct", "Diffuse Indirect": "use_pass_diffuse_indirect",
+                "Diffuse Color": "use_pass_diffuse_color", "Glossy Direct": "use_pass_glossy_direct",
+                "Glossy Indirect": "use_pass_glossy_indirect", "Glossy Color": "use_pass_glossy_color",
+                "Emission": "use_pass_emit"}
+_TRANSMISSION_FLAGS = {"Transmission Direct": "use_pass_transmission_direct",
+                       "Transmission Indirect": "use_pass_transmission_indirect",
+                       "Transmission Color": "use_pass_transmission_color"}
+_BASE_FLAGS = {"Combined": "use_pass_combined", **PASS_PROPS, "UV": "use_pass_uv"}
+_PASS_FLAGS = {**_BASE_FLAGS, **_LIGHT_FLAGS, **_TRANSMISSION_FLAGS}
 _render_config = None
 _pass_data = None
 
@@ -395,6 +404,10 @@ def _pass_requirements(context, uv=False, *, missing_only=False):
     check_uv = not missing_only or not getattr(layer, "use_pass_uv", False)
     if uv or (check_uv and _needs_uv(settings)):
         required.append("UV")
+    if scene.render.engine == "CYCLES" and getattr(settings, "light_pass", False):
+        required.extend(_LIGHT_FLAGS)
+        if getattr(settings, "light_transmission", False):
+            required.extend(_TRANSMISSION_FLAGS)
     for kind in required:
         if kind not in _PASS_FLAGS or not hasattr(layer, _PASS_FLAGS[kind]):
             return (), kind + " unavailable on this engine"
@@ -463,7 +476,7 @@ def enable_required(context, all_types=False, *, uv=False):
     if problem or rendering():
         return False
     layer = context.view_layer
-    if all_types and not all(hasattr(layer, prop) for prop in _PASS_FLAGS.values()):
+    if all_types and not all(hasattr(layer, prop) for prop in _BASE_FLAGS.values()):
         return False
     legacy = all_types and not layer.ccb_all_passes
     if legacy:
@@ -730,7 +743,7 @@ class CCB_OT_save_graded(bpy.types.Operator):
 
 
 MASK_VALUES = ("feather", "fill_type", "color", "enabled", "fill", "mix_mode", "keep_light", "exposure", "hue", "saturation",
-               "highlights", "shadows", "vibrance", "temperature", "contrast", "tint")
+               "highlights", "shadows", "vibrance", "temperature", "contrast", "tint", *grade.LIGHT_FIELDS)
 
 
 GRADIENT_VALUES = ("tint_source","pos_a","pos_b","image_x","image_y","image_scale","image_rotation","paint", "label", "enabled", "color_a", "color_b", "alpha_a", "alpha_b", "kind", "mode", "opacity", "angle",
@@ -967,6 +980,100 @@ def _source_key(scene):
     return (scene.session_uid, scene.crypto_color.layer, slot)
 
 
+class LightingSession(NamedTuple):
+    origin: tuple
+    layer: str
+    view_layer: str
+    mixer: light_mix.Mixer
+    names: tuple
+    masks: list
+    influence: list
+    transmission: bool
+    shadow: tuple | None = None
+
+
+lighting = None
+_retained_lighting = None
+
+
+def _wants_lighting(scene):
+    return scene.render.engine == "CYCLES" and getattr(scene.crypto_color, "light_pass", False)
+
+
+def configure_lighting(context):
+    """Run on the main thread when the owner opts into Cycles light passes."""
+    global lighting, _retained_lighting
+    if lighting is not None:
+        _retained_lighting = lighting
+    lighting = None
+    if not _wants_lighting(context.scene) or rendering():
+        return False
+    layer = grade.view_layer(context.scene, context.view_layer)
+    flags = _LIGHT_FLAGS
+    if getattr(context.scene.crypto_color, "light_transmission", False):
+        flags = {**flags, **_TRANSMISSION_FLAGS}
+    if not all(hasattr(layer, prop) for prop in flags.values()):
+        return False
+    changed = False
+    for prop in flags.values():
+        if not getattr(layer, prop):
+            setattr(layer, prop, True)
+            changed = True
+    if changed:
+        layer.update_render_passes()
+    # A toggle changes the next render's flags, never the existing EXR.
+    # Reinstate only data still matching this mask generation and source.
+    lighting = _matching_lighting(context.scene, _retained_lighting)
+    return True
+
+
+def lighting_for(scene):
+    """Return only the current render's session, including after undo/slot changes."""
+    return _matching_lighting(scene, lighting)
+
+
+def _matching_lighting(scene, session):
+    if (session is None or not _wants_lighting(scene) or not _can_read(scene)
+            or (_render_config is not None and _render_config[0] != session.origin)
+            or session.layer != scene.crypto_color.layer or session.origin != _pass_source(scene)
+            or not bpy.data.images["Render Result"].has_data
+            or session.view_layer != grade.view_layer(scene, bpy.context.view_layer).name
+            or len(session.names) != len(scene.crypto_color.items)
+            or any(item.name != name for item, name in zip(scene.crypto_color.items, session.names))):
+        return None
+    return session
+
+
+def _decode_render(args, origin, with_lighting, passes, check=lambda: None):
+    """Worker input is plain Python data. Never retain the file or a Blender object."""
+    snapshots = []
+    decoded = crypto.decode(*args, check=check, on_passes=passes.append,
+                            rgb_passes=light_mix.EMBEDDED if with_lighting else (),
+                            optional_rgb_passes=light_mix.TRANSMISSION if with_lighting else (),
+                            optional_groups=(("Shadow Catcher",),) if with_lighting else (),
+                            on_snapshot=snapshots.append)
+    if not snapshots:
+        return decoded, None
+    _, _, _, masks, combined = decoded
+    snapshot = snapshots.pop()
+    transmission = all(name in snapshot.passes for name in light_mix.TRANSMISSION)
+    mixer = light_mix.Mixer(snapshot, transmission=transmission, check=check)
+    shadow = snapshot.passes.get("Shadow Catcher")
+    del snapshot
+    weights = []
+    for mask in masks:
+        check()
+        factor = gradient_mask.factor(mask["mask"], mask["window"], combined[..., 3], 0.)
+        if factor is None:
+            raise ValueError("Invalid light pass coverage")
+        factor[0].setflags(write=False)
+        weights.append(factor)
+    names = tuple(mask["name"] for mask in masks)
+    influence = mixer.influence(weights, check=check)
+    return decoded, LightingSession(origin, args[1], args[-1], mixer, names, weights, influence,
+                                    transmission, shadow)
+
+
 def owners_of(scene):
     if (mask_map is not None and scene.name == mask_map_scene
             and _can_read(scene) and _mask_source == _source_key(scene)):
@@ -989,7 +1096,9 @@ def _owner_map(masks,check=lambda:None):
 
 
 def _store_mask_map(masks, scene=None, owners=None, combined=None, display=None):
+    global lighting, _retained_lighting
     global mask_map, mask_map_version, mask_map_scene, mask_owners, uv_pass, uv_valid, preview_source, raw_preview_source, _mask_source
+    lighting = _retained_lighting = None
     preview_masks.clear()
     preview_source=None
     raw_preview_source=None
@@ -1049,8 +1158,12 @@ class CCB_OT_read(bpy.types.Operator):
                 return {"CANCELLED"}
             passes = []
             try:
-                base, w, h, masks, combined = crypto.decode(
-                    *_decode_args(scene, context.view_layer, exr_path), on_passes=passes.append)
+                args = _decode_args(scene, context.view_layer, exr_path)
+                origin = _pass_source(scene)
+                want = _wants_lighting(scene)
+                thread, box = _aside(lambda: _decode_render(args, origin, want, passes))
+                thread.join()
+                (base, w, h, masks, combined), session = _waited(box)
             finally:
                 _pass_data = (_pass_source(scene), passes[0]) if passes else None
             display = _display_of(scene, result, combined, folder)
@@ -1068,7 +1181,8 @@ class CCB_OT_read(bpy.types.Operator):
             settings.status = "Could not write masks: %s" % exc
             self.report({"ERROR"}, settings.status)
             return {"CANCELLED"}
-        matched = _apply_masks(scene, folder, masks, measured, jobs, combined=combined, display=display)
+        matched = _apply_masks(scene, folder, masks, measured, jobs, combined=combined, display=display,
+                               session=session)
         settings.status=""
         self.report({"INFO"}, "%s: %d masks in %.1f s%s" % (
             base, len(masks), time.time() - t0, ", rules matched: %d" % matched if matched else ""))
@@ -1110,9 +1224,9 @@ def _measure(masks, combined, display,check=lambda:None):
     return measured
 
 
-def _apply_masks(scene, folder, masks, measured, jobs, owners=None, combined=None, display=None):
+def _apply_masks(scene, folder, masks, measured, jobs, owners=None, combined=None, display=None, session=None):
     """The new masks into the scene, what was set on them stays with their names."""
-    global read_count
+    global read_count, lighting, _retained_lighting
     settings = scene.crypto_color
     # Before version 2 colours were stored scene-linear; don't carry them over.
     old = ({it.name: _mask_values(it) for it in [*settings.stash, *settings.items]}
@@ -1168,11 +1282,14 @@ def _apply_masks(scene, folder, masks, measured, jobs, owners=None, combined=Non
     # The list is sorted by area, so a new render may move the selected mask.
     found = settings.items.find(selected)
     settings.index = found if found >= 0 else min(settings.index, max(len(settings.items) - 1, 0))
+    _store_mask_map(masks, scene, owners, combined, display)
+    if session is not None and session.origin == _pass_source(scene):
+        _retained_lighting = session
+        lighting = _matching_lighting(scene, session)
     if grade.same_masks(scene):
         grade.sync(scene)
     else:
         grade.rebuild(scene)
-    _store_mask_map(masks, scene, owners, combined, display)
     read_count += 1
     return matched
 
@@ -1638,7 +1755,8 @@ def _read_steps(name, turn, retry=False):
         source = _source_key(scene)
         args = _decode_args(scene, window.view_layer, exr_path)
         origin, passes = _pass_source(scene), []
-        thread, box = _aside(lambda: crypto.decode(*args,check=check,on_passes=passes.append))
+        want = _wants_lighting(scene)
+        thread, box = _aside(lambda: _decode_render(args, origin, want, passes, check))
         while thread.is_alive():
             yield 0.02
         if turn!=_read_turn:return
@@ -1647,7 +1765,7 @@ def _read_steps(name, turn, retry=False):
         if origin != _pass_source(scene):
             return
         _pass_data = (origin, passes[0]) if passes else None
-        _base, _w, _h, masks, combined = _waited(box)
+        (_base, _w, _h, masks, combined), session = _waited(box)
         yield 0.0
         if turn!=_read_turn:return
         display = _display_of(scene, result, combined, folder)
@@ -1666,7 +1784,7 @@ def _read_steps(name, turn, retry=False):
         while batch[2].is_alive():
             yield 0.02
         if (turn != _read_turn or project != bpy.data.filepath or not _can_read(scene)
-                or source != _source_key(scene) or scene.name != name
+                or source != _source_key(scene) or scene.name != name or origin != _pass_source(scene)
                 or args[-1] != grade.view_layer(scene, window.view_layer).name):
             masks_written(batch, discard=True)
             return
@@ -1676,7 +1794,7 @@ def _read_steps(name, turn, retry=False):
             settings.status = "Could not write masks: %s" % exc
             return
         with bpy.context.temp_override(window=window):
-            _apply_masks(scene, folder, masks, measured, jobs, owners, combined, display)
+            _apply_masks(scene, folder, masks, measured, jobs, owners, combined, display, session)
             # Without its own step, Ctrl+Z after a colour would take the masks away too.
             bpy.ops.ed.undo_push(message="Crypto Color Masks")
         settings.status = ""
@@ -1754,7 +1872,8 @@ def _prefix_signature(scene):
             items.append((item.name,item.feather,values,color))
     return (scene.session_uid, scene.render.compositor_precision, scene.render.compositor_device,
             bpy.data.colorspace.working_space, tuple(getattr(settings,k) for k in global_keys),
-            tuple(settings.glare_tint), repr(grade._curve_points(curve)) if curve else '',tuple(items))
+            tuple(settings.glare_tint), repr(grade._curve_points(curve)) if curve else '',tuple(items),
+            grade.light_edits(settings))
 
 
 def _start_prefix_capture(scene):

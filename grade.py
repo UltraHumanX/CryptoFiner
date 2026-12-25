@@ -164,16 +164,23 @@ def _mix(tree, kind="MIX"):
     """(node, A, B, result) of a colour Mix; the compositor has only the shared node."""
     n = tree.nodes.new("ShaderNodeMix")
     n.data_type = "RGBA"
-    n.blend_type = kind
+    if n.blend_type != kind:
+        n.blend_type = kind
+    return n, *_mix_sockets(n)
+
+
+def _mix_sockets(n):
     a = next(s for s in n.inputs if s.name == "A" and s.type == "RGBA")
     b = next(s for s in n.inputs if s.name == "B" and s.type == "RGBA")
-    return n, a, b, next(s for s in n.outputs if s.type == "RGBA")
+    return a, b, next(s for s in n.outputs if s.type == "RGBA")
 
 
 def _math(tree, op, *values, clamp=False):
     n = tree.nodes.new("ShaderNodeMath")
-    n.operation = op
-    n.use_clamp = clamp
+    if n.operation != op:
+        n.operation = op
+    if n.use_clamp != clamp:
+        n.use_clamp = clamp
     for sock, v in zip(n.inputs, values):
         if isinstance(v, (int, float)):
             sock.default_value = v
@@ -603,8 +610,13 @@ def _swap_group(node, group):
     """Blender keeps links over a change of group by the sockets' inner ids, and those
     differ between groups with another number of sockets, or from an older add-on."""
     tree = node.id_data
-    feeding = [(link.from_socket, link.to_socket.name) for socket in node.inputs for link in socket.links]
-    fed = [link.to_socket for link in node.outputs[0].links]
+    feeding, fed = [], []
+    output = node.outputs[0]
+    for link in tree.links:
+        if link.to_node == node:
+            feeding.append((link.from_socket, link.to_socket.name))
+        if link.from_socket == output:
+            fed.append(link.to_socket)
     node.node_tree = group
     for source, name in feeding:
         tree.links.new(source, node.inputs[name])
@@ -710,6 +722,133 @@ def _source(tree, render):
     node_name, out_name = tree.get(SOURCE_KEY, ("", ""))
     node = tree.nodes.get(node_name)
     return node.outputs[out_name] if node and out_name in node.outputs else render.outputs["Image"]
+
+
+# Only the delta from the original contribution belongs on top of Combined.
+# Match Cycles sockets by exact name. Alpha stays on the original image branch.
+LIGHT_PASSES = {
+    "diffuse_direct": ("Diffuse Direct", "Diffuse Color"),
+    "diffuse_indirect": ("Diffuse Indirect", "Diffuse Color"),
+    "glossy_direct": ("Glossy Direct", "Glossy Color"),
+    "glossy_indirect": ("Glossy Indirect", "Glossy Color"),
+    "transmission_direct": ("Transmission Direct", "Transmission Color"),
+    "transmission_indirect": ("Transmission Indirect", "Transmission Color"),
+    "emission": ("Emission", None),
+}
+LIGHT_FIELDS = ("light_enabled", *(prefix + key for prefix in ("light_", "light_color_")
+                                   for key in LIGHT_PASSES))
+_LIGHT = PREFIX + "Light Pass "
+
+
+def light_edits(settings):
+    if not getattr(settings, "light_pass", False) or settings.compare:
+        return ()
+    edits = []
+    transmission = None
+    for i, item in enumerate(settings.items):
+        if not item.enabled or not item.light_enabled:
+            continue
+        for key in LIGHT_PASSES:
+            gain = getattr(item, "light_" + key) / 100.
+            tint = tuple(getattr(item, "light_color_" + key))
+            if gain != 1. or tint != (1., 1., 1.):
+                if key.startswith("transmission_"):
+                    if transmission is None:
+                        from . import ops
+                        session = ops.lighting_for(settings.id_data)
+                        transmission = session is not None and session.transmission
+                    if not transmission:
+                        continue
+                edits.append((i, key, tuple(gain * _linear(v) - 1. for v in tint)))
+    return tuple(edits)
+
+
+def _sync_lighting(tree, nodes, render, settings):
+    """Reuse the live render sockets. A drag changes an RGB multiplier, never an image."""
+    global _writes
+    edits = light_edits(settings)
+    old = tree.get("cf_light_stack", "")
+    if not edits and not old:
+        return
+    scene = settings.id_data
+    if edits:
+        from . import ops
+        if ops.lighting_for(scene) is None or any(
+                name and (name not in render.outputs or not render.outputs[name].enabled)
+                for _, key, _ in edits for name in LIGHT_PASSES[key]):
+            edits = ()
+    topology = repr([(i, key) for i, key, _ in edits]) if edits else ""
+    if old == topology:
+        for i, key, delta in edits:
+            _put(nodes[_LIGHT + f"{i} {key} weight"].inputs[1], delta)
+        return
+    frame = nodes[FRAME]
+    # Keep unaffected per-mask blocks when a pass enters or leaves the sum.
+    # The first mask using a pass owns its colour product, so its removal can
+    # also change the weight input of a surviving block. Resolve all references
+    # from this sync's index, never across undo or a graph rebuild.
+    spare = {name: node for name, node in nodes.items()
+             if name.startswith(_LIGHT) and node.parent == frame}
+
+    def vector(name, operation):
+        node = spare.pop(name, None)
+        if node is None:
+            node = tree.nodes.new("ShaderNodeVectorMath")
+            node.name = name
+            node.parent = frame
+            node.operation = operation
+        return node
+
+    # Socket.links walks the entire compositor. Each destination is visited
+    # once, so a single snapshot suffices even as new sockets are added.
+    feeding = {link.to_socket: link.from_socket for link in tree.links} if spare else {}
+
+    def connect(output, socket):
+        if feeding.get(socket) != output:
+            tree.links.new(output, socket)
+
+    source = _source(tree, render)
+    terms = {}
+    for i, key, delta in edits:
+        label = _LIGHT + f"{i} {key} "
+        if key not in terms:
+            name, tint = LIGHT_PASSES[key]
+            term = render.outputs[name]
+            if tint:
+                product = vector(label + "color", "MULTIPLY")
+                connect(term, product.inputs[0])
+                connect(render.outputs[tint], product.inputs[1])
+                term = product.outputs[0]
+            terms[key] = term
+        # The Cryptomatte coverage is already divided by Combined alpha.
+        weight = vector(label + "weight", "MULTIPLY")
+        connect(terms[key], weight.inputs[0])
+        if tuple(weight.inputs[1].default_value) != delta:
+            weight.inputs[1].default_value = delta
+        scaled = vector(label + "scale", "SCALE")
+        connect(weight.outputs[0], scaled.inputs[0])
+        connect(nodes[PREFIX + f"Factor {i}"].outputs[0], scaled.inputs["Scale"])
+        add = spare.pop(label + "add", None)
+        if add is None:
+            add, a, b, out = _mix(tree, "ADD")
+            add.name = label + "add"
+            add.parent = frame
+            add.inputs[0].default_value = 1.
+        else:
+            a, b, out = _mix_sockets(add)
+        connect(source, a)
+        connect(scaled.outputs[0], b)
+        source = out
+    glare = nodes[PREFIX + "Glare"]
+    add = nodes[PREFIX + "Glare Add"]
+    connect(source, glare.inputs["Image"])
+    connect(source, next(s for s in add.inputs if s.name == "A" and s.type == "RGBA"))
+    if not _glowing(settings):
+        connect(source, nodes[PREFIX + "Straight"].inputs[0])
+    for node in spare.values():
+        tree.nodes.remove(node)
+    tree["cf_light_stack"] = topology
+    _writes += 1
 
 
 def _alpha_convert(tree, name, kind, src):
@@ -843,15 +982,15 @@ def _add_glare(tree, source, render):
     return picture.outputs[0], alpha
 
 
-def _stack_key(settings, render, omit_tail=None, previous_layer=None, removed=(), moved=None):
+def _stack_key(settings, render, truncate=None, previous_layer=None, removed=(), moved=None):
     stacks = []
     for owner in (settings, *settings.items):
         layers = [(g.paint, g.image.name if g.image else "") for g in owner.layers]
         if previous_layer is not None and owner == previous_layer[0]:
             index, paint, name = previous_layer[1:]
             layers[index] = (paint, name)
-        if owner == omit_tail:
-            layers.pop()
+        if truncate is not None and owner == truncate[0]:
+            del layers[truncate[1]:]
         stacks.append((owner.stack_mode, layers))
     if moved:
         index,source,target=moved
@@ -982,16 +1121,21 @@ def _remove_fills(tree, render, settings, nodes, removed):
 
 
 def _append_fill(tree, render, settings, nodes):
-    """Splice one ordinary fill into the chain, preserving downstream links."""
+    """Splice an appended run of pass-through fills without rebuilding other stacks."""
     for i, owner in enumerate((settings, *settings.items), -1):
         n = len(owner.layers)
         key = "Global" if i < 0 else str(i)
         if not n or PREFIX + f"Layer {key} {n-1}" in nodes:
             continue
+        # Only a contiguous new suffix is safe. Validate the entire previous
+        # topology, including other owners, UV availability and image names.
+        first = next(j for j in range(n) if PREFIX + f"Layer {key} {j}" not in nodes)
         if (owner.stack_mode != "PASS"
-                or tree.get("cf_stack") != _stack_key(settings, render, owner)):
+                or any(PREFIX + f"Layer {key} {j}" in nodes for j in range(first+1, n))
+                or (PREFIX + "Stack " + key in nodes) != bool(first)
+                or tree.get("cf_stack") != _stack_key(settings, render, (owner, first))):
             return False
-        previous = (f"Layer {key} {n-2}" if n > 1 else
+        previous = (f"Layer {key} {first-1}" if first else
                     "Picture grad2" if i < 0 else f"grad2 {i}")
         anchor = nodes.get(PREFIX + previous)
         if anchor is None or (i >= 0 and PREFIX + f"Feather {i}" not in nodes):
@@ -1001,15 +1145,18 @@ def _append_fill(tree, render, settings, nodes):
         if not targets or any(not s.node.name.startswith(PREFIX) for s in targets):
             return False
         factor = None if i < 0 else nodes[PREFIX + f"Feather {i}"].outputs["Image"]
-        if n == 1:
+        if first == 0:
             out = _stack(tree, render, owner, key, src, factor)
         else:
-            out = _stack_layer(tree, render, owner.layers[-1], f"Layer {key} {n-1}", src, factor)
+            out = src
+            for j in range(first, n):
+                out = _stack_layer(tree, render, owner.layers[j], f"Layer {key} {j}", out, factor)
         for target in targets:
             tree.links.new(out, target)
         for j, node in enumerate(node for node in tree.nodes if node.name not in nodes):
             node.parent = anchor.parent
             node.location = (anchor.location.x + 220*j, anchor.location.y - 340)
+            nodes[node.name] = node
         return True
     return False
 
@@ -1034,7 +1181,8 @@ def _layer_texture(tree, render, g, name, node):
         dot.operation="DOT_PRODUCT"
         tree.links.new(source,dot.inputs[0])
         shift=make("ShaderNodeMath","UV add"+str(axis))
-        shift.operation="ADD"
+        if shift.operation!="ADD":
+            shift.operation="ADD"
         tree.links.new(dot.outputs["Value"],shift.inputs[0])
         tree.links.new(shift.outputs[0],coords.inputs[axis])
     tree.links.new(split.outputs[2],coords.inputs[2])
@@ -1167,6 +1315,7 @@ def _sync_layers(nodes,owner,key,box,size,active):
     global _writes
     any_on=False
     uv_sources = {}
+    uv_links = None
     for i,g in enumerate(owner.layers):
         node=nodes[PREFIX+"Layer %s %d"%(key,i)]
         usable=g.paint!="IMAGE" or (g.image is not None and node.inputs["Texture"].is_linked)
@@ -1190,7 +1339,12 @@ def _sync_layers(nodes,owner,key,box,size,active):
             if active and g.enabled and g.opacity:
                 coords = uv_sources.setdefault(transform, coords)
             socket = mapping.inputs["UV"]
-            if not socket.is_linked or socket.links[0].from_node != coords:
+            if uv_links is None:
+                # Socket.links scans every link for every texture. Each map
+                # has a distinct destination and is updated once per stack.
+                uv_links = {link.to_socket: link.from_node for link in mapping.id_data.links
+                            if link.to_socket.name == "UV"}
+            if uv_links.get(socket) != coords:
                 mapping.id_data.links.new(coords.outputs[0], socket)
                 _writes += 1
         _sync_gradient(node,g,box,size,active and usable and not (i==0 and _material_tint(owner)),isolated=owner.stack_mode!="PASS")
@@ -1229,6 +1383,7 @@ def rebuild(scene):
     # Keep the branch ready but disconnected while off. Toggling two links
     # must not rebuild masks, curves and all object effects.
     glow, glow_alpha = _add_glare(tree, source, render)
+    tree.pop("cf_light_stack", None)
     tree["cf_bloom_connected"] = _glowing(settings)
     if _glowing(settings):
         source, picture_alpha = glow, glow_alpha
@@ -1504,7 +1659,8 @@ def _sync_glare(nodes, settings):
             alpha = nodes[PREFIX + "Glare Alpha"].outputs[0]
         else:
             render = _base_nodes(tree)[0]
-            source, alpha = _source(tree, render), render.outputs["Alpha"]
+            source = glare.inputs["Image"].links[0].from_socket
+            alpha = render.outputs["Alpha"]
         tree.links.new(source, nodes[PREFIX + "Straight"].inputs[0])
         tree.links.new(alpha, nodes[PREFIX + "Alpha"].inputs["Alpha"])
         tree["cf_bloom_connected"] = enabled
@@ -1559,19 +1715,21 @@ def sync(scene, removed=(), *, moved=None):
     render = _base_nodes(tree)[0]
     signature = _stack_key(settings, render)
     if tree.get("cf_stack") != signature:
+        appended = False
         if moved:
             changed=_move_fill(tree,render,settings,nodes,moved)
         elif removed:
             changed=_remove_fills(tree,render,settings,nodes,removed)
         else:
-            changed=(_append_fill(tree,render,settings,nodes) or
-                     _replace_fill(tree,render,settings,nodes))
+            appended = _append_fill(tree,render,settings,nodes)
+            changed = appended or _replace_fill(tree,render,settings,nodes)
         if not changed:
             rebuild(scene)
             return
         _writes += 1
         tree["cf_stack"] = signature
-        nodes = {n.name: n for n in tree.nodes}
+        if not appended:
+            nodes = {n.name: n for n in tree.nodes}
 
     scene_exposure = nodes[PREFIX + "Scene Exposure"]
     _put(scene_exposure.inputs["Exposure"], settings.scene_exposure)
@@ -1599,6 +1757,7 @@ def sync(scene, removed=(), *, moved=None):
     _sync_log(nodes, settings)
     _sync_vignette(nodes[PREFIX + "Vignette"], settings)
     _sync_glare(nodes, settings)
+    _sync_lighting(tree, nodes, render, settings)
     hue = nodes[PREFIX + "Hue"]
     _put(hue.inputs["Hue"], 0.5 + settings.g_hue)
     _put(hue.inputs["Saturation"], settings.g_saturation)
@@ -1990,6 +2149,7 @@ def _strip(tree):
     if render and output:
         tree.links.new(_source(tree, render), output.inputs[0])
     tree.pop("cf_bloom_connected", None)
+    tree.pop("cf_light_stack", None)
     tree.pop(SOURCE_KEY, None)
 
 

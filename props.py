@@ -34,6 +34,19 @@ def _grade_update(self, context):
         grade.request(self.id_data)
 
 
+def _configure_light_pass(self, context):
+    if not muted:
+        from . import ops
+        ops.configure_lighting(context)
+        grade.request(self.id_data)
+
+
+def _light_gain(label):
+    return FloatProperty(name=label, default=100., min=0., max=400., precision=1,
+                         description="Contribution in percent, 100 preserves the original light",
+                         update=_grade_update)
+
+
 def _color_update(self, context):
     """A colour picked for a mask should show at once, so an unused fill turns on."""
     _live_update(self, context)
@@ -114,6 +127,21 @@ class CCB_Gradient(bpy.types.PropertyGroup):
 
 
 class CCB_Mask(bpy.types.PropertyGroup):
+    light_enabled: BoolProperty(name="Light Pass", default=True, update=_grade_update)
+    light_diffuse_direct: _light_gain("Direct Light")
+    light_diffuse_indirect: _light_gain("Bounce Light")
+    light_glossy_direct: _light_gain("Highlights")
+    light_glossy_indirect: _light_gain("Reflections")
+    light_transmission_direct: _light_gain("Transmission Direct")
+    light_transmission_indirect: _light_gain("Transmission Indirect")
+    light_emission: _light_gain("Emission")
+    light_color_diffuse_direct: _gamma_color("Light Tint", (1., 1., 1.))
+    light_color_diffuse_indirect: _gamma_color("Bounce Tint", (1., 1., 1.))
+    light_color_glossy_direct: _gamma_color("Highlight Tint", (1., 1., 1.))
+    light_color_glossy_indirect: _gamma_color("Reflection Tint", (1., 1., 1.))
+    light_color_transmission_direct: _gamma_color("Transmission Direct Tint", (1., 1., 1.))
+    light_color_transmission_indirect: _gamma_color("Transmission Indirect Tint", (1., 1., 1.))
+    light_color_emission: _gamma_color("Emission Tint", (1., 1., 1.))
     name: StringProperty()
     hash: StringProperty()
     pixels: IntProperty()
@@ -195,6 +223,8 @@ VIEWS = [(v, v, "") for v in ("AgX", "ACES 2.0", "ACES 1.3", "Filmic", "Khronos 
 
 
 class CCB_Settings(bpy.types.PropertyGroup):
+    light_pass: BoolProperty(name="Cycles Light Passes", default=False, update=_configure_light_pass)
+    light_transmission: BoolProperty(name="Transmission", default=False, update=_configure_light_pass)
     # Persistent graph ownership survives disable/re-enable and file reloads.
     grade_initialized: BoolProperty(default=False, options={"HIDDEN"})
     grade_view: EnumProperty(name="View Transform", items=VIEWS, default="ACES 2.0", update=_grade_update,

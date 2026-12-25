@@ -86,6 +86,10 @@ def compare_control(folder, case, builds, summary, lines):
         )
         if trace["replay_differences"] or trace["controls_differences"]:
             summary["errors"][key + "-replay"] = "Gradient controls or fixed-input replay differ"
+    if case == "uv" and "live_input" in row:
+        summary["live_input"] = row["live_input"]
+        lines.append(f"Live Combined changed at {row['live_input']['changed']} pixels, "
+                     f"export differences outside those pixels {row['live_input']['outside']}")
     for export in [False, True] if case == "uv" else [False]:
         label = key + "-" + ("export" if export else case)
         samples = [v for k, v in row["delta"].items() if k.startswith("export-") == export]
@@ -167,6 +171,16 @@ def summarize(folder):
             errors[case] = f"Cannot read evidence: {exc}"
             continue
         for key, data in zip(names, results):
+            lit = data.get("light_stack", {})
+            if case in state.get("lit_cases", []) and not (
+                lit.get("active") and lit.get("changed", 0) > 0 and lit.get("draws", 0) >= 90
+                and lit.get("gain", 100.) != 100.
+            ):
+                errors[key + "-" + case + "-light"] = "Missing active light pass evidence"
+            if lit:
+                summary.setdefault("lit_cases", {})[key + "-" + case] = lit
+                lines.append(f"{key} {case} / {lit['target']} / {lit['key']} {lit['gain']:.1f}%, "
+                             f"{lit['draws']} light frames, {lit['previews']} lit replays")
             if data.get("motion"):
                 summary.setdefault("motion", {})[key + "-" + case] = data["motion"]
                 for move in data["motion"]:
@@ -204,6 +218,39 @@ def summarize(folder):
                         warnings.append(f"{key} {case} blend hover {max(hover)} ms")
             if not data.get("ok") or data.get("error"):
                 errors[key + "-" + case] = "Invalid result"
+            if case == "advanced":
+                fields = ("target", "controls", "changed", "outside_max", "alpha_exact", "reset_exact",
+                          "bypass_exact", "tint_changed", "wheel_draws", "light_motion", "predicted_vs_commit")
+                summary["advanced"] = {name: data.get(name) for name in fields}
+                if (not data.get("changed") or data.get("outside_max") != 0.
+                        or not all(data.get(field) for field in fields[4:])):
+                    errors[key + "-advanced"] = "Missing object lighting checks"
+                motion = data.get("light_motion", {})
+                summary["advanced"].update(pass_drags=data.get("pass_drags"), raw_max=data.get("raw_max"))
+                if motion:
+                    lines.append(f"Light preview {motion['draws']} draws / {motion['samples']} events, "
+                                 f"{motion['distinct']} value changes, "
+                                 f"p95 {motion['p95_ms']:.2f} ms, worst {motion['worst_ms']:.2f} ms")
+                lines.append(f"Advanced Edit on {data.get('target')}, changed {data.get('changed')} pixels, "
+                             f"max outside mask {data.get('outside_max')}")
+            if case == "shadow":
+                if not data.get("shadow_catcher"):
+                    errors[key + "-shadow"] = "Missing Shadow Catcher evidence"
+                else:
+                    summary["shadow_catcher"] = data["shadow_catcher"]
+            if case == "light":
+                light = data.get("light", {})
+                if light.get("engine") != "CYCLES" or not light.get("groups"):
+                    errors[key + "-light"] = "Missing Cycles pass checks"
+                else:
+                    summary["light"] = light
+                    lines.append(f"Cycles RGB passes: {len(light['groups'])}, cold {light['cold_ms']} ms, cached {light['hit_ms']} ms")
+            if case == "cache":
+                checked = data.get("cache_parity", [])
+                summary["cache_parity"] = checked
+                if len(set(checked)) < 3:
+                    errors[key + "-cache"] = "Missing independent cache comparisons"
+                lines.append(f"Full replay matches: {len(checked)} revisions")
             if case == "edges":
                 summary.setdefault("edges", {})[key] = data.get("edges")
                 if not data.get("edges"):
@@ -211,7 +258,7 @@ def summarize(folder):
                 else:
                     lines.append(f"{key} edges: {data['edges']}")
             if (
-                case not in ("adjustments", "safety", "edges")
+                case not in ("adjustments", "safety", "edges", "light", "shadow")
                 and data.get("dll") != builds[backend]["sha256"]
             ):
                 errors[key + "-" + case] = "Invalid result or DLL"
@@ -315,6 +362,7 @@ def summarize(folder):
             item["timer"] = a["timer"]
             item["settle_ms"] = [r["settled"] for r in a["gestures"]]
             item["stage_max_ms"] = a.get("stage_max_ms", {})
+            item["stage_calls"] = a.get("stage_calls", {})
             gaps = {k: v["worst"] for k, v in a["timer"].items() if v["over100"]}
             if gaps:
                 warnings.append(f"{case} UI gaps >100ms: {gaps}")

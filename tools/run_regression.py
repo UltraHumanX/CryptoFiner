@@ -24,7 +24,11 @@ LIBRARY = "cf310.dylib" if MAC else "cf310.dll"
 FRAME_COUNTS = {"pixels": 32, "uv": 6, "layers": 10}
 CASES = {
     "edges": "m01/blender_factor.py",
+    "light": "m01/blender_light_passes.py",
+    "shadow": "m01/blender_shadow_catcher.py",
+    "advanced": "regression/advanced.py",
     "motion": "",
+    "cache": "",
     "drag": "",
     "quality": "",
     "pixels": "",
@@ -40,7 +44,7 @@ CASES = {
     "adjustments": "m04/blender_adjustments.py",
     "safety": "m04/blender_data_safety.py",
 }
-BACKGROUND = {"adjustments", "safety", "edges"}
+BACKGROUND = {"adjustments", "safety", "edges", "light", "shadow"}
 
 
 def digest(path):
@@ -200,6 +204,10 @@ def blender_case(args, work, out, env, monitor, key, case):
         env["CF_MASK_EXR"] = str(work / (case + ".exr"))
     if case == "edges":
         env["CF_EDGE_REPORT"] = str(dst)
+    if case == "light":
+        env["CF_LIGHT_REPORT"] = str(dst)
+    if case == "shadow":
+        env["CF_SHADOW_REPORT"] = str(dst)
     if case in FRAME_COUNTS:
         frames = work / dst.stem
         frames.mkdir()
@@ -220,8 +228,8 @@ def blender_case(args, work, out, env, monitor, key, case):
         cmd.extend([work / "scene.blend", dst])
     stats = run(cmd, dst.with_suffix(".log"), env, monitor, args.timeout)
     if bg:
-        edge = json.loads(dst.read_text("utf8")) if case == "edges" else {}
-        save(dst, {"ok": True, **stats, **edge})
+        extra = json.loads(dst.read_text("utf8")) if case in ("edges", "light", "shadow") else {}
+        save(dst, {"ok": True, **stats, **extra})
         return
     data = json.loads(dst.read_text("utf8"))
     if data.get("error") or not data.get("ok"):
@@ -250,6 +258,16 @@ def blender_case(args, work, out, env, monitor, key, case):
         data["mask_audit"] = json.loads(mask_report.read_text("utf8"))["summary"]
     if key == "repeat":
         data["delta"] = compare_frames(work, case, key)
+        if case == "uv":
+            import numpy as np
+            first, second = work / f"{BACKEND}-uv", work / "repeat-uv"
+            def changed(name):
+                a, b = (np.load(folder / name, mmap_mode="r") for folder in (first, second))
+                return np.any(a != b, axis=-1)
+            raw = changed("inputs/combined.npy")
+            outside = {name: int(np.count_nonzero(changed(name) & ~raw))
+                       for name in data["delta"] if name.startswith("export-")}
+            data["live_input"] = dict(changed=int(raw.sum()), outside=outside)
     save(dst, data)
     return data
 
@@ -270,7 +288,13 @@ def main():
     parser.add_argument("--out", type=Path, default=ROOT / "dist/regression")
     parser.add_argument("--timeout", type=int, default=180)
     parser.add_argument("--cases", nargs="+", choices=list(CASES), default=list(CASES))
+    parser.add_argument("--light-stress", action="store_true",
+                        help="Exercise just the Cycles light controls with long smooth gestures")
+    parser.add_argument("--advanced-ui", action="store_true",
+                        help="Open the private Advanced Edit scene for manual use until Blender closes")
     args = parser.parse_args()
+    if args.advanced_ui or args.light_stress:
+        args.cases = ["advanced"]
     if len(set(args.cases)) != len(args.cases) or args.timeout <= 0:
         parser.error("Cases must be unique and timeout positive")
     if sys.platform not in ("win32", "darwin") or not __debug__:
@@ -298,6 +322,7 @@ def main():
 def execute(args, out):
     state = {
         "controls": [case for case in args.cases if case in FRAME_COUNTS],
+        "lit_cases": [case for case in args.cases if case not in BACKGROUND and case != "advanced"],
         "core_sha256": digest(ROOT / "core.rs"),
         "backend": BACKEND,
         "skipped": [],
@@ -320,7 +345,9 @@ def execute(args, out):
 
     with tempfile.TemporaryDirectory(prefix="CF-regression-", dir=args.scene.parent) as tmp:
         work = Path(tmp)
-        shutil.copyfile(args.scene, work / "scene.blend")
+        # Distinguish side-by-side manual sessions without touching an older window.
+        source = work / (time.strftime("CryptoFiner-Manual-%H%M%S.blend") if args.advanced_ui else "scene.blend")
+        shutil.copyfile(args.scene, source)
         env = {
             k: v for k, v in os.environ.items() if not k.startswith(("BLENDER_USER_", "CF_TEST_"))
         }
@@ -337,10 +364,25 @@ def execute(args, out):
             path.mkdir()
             env[k] = str(path)
         env["PYTHONNOUSERSITE"] = "1"
+        if args.light_stress:
+            env["CF_TEST_LIGHT_STRESS"] = "1"
         env["TMPDIR"] = env["TEMP"]
         state["builds"] = build(args, work, out)
         save(out / "progress.json", state)
         key = BACKEND
+        if args.advanced_ui:
+            env.update(CF_CASE="advanced", CF_SCRIPT=CASES["advanced"], CF_TEST_INTERACTIVE="1")
+            with (out / "advanced.log").open("wb") as log:
+                options = dict(env=env, stdout=log, stderr=sp.STDOUT, check=True)
+                base = ["--disable-autoexec", "--offline-mode", "--python-exit-code", "1"]
+                sp.run([args.blender, "-b", "--factory-startup", *base, "--python-expr",
+                        "import bpy; bpy.context.preferences.view.show_splash=False; bpy.ops.wm.save_userpref()"],
+                       timeout=60, **options)
+                sp.run([args.blender, *base, "-P", TEST / "blender_probe.py", "--", work / key / "cfprobe",
+                        source, out / "advanced.json"], **options)
+            if not (out / "advanced.json").exists() or not json.loads((out / "advanced.json").read_text("utf8")).get("ready"):
+                raise RuntimeError("Advanced Edit did not open. See advanced.log and advanced.json")
+            return 0
         check(
             key + "-native",
             lambda key=key: run(

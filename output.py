@@ -69,9 +69,21 @@ def _sample(data, x, y, w, h):
     return row(y0) * (1 - fy) + row(y1) * fy
 
 
+def shadow_factor(bg, width, height):
+    """Only use a supplied receiver pass on its own background, never on Combined."""
+    if not getattr(bg, "shadow_strength", 0.):
+        return None
+    from . import ops
+    session = ops.lighting_for(bg.id_data)
+    if session and session.shadow and session.shadow[0].shape == (height, width):
+        return session.shadow
+    return None
+
+
 def composite(rgba, bg):
     """Modify only a private display buffer. Selection coverage is already applied."""
     h, w = rgba.shape[:2]
+    shadow = shadow_factor(bg, w, h)
     if bg.paint == "GRADIENT":
         from . import grade
         line = grade.gradient_line(bg, (0., 0., 1., 1.), (w, h))
@@ -93,7 +105,11 @@ def composite(rgba, bg):
             paint = _sample(data, x, y, w, h)
         rgb = block[..., :3]
         behind = 1 - alpha
-        light = rgb ** 2.2 * alpha + paint[..., :3] * behind
+        background = paint[..., :3]
+        if shadow:
+            factor = np.stack([channel[start:start+len(block)] for channel in shadow], axis=2)
+            background = background * (1. + bg.shadow_strength * .01 * (factor - 1.))
+        light = rgb ** 2.2 * alpha + background * behind
         alpha += paint[..., 3:] * behind
         np.divide(light, alpha, out=light, where=alpha > 0)
         np.clip(light, 0, 1, out=light)

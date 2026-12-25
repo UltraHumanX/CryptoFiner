@@ -17,11 +17,34 @@ class MaskPick(unittest.TestCase):
         self.env = dict(np=np, math=math, preview_masks={}, mask_map_version=0,
                         _source_key=lambda scene: scene.name, _can_read=lambda scene: True)
         for file, names in (("ops.py", {"_owner_map", "_store_mask_map", "owners_of"}),
-                            ("panel.py", {"_mask_at", "_mask_texture"})):
+                            ("panel.py", {"_mask_at", "_mask_texture", "_select_mask", "_wheel_active",
+                                          "_retire_sheet", "_clear_sheet_hits"})):
             tree = ast.parse((ROOT / file).read_text(encoding="utf-8"))
             tree.body = [node for node in tree.body
                          if isinstance(node, ast.FunctionDef) and node.name in names]
             exec(compile(tree, file, "exec"), self.env)
+
+    def test_advanced_follows_canvas_and_list_without_opening_itself(self):
+        items = [NS(name=name, layers=[], fill_type="SOLID", light_glossy_direct=gain)
+                 for name, gain in (("card", 120.), ("plane_001", 400.))]
+        settings = NS(items=items, layer="CryptoObject", index=0)
+        ui = NS(advanced=("CryptoObject", "card"), advanced_position=(123, 350),
+                sheet=(("colorwheel", "light_color", "CryptoObject", "card", "glossy_direct"),),
+                sheet_hits=None, list_top=0, tab="mask", anim=NS(sweep=lambda: 0.))
+        self.env.update(ui=ui, _close_inspector=lambda: None, time=NS(time=lambda: 0.),
+                        motion=NS(selection_start=lambda *a: ()), ops=NS(mask_map_version=5),
+                        MASK_ROWS=6, _schedule=lambda *a: None, _fade_tick=None, FLASH=1.)
+        select = self.env["_select_mask"]
+        select(settings, 1, resume=True)
+        self.assertEqual(ui.advanced, ("CryptoObject", "plane_001"))
+        self.assertIsNone(ui.sheet)
+        select(settings, 0)
+        self.assertEqual(ui.advanced, ("CryptoObject", "card"))
+        self.assertEqual(ui.advanced_position, (123, 350))
+        self.assertEqual([it.light_glossy_direct for it in items], [120., 400.])
+        ui.advanced = None
+        select(settings, 1, resume=True)
+        self.assertIsNone(ui.advanced)
 
     def test_texture_keeps_adjacent_ids_above_float_precision(self):
         types = NS(Buffer=lambda kind, size, data: data.reshape(size),

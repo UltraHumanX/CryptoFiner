@@ -128,19 +128,3 @@ def write_devicelink(path, lut, description):
     assert len(header) == 128
     with open(path, "wb") as f:
         f.write(header + struct.pack(">I", len(tags)) + table + body)
-
-
-def apply_lut(lut, img):
-    """Trilinear lookup of an (..., 3) 0..1 image through lut[b, g, r]."""
-    n = lut.shape[0]
-    x = np.clip(img, 0.0, 1.0) * (n - 1)
-    i0 = np.minimum(np.floor(x).astype(int), n - 2)
-    f = x - i0
-    r0, g0, b0 = i0[..., 0], i0[..., 1], i0[..., 2]
-    fr, fg, fb = f[..., 0:1], f[..., 1:2], f[..., 2:3]
-    out = 0.0
-    for db, wb in ((0, 1 - fb), (1, fb)):
-        for dg, wg in ((0, 1 - fg), (1, fg)):
-            for dr, wr in ((0, 1 - fr), (1, fr)):
-                out = out + lut[b0 + db, g0 + dg, r0 + dr] * (wb * wg * wr)
-    return out

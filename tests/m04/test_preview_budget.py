@@ -4,6 +4,7 @@ import math
 from pathlib import Path
 from types import SimpleNamespace
 import unittest
+from unittest.mock import Mock
 
 
 class PreviewBudget(unittest.TestCase):
@@ -13,6 +14,29 @@ class PreviewBudget(unittest.TestCase):
         self.env = dict(_ready={}, _refresh={}, _reuse=None, LIMIT=512 * 1024**2)
         exec(compile(ast.Module(body=[fn], type_ignores=[]), "<replay budget>", "exec"), self.env)
         self.fits = self.env["_fits_replay"]
+
+    def test_light_button_reuses_only_previous_clean_global(self):
+        tree = ast.parse((Path(__file__).resolve().parents[2] / "drag_preview.py").read_text(encoding="utf-8"))
+        functions = [n for n in tree.body if isinstance(n, ast.FunctionDef)
+                     and n.name in {"_retain_siblings", "is_global_adjustment"}]
+        scene = SimpleNamespace(session_uid=5, crypto_color=object())
+        self.env.update(ops=SimpleNamespace(mask_map_version=7),
+                        grade=SimpleNamespace(_compositing=dict(started=9, finished=9), light_edits=lambda _: ()))
+        exec(compile(ast.Module(body=functions, type_ignores=[]), "<light reset>", "exec"), self.env)
+        edit = (5, 7, ("picture",), "adjustment", False, ())
+        for index, (version, opts) in enumerate(((8, {}), (7, {}), (8, dict(released=8)),
+                (8, dict(light_edits=())), (8, dict(feather_tiles={1: True})),
+                (8, dict(raw_input=False)), (8, dict(fixed=None)))):
+            state = dict(edit_key=edit, raw_input=True, fixed=("same",), light_edits=((0, "emission", (1.,)*3),))
+            state.update(opts)
+            self.env["_ready"]["global"] = ((edit,version,version),state)
+            self.env["_refresh"].clear()
+            self.env["_retain_siblings"](scene, "test")
+            if index:
+                self.assertFalse(self.env["_refresh"], (version, opts))
+            else:
+                self.assertNotIn("global", self.env["_ready"])
+                self.assertEqual(self.env["_refresh"]["global"], ((edit,9,9),state))
 
     def test_ten_full_resolution_layers_fit_once(self):
         atlas = SimpleNamespace(width=6497, height=8149)
@@ -49,3 +73,96 @@ class PreviewBudget(unittest.TestCase):
         self.assertEqual(size(source[::-1],frame,(0,0,1,1),100), (976,2048))
         self.assertEqual(size((64,32),frame,box,100), (64,32))
         self.assertEqual(size((2048,1),frame,(0,0,0,0),100), (256,1))
+
+
+class ViewerReuse(unittest.TestCase):
+    def setUp(self):
+        import numpy as np
+        tree = ast.parse((Path(__file__).resolve().parents[2] / "drag_preview.py").read_text(encoding="utf-8"))
+        names = {"_viewer_key", "_check_viewer", "_viewer_pixels", "_viewer_region", "clear_cache"}
+        functions = [n for n in tree.body if isinstance(n, ast.FunctionDef) and n.name in names]
+        self.scene = SimpleNamespace(session_uid=1, crypto_color=SimpleNamespace(light_pass=True))
+        self.viewer = SimpleNamespace(session_uid=2, size=(8, 6), pixels=Mock())
+        self.viewer.pixels.foreach_get.side_effect = lambda data: data.fill(1.00001)
+        self.env = dict(np=np, _ready={}, _refresh={}, _warm_attempt={}, _viewer_cache=None,
+                        grade=SimpleNamespace(_compositing=dict(started=3, finished=3)),
+                        ops=SimpleNamespace(mask_map_version=4), uv_preview=Mock(),
+                        _viewer_texture=Mock(), _texture=Mock())
+        exec(compile(ast.Module(body=functions, type_ignores=[]), "<viewer reuse>", "exec"), self.env)
+        self.region = self.env["_viewer_region"]
+
+    def test_only_same_generation_and_exact_crop_share(self):
+        texture = SimpleNamespace(width=4, height=3)
+        key = self.env["_viewer_key"](self.scene, self.viewer)
+        self.env["_ready"]["local"] = None, dict(viewer_key=key, offset=(1, 2), base_tex=texture)
+        args = self.scene, self.viewer, 1, 2, 4, 3
+        self.assertIs(self.region(*args), texture)
+        self.viewer.pixels.foreach_get.assert_not_called()
+        for roi in ((0, 2, 4, 3), (1, 2, 3, 3), (1, 2, 4, 2)):
+            self.assertIsNot(self.region(self.scene, self.viewer, *roi), texture)
+            self.assertEqual(self.env["_viewer_texture"].call_args.args[0].shape, (roi[3], roi[2], 4))
+        self.viewer.pixels.foreach_get.assert_called_once()
+        for roi in ((-1, 0, 1, 1), (0, 0, 0, 4), (7, 0, 2, 2), (0, 4, 1, 3)):
+            with self.assertRaises(ValueError):
+                self.region(self.scene, self.viewer, *roi)
+        for i in range(len(key)):
+            stale = list(key)
+            stale[i] = None
+            self.env["_ready"]["local"][1]["viewer_key"] = tuple(stale)
+            self.assertIsNot(self.region(*args), texture)
+
+    def test_viewer_replacement_and_resize_retire_prepared_slots(self):
+        read = self.env["_viewer_pixels"]
+        read(self.scene, self.viewer)
+        for field, value in (("session_uid", 9), ("size", (4, 6))):
+            self.env["_ready"]["global"] = object()
+            setattr(self.viewer, field, value)
+            pixels = read(self.scene, self.viewer)
+            self.assertFalse(self.env["_ready"])
+            self.assertEqual(pixels.shape, (*self.viewer.size[::-1], 4))
+        self.assertEqual(self.viewer.pixels.foreach_get.call_count, 3)
+
+    def test_large_light_viewer_upload_preserves_float32(self):
+        self.viewer.size = (1024, 1024)
+        self.region(self.scene, self.viewer, 0, 0, 1024, 1024)
+        self.env["_viewer_texture"].assert_not_called()
+        pixels = self.env["_texture"].call_args.args[0]
+        self.assertEqual(pixels.dtype, self.env["np"].float32)
+        self.assertGreater(float(pixels[-1, -1, 3]), 1.)
+
+
+class RawMaskTiles(unittest.TestCase):
+    def test_compact_tiles_match_full_masks_for_offset_windows(self):
+        import numpy as np
+        tree = ast.parse((Path(__file__).resolve().parents[2] / "drag_preview.py").read_text(encoding="utf-8"))
+        names = {"_intersection", "_raw_tile", "_tile_window"}
+        functions = [n for n in tree.body if isinstance(n, ast.FunctionDef) and n.name in names]
+        env = dict(np=np)
+        exec(compile(ast.Module(body=functions, type_ignores=[]), "<compact tiles>", "exec"), env)
+        pack = env["_raw_tile"]
+        rng = np.random.default_rng(815)
+        for i in range(120):
+            def window():
+                y, x = rng.integers(0, 20, 2)
+                h, w = rng.integers(1, 25, 2)
+                return slice(y, y+h), slice(x, x+w)
+
+            roi, source = window(), window()
+            full = np.zeros((44, 44), np.float32)
+            values = rng.random(full[source].shape, dtype=np.float32)
+            values[values < .6] = 0
+            full[source] = values
+            active = (rng.random(full[roi].shape) > .5).astype(np.float32)
+            expected = full[roi]
+            result = pack((values,source),roi,active)
+            if not np.any(expected * active):
+                self.assertIs(result, False)
+                continue
+            tile, bounds = result
+            self.assertTrue(np.shares_memory(tile, values))
+            ys, xs = np.nonzero(expected)
+            self.assertEqual(bounds,(slice(ys.min(),ys.max()+1),slice(xs.min(),xs.max()+1)))
+            actual = np.zeros_like(expected)
+            actual[bounds] = tile
+            np.testing.assert_array_equal(actual.view(np.uint32),expected.view(np.uint32))
+        self.assertIsNone(pack(None, roi, active))
