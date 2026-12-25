@@ -26,6 +26,10 @@ def check_outputs(scene, image, item):
             assert tuple(source.size)==(2000,2000)
             pixels=np.empty(len(source.pixels),np.float32)
             source.pixels.foreach_get(pixels)
+            if os.getenv("CF_FRAMES"):
+                target=Path(os.environ["CF_FRAMES"])/("export-"+Path(path).stem+".npy")
+                if not target.exists():
+                    np.save(target,pixels.reshape(2000,2000,4))
             return hashlib.sha256(pixels).hexdigest()
         finally:
             bpy.data.images.remove(source)
@@ -204,6 +208,9 @@ def exercise():
             assert not np.array_equal(*frames[:2]), (count,paint)
             assert all(np.isfinite(frame).all() for frame in frames)
             hashes = [hashlib.sha256(frame).hexdigest() for frame in frames]
+            if os.getenv("CF_FRAMES"):
+                for index,frame in enumerate(frames):
+                    np.save(Path(os.environ["CF_FRAMES"])/f"stack-{paint}-{count}-{index}",frame)
             assert generation == f.grade._compositing["started"]
         finally:
             p._set_fill_value(st,path,layer,"opacity",original)

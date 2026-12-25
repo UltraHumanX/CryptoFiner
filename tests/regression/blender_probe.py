@@ -44,10 +44,10 @@ if case in ("pixels", "uv", "layers"):
     def freeze_render(image, scene, path, kind, *args, **kwargs):
         result = save_render(image, scene, path, kind, *args, **kwargs)
         if kind == "EXR" and Path(path).name == "render.exr":
-            if shared.exists():
-                shutil.copyfile(shared, path)
-            else:
+            if os.environ["CF_VARIANT"] == "gnu" and not shared.exists():
                 shutil.copyfile(path, shared)
+            else:
+                shutil.copyfile(shared, path)
         return result
 
     f.ops._save_render = freeze_render
@@ -166,6 +166,9 @@ def stress():
             if i >= 120:
                 data = np.array(ui.drag_preview["output"].read(), dtype=np.float32, copy=True)
                 assert np.isfinite(data).all()
+                np.save(
+                    Path(os.environ["CF_FRAMES"]) / f"drag-{len(results)}-{key}-{i - 120}", data
+                )
                 samples.append(hashlib.sha256(data).hexdigest())
                 del data
         assert f.grade._compositing["started"] == generation

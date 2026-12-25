@@ -19,6 +19,7 @@ from catalog import RUNTIME, runtime_sections
 ROOT = Path(__file__).resolve().parents[1]
 TEST = ROOT / "tests/regression"
 BACKENDS = ("gnu", "msvc-lto")
+FRAME_COUNTS = {"pixels": 32, "uv": 6, "layers": 10}
 CASES = {
     "drag": "",
     "pixels": "",
@@ -156,18 +157,53 @@ def build(args, work, out):
     return versions
 
 
+def pixel_delta(reference, candidate):
+    import numpy as np
+
+    a, b = (np.load(path, allow_pickle=False) for path in (reference, candidate))
+    if a.shape != b.shape or not a.size or a.size % 4:
+        raise ValueError(f"Incompatible RGBA shapes {a.shape} and {b.shape}")
+    delta = np.abs(np.subtract(a, b, dtype=np.float64)).reshape(-1, 4)
+    if not np.isfinite(delta).all():
+        raise ValueError(f"Nonfinite pixels in {candidate.name}")
+    peak = delta.max(axis=1)
+    return dict(
+        pixels=len(peak),
+        changed=int(np.count_nonzero(peak)),
+        over_8bit=int(np.count_nonzero(peak > 1 / 255)),
+        max_abs=float(peak.max()),
+        mean_abs=float(delta.mean()),
+        alpha_max=float(delta[:, 3].max()),
+        identical=a.tobytes() == b.tobytes(),
+    )
+
+
+def compare_frames(work, case, key):
+    ref = work / f"gnu-{case}"
+    other = work / f"{key}-{case}"
+    names = {path.name for path in ref.glob("*.npy")}
+    if len(names) != FRAME_COUNTS[case] or names != {path.name for path in other.glob("*.npy")}:
+        raise ValueError(f"Missing or mismatched {case} frames")
+    return {name: pixel_delta(ref / name, other / name) for name in sorted(names)}
+
+
 def blender_case(args, work, out, env, monitor, key, case):
     dst = out / f"{key}-{case}.json"
-    addon = work / key / "cfprobe"
+    addon = work / ("gnu" if key == "gnu-repeat" else key) / "cfprobe"
     env = dict(
         env,
         CF_CASE=case,
+        CF_VARIANT=key,
         CF_SCRIPT=CASES[case],
         CF_TEST_LARGE_UV=str(int(case == "uv")),
         CF_TEST_LOCAL=str(int(case == "uv")),
         CF_TEST_UV="1",
     )
     bg = case in BACKGROUND
+    if case in FRAME_COUNTS:
+        frames = work / dst.stem
+        frames.mkdir()
+        env["CF_FRAMES"] = str(frames)
     cmd = [
         args.blender,
         *(["-b", "--factory-startup"] if bg else []),
@@ -194,6 +230,8 @@ def blender_case(args, work, out, env, monitor, key, case):
     if not dst.with_suffix(".png").is_file():
         raise RuntimeError(data.get("capture_error", "Missing screenshot"))
     data.update(stats)
+    if case in FRAME_COUNTS and key != "gnu":
+        data["delta"] = compare_frames(work, case, key)
     save(dst, data)
     return data
 
@@ -242,6 +280,7 @@ def main():
 
 def execute(args, out):
     state = {
+        "controls": [case for case in args.cases if case in FRAME_COUNTS],
         "core_sha256": digest(ROOT / "core.rs"),
         "baseline_zip_sha256": digest(args.baseline) if args.baseline else None,
         "git": sp.check_output(["git", "rev-parse", "HEAD"], cwd=ROOT, text=True).strip(),
@@ -322,7 +361,12 @@ def execute(args, out):
         )
         monitor = (gpu_reader(),)
         for i, case in enumerate(args.cases):
-            for key in BACKENDS[:: 1 if case in ("pixels", "uv", "layers") or i % 2 == 0 else -1]:
+            order = (
+                ("gnu", "gnu-repeat", "msvc-lto")
+                if case in FRAME_COUNTS
+                else BACKENDS[:: 1 if i % 2 == 0 else -1]
+            )
+            for key in order:
                 check(
                     key + "-" + case,
                     lambda key=key, case=case: blender_case(

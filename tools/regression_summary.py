@@ -20,6 +20,47 @@ def metrics(data):
     return rows
 
 
+def compare_control(folder, case, builds, summary, lines):
+    rows = [load(folder / f"{key}-{case}.json") for key in ("gnu", "gnu-repeat", "msvc-lto")]
+    ref = rows[0]
+    if not ref.get("input_sha256") or any(
+        row.get(field) != ref.get(field)
+        for row in rows[1:]
+        for field in ("input_sha256", "devices", "renderer", "blender")
+    ):
+        raise ValueError("Different source render or environment")
+    if rows[1]["dll"] != builds["gnu"]["sha256"] or not rows[1]["ok"]:
+        raise ValueError("Invalid GNU repeat")
+    if rows[1]["delta"].keys() != rows[2]["delta"].keys():
+        raise ValueError("Different frame sets")
+    for key, row in zip(("gnu-repeat", "msvc-lto"), rows[1:]):
+        for export in [False, True] if case == "uv" else [False]:
+            label = key + "-" + ("export" if export else case)
+            samples = [v for k, v in row["delta"].items() if k.startswith("export-") == export]
+            count = sum(v["pixels"] for v in samples)
+            changed = sum(v["changed"] for v in samples)
+            mismatch = sum(not v["identical"] for v in samples)
+            stats = dict(
+                frames=len(samples),
+                different_frames=mismatch,
+                pixels=count,
+                changed=changed,
+                changed_pct=100 * changed / count,
+                over_8bit=sum(v["over_8bit"] for v in samples),
+                mean_abs=sum(v["mean_abs"] * v["pixels"] for v in samples) / count,
+                max_abs=max(v["max_abs"] for v in samples),
+                alpha_max=max(v["alpha_max"] for v in samples),
+            )
+            summary.setdefault("pixel_deltas_vs_gnu", {})[label] = stats
+            lines.append(
+                f"{label} vs GNU: {mismatch}/{len(samples)} frames differ, "
+                f"{changed}/{count} pixels ({stats['changed_pct']:.6g}%), "
+                f"MAE {stats['mean_abs']:.6g}, max {stats['max_abs']:.6g}, alpha max {stats['alpha_max']:.6g}"
+            )
+            if mismatch and key == "gnu-repeat":
+                summary["errors"][label] = "GNU repeat is not bit-exact"
+
+
 def summarize(folder):
     state = load(folder / "progress.json")
     errors = state["errors"].copy()
@@ -44,6 +85,7 @@ def summarize(folder):
     peaks = {key: {"peak_rss_mb": 0, "board_mb": 0} for key in names}
     expected = ["gnu-native", "msvc-lto-native", "bench", "m03", "m04"]
     expected.extend(key + "-" + case for case in state["cases"] for key in names)
+    expected.extend("gnu-repeat-" + case for case in state.get("controls", []))
     for label in expected:
         if label not in state["passed"] and label not in errors:
             errors[label] = "Missing or interrupted check"
@@ -67,6 +109,11 @@ def summarize(folder):
         labels = [key + "-" + case for key in names]
         if not all(k in state["passed"] for k in labels):
             continue
+        if case in state.get("controls", []) and "gnu-repeat-" + case in state["passed"]:
+            try:
+                compare_control(folder, case, builds, summary, lines)
+            except (OSError, KeyError, ValueError, TypeError, ZeroDivisionError) as exc:
+                errors[case + "-control"] = f"Cannot compare frames: {exc}"
         try:
             a, b = [load(folder / (k + ".json")) for k in labels]
         except (OSError, ValueError) as exc:
