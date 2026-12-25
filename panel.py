@@ -190,7 +190,7 @@ class State:
     preset_dirty=False
     entry = None
     inspector = None
-    advanced = advanced_box = advanced_position = None
+    advanced = closing_advanced = advanced_box = advanced_position = advanced_hits = None
     sheet = None
     preset_confirm = None
     sheet_box = None
@@ -4845,7 +4845,7 @@ def _panel_ready(context):
 
 
 _PRESENTED_FIELDS=("hits","notice_boxes","overlay_scale","box","side_box","advanced_box","sheet_box","sheet_hits",
-                   "side_hits","handle_hits","uv_hit","tab_limits","closing_sheet_box",
+                   "side_hits","advanced_hits","handle_hits","uv_hit","tab_limits","closing_sheet_box",
                    "tab_visual","line","drawn_size","size_hidden","wipe_zone","button_keys",
                    "scroll_max","side_scroll_max","sheet_scroll_max","sheet_row_height")
 PresentedFrame=namedtuple("PresentedFrame",("generation","at",*_PRESENTED_FIELDS))
@@ -4886,15 +4886,21 @@ def draw(context):
         view.anim.finish(presented)
 
 
+def _retire_hits(span):
+    if not span:return
+    start,end=span
+    ui.hits=ui.hits[:start]+ui.hits[end:]
+    # A fill, Advanced Edit and a color wheel can all be open at once.
+    for name in ("advanced_hits","sheet_hits"):
+        later=getattr(ui,name,None)
+        if later and later[0]>=end:
+            a,b=later
+            setattr(ui,name,(a-(end-start),b-(end-start)))
+
+
 def _retire_editor_hits():
-    # Remove in reverse paint order so the earlier indices remain valid.
-    for span in (ui.side_hits,ui.handle_hits):
-        if span:
-            start,end=span
-            ui.hits=ui.hits[:start]+ui.hits[end:]
-            if ui.sheet_hits:
-                a,b=ui.sheet_hits
-                ui.sheet_hits=(a-(end-start),b-(end-start))
+    _retire_hits(ui.side_hits)
+    _retire_hits(ui.handle_hits)
     ui.side_hits=ui.handle_hits=ui.line=ui.uv_hit=None
 
 
@@ -4946,7 +4952,7 @@ def _inspect(settings,path):
     ui.upload_error=None
     if not ui.inspector:
         ui.side_folded=False
-        ui.anim.visibility("inspector",True,motion.INSPECTOR,restart=not getattr(ui,"closing_side",None))
+        _show_inspector("inspector",getattr(ui,"closing_side",None))
     ui.closing_side=None
     ui.inspector=path
     if path[0]=="mask":
@@ -5152,7 +5158,7 @@ def _surface(c,x,y,w,h,radius):
     c.shape(x,y,w,h,PANEL,radius,edge=EDGE,edge_w=1)
 
 
-def _tool_fold(name,folded,title,actions,u,opening=1.):
+def _tool_fold(name,folded,title,actions,u,opening=1.,width=None):
     phase=ui.anim.track(name,float(folded),motion.INSPECTOR_OPEN)
     if opening!=1.:phase=1.-opening*(1.-phase)
     if phase==0.:return 0.,0.,0.
@@ -5160,7 +5166,7 @@ def _tool_fold(name,folded,title,actions,u,opening=1.):
     if title is None:return height,0.,0.  # Fixed-width tab strip.
     # Follow the notice arc in both directions at native font size.
     reserve=design.TITLE_INSET+20+design.ACTION_OFFSET+(actions-1)*design.TOOL_ACTION_STEP
-    travel=max(0.,(WIDTH-reserve)*u-_width(title,design.TYPE_TITLE*u))
+    travel=max(0.,(WIDTH*u if width is None else width)-reserve*u-_width(title,design.TYPE_TITLE*u))
     cap=design.HEADER_HEIGHT*u
     if phase<.5:
         # Preserve the spring's return through the full-size endpoint.
@@ -5271,11 +5277,71 @@ _LIGHT_LABELS = (("glossy_direct","Highlights"),("glossy_indirect","Reflections"
                  ("emission","Emission"))
 
 
+def _show_inspector(channel,closing):
+    # Reopening an exiting window must preserve both position and velocity.
+    ui.anim.visibility(channel,True,motion.INSPECTOR,restart=not closing)
+
+
+def _inspector_progress(channel,visible):
+    progress=ui.anim.visibility(channel,visible,motion.INSPECTOR,initial=float(visible))
+    if not visible and not ui.anim.moving(channel):
+        ui.anim.discard((ui.region,"tool_fade",channel))
+        return None
+    return progress
+
+
+def _inspector_window(c,channel,title,origin,w,full_h,progress,closing,*,folded=False):
+    """Shared floating header, reveal, body clipping and retiring hit lifetime."""
+    advanced=channel=="advanced"
+    drag,close=(("advanced_drag",),("close_advanced",)) if advanced else (("side_drag",),("close_inspector",))
+    u=c.u
+    fold,trim,bend=_tool_fold("advanced_fold" if advanced else "side_fold",folded,title,
+                              1 if advanced else 2,u,progress,w)
+    x0,t0=origin
+    t0,h=_fold_geometry(c,t0,full_h,fold)
+    box,x,rest=_window_pose(c,drag,x0+trim,t0-h-bend,w-trim,h)
+    bottom=box[1]
+    head=design.TOOL_HEADER_HEIGHT*u
+    c.px,c.pw=x-trim,w
+    c.x0,c.x1=c.px+design.TITLE_INSET*u,c.px+w-design.TITLE_INSET*u
+    before=len(ui.hits)
+    c.alpha*=_tool_alpha(channel,progress,closing)
+    visible=_tool_window(c,box,x,rest,title,drag,close,fold,progress)
+    body_start=len(ui.hits)
+    try:
+        if fold>=.65 or not visible:return
+        c.alpha*=_body_visibility(fold)
+        c.y=bottom+h-head
+        c.clip=(bottom,c.y)
+        gpu.state.scissor_test_set(True)
+        try:
+            gpu.state.scissor_set(int(x),int(bottom),int(box[2]),max(1,int(h-head)))
+            yield None
+        finally:
+            gpu.state.scissor_test_set(False)
+            c.clip=None
+        if folded:del ui.hits[body_start:]
+    finally:
+        if closing or not visible:
+            del ui.hits[before:]
+            visible=None
+        span=(before,len(ui.hits)) if len(ui.hits)>before else None
+        if advanced:
+            ui.advanced_box,ui.advanced_hits=visible,span
+        else:
+            ui.side_box,ui.side_hits=visible,span
+
+
 def _draw_advanced(c,settings,px,top):
     # Follow explicit mask selections. Tabs, empty clicks and the fill editor
     # do not change this window's target or close it.
-    if not ui.advanced:return
-    path=("light",*ui.advanced)
+    target=ui.advanced or ui.closing_advanced
+    if not target:return
+    progress=_inspector_progress("advanced",bool(ui.advanced))
+    if progress is None:
+        ui.closing_advanced=None
+        return
+    path=("light",*target)
     item=_owner(settings,path)
     session=ops.lighting_for(settings.id_data)
     rows=[]
@@ -5309,15 +5375,13 @@ def _draw_advanced(c,settings,px,top):
     if ui.side_box and not ui.advanced_position:
         x0=ui.side_box[0]-w-8*u
         if x0<8*u:x0,t0=px-w-8*u,ui.side_box[1]-8*u
-    key=("advanced_drag",)
-    box,x,rest=_window_pose(c,key,x0,t0-h,w,h)
-    progress=ui.anim.visibility("advanced",True,motion.INSPECTOR,initial=1.)
-    ui.advanced_box=_tool_window(c,box,x,rest,"Advanced Edit",key,("close_advanced",),opening=progress)
-    if not ui.advanced_box or progress<.65:return
-    c.alpha*=motion.smooth_unit((progress-.65)/.35)
-    c.px,c.pw=x,w
-    c.x0,c.x1=x+inset*u,x+w-inset*u
-    c.y=box[1]+h-(design.TOOL_HEADER_HEIGHT+name_step)*u
+    for _ in _inspector_window(c,"advanced","Advanced Edit",(x0,t0),w,h,progress,ui.closing_advanced):
+        _gap(c,name_step)
+        _advanced_body(c,target,path,item,rows,setup,message,tint_step,footer)
+
+
+def _advanced_body(c,target,path,item,rows,setup,message,tint_step,footer):
+    u=c.u
     status=[]
     if item and not item.enabled:status.append("Hidden")
     if rows and not item.light_enabled:status.append("Bypassed")
@@ -5327,9 +5391,9 @@ def _draw_advanced(c,settings,px,top):
         state="  ·  ".join(status)
         name_width-=_width(state,design.TYPE_VALUE*u)+12*u
         c.text(c.x1,baseline,state,MUTED,design.TYPE_VALUE,right=True)
-    c.text(c.x0,baseline,c.fit(ui.advanced[1],name_width,design.TYPE_BODY),TEXT)
+    c.text(c.x0,baseline,c.fit(target[1],name_width,design.TYPE_BODY),TEXT)
     if message:
-        if setup:_switch(c,"Light Passes",("light_setup",),settings.light_pass)
+        if setup:_switch(c,"Light Passes",("light_setup",),False)
         _gap(c,design.SLIDER_STEP)
         c.text(c.x0,c.y+design.CONTROL_BASELINE*u,c.fit(message,c.x1-c.x0,design.TYPE_VALUE),MUTED,design.TYPE_VALUE)
         return
@@ -5337,7 +5401,7 @@ def _draw_advanced(c,settings,px,top):
         c.x0+=tint_step*u
         _slider(c,path,("light_"+k,label,0.,400.,"%.1f%%"))
         c.x0-=tint_step*u
-        swatch=("light_color",*ui.advanced,k)
+        swatch=("light_color",*target,k)
         rgb=tuple(getattr(item,"light_color_"+k))
         _elastic(c,swatch,c.x0-u,c.y+4*u,18*u,18*u,(*rgb,1.),9*u,
                  edge=(*TEXT[:3],.45 if c.hovered(swatch) else .22),edge_w=1)
@@ -5345,8 +5409,8 @@ def _draw_advanced(c,settings,px,top):
     _gap(c,footer)
     half=(c.x1-c.x0-8*u)/2
     _button(c,c.x0,half,c.y,"Bypass" if item.light_enabled else "Enable",
-            ("light_toggle",*ui.advanced),not item.light_enabled)
-    _button(c,c.x0+half+8*u,half,c.y,"Reset Light",("light_reset",*ui.advanced))
+            ("light_toggle",*target),not item.light_enabled)
+    _button(c,c.x0+half+8*u,half,c.y,"Reset Light",("light_reset",*target))
 
 
 def _draw_inspector(c,settings,px,top):
@@ -5358,10 +5422,8 @@ def _draw_inspector(c,settings,px,top):
         not global_layer and path[1]!=settings.index)):
         _close_inspector()
         closing=ui.closing_side
-    target=float(bool(ui.inspector))
-    progress=ui.anim.visibility("inspector",bool(target),motion.INSPECTOR,initial=target)
-    if not target and not ui.anim.moving("inspector"):
-        ui.anim.discard((ui.region,"tool_fade","inspector"))
+    progress=_inspector_progress("inspector",bool(ui.inspector))
+    if progress is None:
         ui.closing_side=None
         return
     g=_owner(settings,path)
@@ -5373,10 +5435,9 @@ def _draw_inspector(c,settings,px,top):
     w=WIDTH*u
     # The measurement pass uses local widths only.
     layout_x=max(8*u,px-8*u-w)
-    before=len(ui.hits)
     if closing:ui.side_scroll=closing[1]
     c.px,c.pw=layout_x,w
-    c.x0,c.x1=layout_x+24*u,layout_x+w-24*u
+    c.x0,c.x1=layout_x+design.TITLE_INSET*u,layout_x+w-design.TITLE_INSET*u
     c.y=0
     c.dry=True
     _gradient(c,settings,path[:-1],path[-1],0)
@@ -5385,43 +5446,15 @@ def _draw_inspector(c,settings,px,top):
     full=-c.y+(7+design.HEADER_INSET)*u
     head=design.TOOL_HEADER_HEIGHT*u
     full_h=min(full+head,top-12*u)
-    folded=getattr(ui,"side_folded",False)
-    title=_layer_name(g)
-    fold,trim,bend=_tool_fold("side_fold",folded,title,2,u,progress)
-    origin=getattr(ui,"side_position",None)
-    x0,t0=origin if origin is not None else (layout_x,top)
-    t0,h=_fold_geometry(c,t0,full_h,fold)
-    ui.side_box,layout_x,rest=_window_pose(c,("side_drag",),x0+trim,t0-h-bend,w-trim,h)
-    x,bottom,visible_w,_=ui.side_box
-    top=bottom+h
-    c.px=layout_x-trim
-    c.x0,c.x1=c.px+24*u,c.px+w-24*u
-    room=max(1,full_h-head)
-    ui.side_room=room
-    ui.side_scroll_max=max(0,full-room)
+    origin=getattr(ui,"side_position",None) or (layout_x,top)
+    ui.side_room=max(1,full_h-head)
+    ui.side_scroll_max=max(0,full-ui.side_room)
     ui.side_scroll=min(max(ui.side_scroll,0),ui.side_scroll_max)
-    c.alpha*=_tool_alpha("inspector",progress,closing)
-    ui.side_box=_tool_window(c,ui.side_box,layout_x,rest,title,("side_drag",),("close_inspector",),fold,progress)
-    body_start=len(ui.hits)
-    c.y=top-head-7*u+_scroll_offset("side",ui.side_scroll,ui.side_scroll_max,path)
-    c.clip=(bottom,top-head)
-    gpu.state.scissor_test_set(True)
-    try:
-        if fold>=.65:return
-        c.alpha*=_body_visibility(fold)
-        gpu.state.scissor_set(int(x),int(bottom),int(visible_w),max(1,int(h-head)))
+    for _ in _inspector_window(c,"inspector",_layer_name(g),origin,w,full_h,progress,closing,
+                               folded=getattr(ui,"side_folded",False)):
+        c.y+=_scroll_offset("side",ui.side_scroll,ui.side_scroll_max,path)-7*u
         _gradient(c,settings,path[:-1],path[-1],0)
-        if folded:del ui.hits[body_start:]
-    finally:
-        gpu.state.scissor_test_set(False)
-        c.clip=None
-        if closing or not ui.side_box:
-            del ui.hits[before:]
-            ui.side_box=None
-        elif len(ui.hits)>before:
-            ui.side_hits=(before,len(ui.hits))
-        if closing:
-            ui.side_scroll=0
+    if closing:ui.side_scroll=0
 
 
 def _menu(key,title,items,selected=None,*,opening=None,anchor=None):
@@ -6694,7 +6727,7 @@ def _draw_panel(context):
     ui.size_hidden=u is None
     if ui.size_hidden:
         ui.hits=[]
-        ui.side_hits=ui.handle_hits=ui.sheet_hits=None
+        ui.side_hits=ui.advanced_hits=ui.handle_hits=ui.sheet_hits=None
         ui.button_keys=set()
         ui.anim.hovered.clear()
         ui.box=ui.side_box=ui.advanced_box=ui.sheet_box=ui.uv_hit=None
@@ -6715,7 +6748,7 @@ def _draw_panel(context):
     ui.hits = []
     ui.notice_boxes=[]
     ui.side_box=ui.advanced_box=ui.sheet_box=ui.sheet_hits=ui.closing_sheet_box=None
-    ui.side_hits=ui.handle_hits=None
+    ui.side_hits=ui.advanced_hits=ui.handle_hits=None
     c.dry = False
     _canvas_overlays(c,context,settings)
     _panel_stack(c,context,settings,right,top)
@@ -7360,12 +7393,16 @@ def _act(context, key):
         return
     if kind=="advanced":
         if item is not None and key[1:]==(settings.layer,item.name):
-            if not ui.advanced:ui.anim.visibility("advanced",True,motion.INSPECTOR,restart=True)
+            if not ui.advanced:_show_inspector("advanced",ui.closing_advanced)
+            ui.closing_advanced=None
             ui.advanced=key[1:]
         return
     if kind=="close_advanced":
-        ui.advanced=ui.advanced_box=None
-        ui.anim.channels.pop("advanced",None)
+        if ui.advanced:
+            _retire_hits(ui.advanced_hits)
+            ui.closing_advanced=ui.advanced
+            ui.advanced=ui.advanced_box=ui.advanced_hits=None
+            ui.anim.visibility("advanced",False,motion.INSPECTOR)
         return
     if kind in {"light_setup","light_transmission"}:
         if scene.render.engine=="CYCLES" and not ops.rendering():
@@ -9227,6 +9264,7 @@ def _on_load(*_):
     ui.drawn_size=None
     ui.presented=None
     _close_inspector()
+    ui.advanced=ui.closing_advanced=ui.advanced_box=ui.advanced_hits=None
     ui.closing_side=ui.highlight=ui.last_sheet=ui.fading_sheet=ui.swap_state=None
     ui.entry=ui.exiting=ui.gesture=ui.adjustments=None
     ui.sheet=ui.blend_bridge=ui.blend_shown=None

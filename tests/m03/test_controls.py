@@ -54,6 +54,7 @@ class Canvas:
 def panel_functions(source):
     names = set("""
     _action_atom _text_button _circle_action _button_motion _elastic _hover _ease _gap _footer _tool_alpha _resolve_notices
+    _act _retire_hits _inspector_progress _show_inspector
     _lift _pulse _checkbox _eye _indicator_pair _tool_header _field_shell _field
     _setting_field _setting_row _icon_label _input_box _draw_entry _grip_radii _flex _grip_box _scrub_capsule _progress
     _percent_label _number_hover _slider_grip _rail_grip _arrival _bubble
@@ -196,7 +197,7 @@ class ControlTests(unittest.TestCase):
         scales=[motion.header_scale(i/240) for i in range(241)]
         self.assertEqual((scales[0],scales[-1]),(0.,1.))
         self.assertTrue(all(0<=b-a<.02 for a,b in zip(scales,scales[1:])))
-        for title,count in (("Color",3),("Gradient Fill",2)):
+        for title,count in (("Color",3),("Gradient Fill",2),("Advanced Edit",1)):
             for progress in (0.,.1,.34,.7,1.,1.04):
                 phase,trim,bend=self.p._tool_fold(title,False,title,count,1.,progress)
                 self.assertAlmostEqual(phase,1-progress if progress<=1 else -.03*math.tanh((progress-1)/.03))
@@ -204,7 +205,7 @@ class ControlTests(unittest.TestCase):
                 if progress==1:self.assertEqual((trim,bend),(0.,0.))
 
     def test_tool_close_fades_in_40ms_and_can_reverse(self):
-        for channel in ("inspector","menu"):
+        for channel in ("inspector","menu","advanced"):
             self.assertEqual(self.p._tool_alpha(channel,.4,True),1.)
             self.assertEqual(self.p._tool_alpha(channel,.3,True),1.)
             self.ui.time+=.020
@@ -215,6 +216,38 @@ class ControlTests(unittest.TestCase):
             self.assertEqual(self.p._tool_alpha(channel,.3,True),1.)
             self.ui.time+=.040
             self.assertAlmostEqual(self.p._tool_alpha(channel,.1,True),0.)
+
+    def test_advanced_exit_reverses_without_resetting_the_fill_spring(self):
+        ui = self.ui
+        ui.advanced = ui.closing_advanced = None
+        ui.advanced_hits = ui.sheet_hits = None
+        settings = SimpleNamespace(items=[SimpleNamespace(name="card")], index=0, layer="CryptoObject")
+        ctx = SimpleNamespace(scene=SimpleNamespace(crypto_color=settings))
+        target = settings.layer, "card"
+        fill = ui.anim.visibility("inspector", True, motion.INSPECTOR, restart=True)
+        self.p._act(ctx, ("advanced", *target))
+        spring = ui.anim.channels["advanced"]
+        ui.time += .08
+        self.assertAlmostEqual(ui.anim.visibility("advanced",True,motion.INSPECTOR),
+                               ui.anim.visibility("inspector",True,motion.INSPECTOR))
+        ui.hits = ("fill", "advanced", "sheet")
+        ui.advanced_hits, ui.sheet_hits = (1,2), (2,3)
+        self.p._act(ctx, ("close_advanced",))
+        self.assertIsNone(ui.advanced)
+        self.assertIs(ui.anim.channels.get("advanced"), spring)
+        self.assertEqual(spring.preset, motion.INSPECTOR_CLOSE)
+        self.assertEqual(ui.closing_advanced,target)
+        self.assertEqual(ui.hits, ("fill","sheet"))
+        self.assertEqual(ui.sheet_hits, (1,2))
+        ui.time += .04
+        self.assertGreater(self.p._inspector_progress("advanced",False),fill)
+        pose = spring.x, spring.v
+        self.p._act(ctx, ("advanced", *target))
+        self.assertIsNone(ui.closing_advanced)
+        self.assertIs(ui.anim.channels["advanced"], spring)
+        self.assertEqual((spring.x,spring.v),pose)
+        self.assertEqual(spring.preset,motion.INSPECTOR_OPEN)
+        self.assertEqual(ui.anim.channels["inspector"].target,1.)
 
     def test_notice_copy_and_wrapping(self):
         camera='No camera found in scene "Scene" (used in compositor)'

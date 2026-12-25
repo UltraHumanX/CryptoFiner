@@ -116,6 +116,70 @@ def observe_manual(view):
     bpy.app.timers.register(tick, first_interval=.008)
 
 
+def inspector_motion(index):
+    """Observe the actual header geometry on the private render, including a reversal."""
+    p, ui, settings = f.p, f.p.ui, f.settings
+    item = settings.items[index]
+    target = settings.layer, item.name
+    f.click(("tab", 1))
+    ui.scroll = 0.
+    yield .55
+    original = p._tool_window
+    frames = {}
+    def observe(c, box, x, rest, title, drag, close, fold=0., opening=1.):
+        if drag[0] in ("side_drag","advanced_drag"):
+            frames.setdefault(title, []).append((opening, fold, box[3]))
+        return original(c, box, x, rest, title, drag, close, fold, opening)
+    p._tool_window = observe
+    muted = p.props.muted
+    old_index, added = item.layer_index, len(item.layers)
+    pos = ui.advanced_position
+    ui.advanced_position = (12., f.region.height-12.)
+    try:
+        p.props.muted = True
+        layer = item.layers.add()
+        layer.enabled = True
+        path = ("mask",index,"layer:%d"%(len(item.layers)-1))
+        f.click(("advanced", *target))
+        yield .6
+        f.hit(("close_advanced",))
+        for kind in ("SOLID", "IMAGE", "GRADIENT"):
+            layer.paint = kind
+            p._inspect(settings, path)
+            f.area.tag_redraw()
+            yield .55
+            assert ui.side_box and ui.advanced_box
+            f.hit(("close_advanced",))
+            f.click(("close_inspector",))
+            yield .5
+            assert ui.closing_side is None and ui.advanced == target
+        f.click(("close_advanced",))
+        assert ui.advanced is None and ui.closing_advanced == target
+        assert ui.advanced_box is None and not any(hit[0]==("close_advanced",) for hit in ui.hits)
+        spring = ui.anim.channels["advanced"]
+        yield .06
+        assert ui.closing_advanced == target and not ui.advanced_hits
+        f.click(("advanced", *target))
+        assert ui.anim.channels["advanced"] is spring and not ui.closing_advanced
+        yield .55
+        f.click(("close_advanced",))
+        yield .55
+        assert not ui.advanced_box and not ui.closing_advanced and not ui.advanced_hits
+        assert len(frames) == 4, list(frames)
+        for title, samples in frames.items():
+            height = max(h for _,_,h in samples)
+            assert any(.08 < fold < .95 and h < height for _,fold,h in samples), title
+            settled = next(i for i, (phase,_,_) in enumerate(samples) if phase >= .99)
+            assert any(.05 < phase < .95 and fold > 0. for phase,fold,_ in samples[settled:]), title
+        f.result["inspector_frames"] = {key: len(rows) for key,rows in frames.items()}
+    finally:
+        p._tool_window = original
+        ui.advanced_position = pos
+        p.props.muted = muted
+        if len(item.layers)>added:item.layers.remove(added)
+        item.layer_index = old_index
+
+
 def selection_check(session, index):
     p, ui, scene, settings = f.p, f.p.ui, f.scene, f.settings
     available = [i for i, palette in enumerate(session.mixer.palettes) if palette
@@ -527,6 +591,7 @@ def exercise():
     bg.enabled=False
     f.area.tag_redraw()
     yield .2
+    yield from inspector_motion(index)
     f.result.update(reset_exact=True, bypass_exact=True, tint_changed=True, ok=True)
 
 
