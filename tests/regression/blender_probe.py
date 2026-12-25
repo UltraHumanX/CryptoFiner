@@ -76,18 +76,21 @@ def replay_gradient(d, state, cache, index, sample):
         return np.array(tex.read(), dtype=np.float32, copy=True).reshape(tex.height, tex.width, 4)
 
     traces = f.result.setdefault("gradient_trace", [])
-    trace = traces[index] if sample else {"controls": [], "replay": []}
+    trace = traces[index] if sample else {"controls": [], "replay": [], "fixed_under": []}
     path = scene.parent / f"viewer-{index}.npy"
+    under_path = scene.parent / f"under-{index}.npy"
     if sample == 0:
         traces.append(trace)
         base = read(state["base_tex"])
+        under = read(state["under_tex"])
         if os.environ["CF_VARIANT"] == "gnu":
             np.save(path, base)
+            np.save(under_path, under)
         reference = np.load(path, allow_pickle=False)
         assert base.shape == reference.shape
         trace["viewer_changed"] = int(np.count_nonzero(np.any(base != reference, axis=2)))
         trace["viewer_max"] = float(np.max(np.abs(base - reference)))
-        trace["under"] = hashlib.sha256(read(state["under_tex"])).hexdigest()
+        trace["under"] = hashlib.sha256(under).hexdigest()
         trace["operations"] = hashlib.sha256(read(state["operations_tex"])).hexdigest()
     else:
         reference = np.load(path, allow_pickle=False)
@@ -98,17 +101,26 @@ def replay_gradient(d, state, cache, index, sample):
             ).encode()
         ).hexdigest()
     )
-    clone = state.copy()
-    for field in ("shown", "calibrated", "correction_tex", "raw_previous_tex"):
-        clone.pop(field, None)
-    clone["base_tex"] = d._texture(reference)
-    tex = state["output"]
-    clone["output"] = gpu.types.GPUTexture((tex.width, tex.height), format="RGBA32F")
-    clone["fb"] = gpu.types.GPUFrameBuffer(color_slots=(clone["output"],))
-    d._render(clone, cache, warm=True)
-    pixels = read(clone["output"])
-    assert np.isfinite(pixels).all()
-    trace["replay"].append(hashlib.sha256(pixels).hexdigest())
+    base_tex = d._texture(reference)
+    for mode in ("replay", "fixed_under"):
+        clone = state.copy()
+        for field in ("shown", "calibrated", "correction_tex", "raw_previous_tex"):
+            clone.pop(field, None)
+        clone["base_tex"] = base_tex
+        if mode == "fixed_under":
+            fixed = np.load(under_path, allow_pickle=False)
+            assert fixed.shape == (state["under_tex"].height, state["under_tex"].width, 4)
+            clone["under_tex"] = d._texture(fixed)
+            assert (
+                hashlib.sha256(read(clone["under_tex"])).digest() == hashlib.sha256(fixed).digest()
+            )
+        tex = state["output"]
+        clone["output"] = gpu.types.GPUTexture((tex.width, tex.height), format="RGBA32F")
+        clone["fb"] = gpu.types.GPUFrameBuffer(color_slots=(clone["output"],))
+        d._render(clone, cache, warm=True)
+        pixels = read(clone["output"])
+        assert np.isfinite(pixels).all()
+        trace[mode].append(hashlib.sha256(pixels).hexdigest())
 
 
 def stress():

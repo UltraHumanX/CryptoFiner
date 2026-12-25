@@ -135,7 +135,8 @@ class CCB_Mask(bpy.types.PropertyGroup):
     fill: FloatProperty(name="Color", default=0.0, min=0.0, max=100.0, subtype="PERCENTAGE",
                         description="Mix the original and target colors",
                         update=_grade_update)
-    feather: FloatProperty(name="Edge feather", min=0, max=12, default=2.0, subtype="PIXEL", update=_grade_update)
+    # Cryptomatte already carries subpixel coverage. Extra blur is opt-in.
+    feather: FloatProperty(name="Edge feather", min=0, max=12, default=0.0, subtype="PIXEL", update=_grade_update)
     fill_type: EnumProperty(name="Fill Type", items=[
         ("SOLID", "Solid", "Use a single color"),
         ("GRADIENT", "Gradient", "Apply an editable gradient in display space")],

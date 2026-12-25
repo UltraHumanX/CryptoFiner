@@ -4468,7 +4468,7 @@ def _reset_mask(scene, item):
             state.image_move=state.edit=None
             state.stop="color_a"
             state.scroll=0
-        item.feather=2.0
+        item.property_unset("feather")
         item.stack_mode="PASS"
         item.stack_opacity=100
         ui.edit = None

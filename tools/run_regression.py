@@ -21,6 +21,7 @@ TEST = ROOT / "tests/regression"
 BACKENDS = ("gnu", "msvc-lto")
 FRAME_COUNTS = {"pixels": 32, "uv": 6, "layers": 10}
 CASES = {
+    "edges": "m01/blender_factor.py",
     "drag": "",
     "pixels": "",
     "uv": "m04/blender_stack_preview.py",
@@ -35,7 +36,7 @@ CASES = {
     "adjustments": "m04/blender_adjustments.py",
     "safety": "m04/blender_data_safety.py",
 }
-BACKGROUND = {"adjustments", "safety"}
+BACKGROUND = {"adjustments", "safety", "edges"}
 
 
 def digest(path):
@@ -200,6 +201,8 @@ def blender_case(args, work, out, env, monitor, key, case):
         CF_TEST_UV="1",
     )
     bg = case in BACKGROUND
+    if case == "edges":
+        env["CF_EDGE_REPORT"] = str(dst)
     if case in FRAME_COUNTS:
         frames = work / dst.stem
         frames.mkdir()
@@ -220,7 +223,8 @@ def blender_case(args, work, out, env, monitor, key, case):
         cmd.extend([work / "scene.blend", dst])
     stats = run(cmd, dst.with_suffix(".log"), env, monitor, args.timeout)
     if bg:
-        save(dst, {"ok": True, **stats})
+        edge = json.loads(dst.read_text("utf8")) if case == "edges" else {}
+        save(dst, {"ok": True, **stats, **edge})
         return
     data = json.loads(dst.read_text("utf8"))
     if data.get("error") or not data.get("ok"):

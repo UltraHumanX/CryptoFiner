@@ -60,6 +60,29 @@ def compare_control(folder, case, builds, summary, lines):
                     x != y for a, b in zip(left, right) for x, y in zip(a[field], b[field])
                 )
             summary.setdefault("gradient_trace", {})[key] = trace
+            if "fixed_under" in left[0]:
+                if any(len(t["fixed_under"]) != 8 for t in left + right):
+                    raise ValueError("Incomplete fixed underlay replay")
+
+                def differences(a, b, field):
+                    return sum(
+                        x != y
+                        for first, second in zip(a, b)
+                        for x, y in zip(first["fixed_under"], second[field])
+                    )
+
+                trace["fixed_under_differences"] = differences(left, right, "fixed_under")
+                trace["gnu_fixed_vs_live"] = differences(left, ref["gestures"], "samples")
+                trace["fixed_vs_repeat"] = differences(
+                    right, rows[1]["gradient_trace"], "fixed_under"
+                )
+                lines.append(
+                    f"{key} vs GNU with shared Viewer and underlay: "
+                    f"{trace['fixed_under_differences']}/32 different frames, "
+                    f"GNU self-check {trace['gnu_fixed_vs_live']}/32"
+                )
+                if trace["fixed_under_differences"] or trace["gnu_fixed_vs_live"]:
+                    summary["errors"][key + "-fixed-under"] = "Fixed underlay replay mismatch"
             lines.append(
                 f"{key} gradient vs GNU: {trace['viewer_changed']} Viewer pixels differ, "
                 f"{trace['controls_differences']}/32 controls differ, "
@@ -157,7 +180,16 @@ def summarize(folder):
         for key, data in zip(names, (a, b)):
             if not data.get("ok") or data.get("error"):
                 errors[key + "-" + case] = "Invalid result"
-            if case not in ("adjustments", "safety") and data.get("dll") != builds[key]["sha256"]:
+            if case == "edges":
+                summary.setdefault("edges", {})[key] = data.get("edges")
+                if not data.get("edges"):
+                    errors[key + "-edges"] = "Missing edge checks"
+                else:
+                    lines.append(f"{key} edges: {data['edges']}")
+            if (
+                case not in ("adjustments", "safety", "edges")
+                and data.get("dll") != builds[key]["sha256"]
+            ):
                 errors[key + "-" + case] = "Invalid result or DLL"
             for field in peaks[key]:
                 peaks[key][field] = max(peaks[key][field], data.get(field, 0))

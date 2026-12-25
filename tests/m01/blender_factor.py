@@ -4,13 +4,15 @@ Uses small synthetic top-down masks, including alpha zero, partial alpha, edges,
 overlapping coverage and an off-center crop. Runs without a user scene.
 """
 from pathlib import Path
+import json
+import os
 import sys
 import tempfile
 
 import bpy
 import numpy as np
 
-root = Path(__file__).resolve().parents[2]
+root = Path(sys.argv[-1]) if os.getenv("CF_EDGE_REPORT") else Path(__file__).resolve().parents[2]
 sys.path.insert(0, str(root.parent))
 addon = __import__(root.name)
 gradient_mask = __import__(root.name + ".gradient_mask", fromlist=["factor"])
@@ -96,6 +98,8 @@ addon.grade.rebuild(scene)
 tree = addon.grade.tree_of(scene)
 output = next(n for n in tree.nodes if n.type == "GROUP_OUTPUT")
 blur = tree.nodes[addon.grade.PREFIX + "Feather 0"]
+assert item.feather == 0 and blur.mute, "Default mask adds blur to Cryptomatte coverage"
+edges = {"default_feather": item.feather}
 tree.links.new(blur.outputs["Image"], output.inputs[0])
 with tempfile.TemporaryDirectory() as tmp:
     for feather in (0, 2):
@@ -125,4 +129,39 @@ with tempfile.TemporaryDirectory() as tmp:
         delta = np.max(np.abs(actual - expected))
         print("FILM FACTOR", scene.render.compositor_device, feather, delta, flush=True)
         np.testing.assert_allclose(actual, expected, atol=3e-6, rtol=0)
+        if feather == 0:
+            edges["film_max_error"] = float(delta)
+            edges["partial_pixels"] = int(np.count_nonzero((alpha > 0) & (alpha < 1)))
+
+    # Feed the production factor nodes known coverage, independent of Cycles noise.
+    # Upper half: an object against transparent film. Lower half: an opaque seam.
+    ramp = np.zeros((height, width), np.float32)
+    ramp[:, :width//2] = 1
+    ramp[:, width//2:width//2+3] = [.75, .5, .25]
+    film = np.ones_like(ramp)
+    film[:height//2] = ramp[:height//2]
+    factor = tree.nodes[addon.grade.PREFIX + "Factor 0"]
+    for socket, values in enumerate((ramp, film)):
+        tree.links.new(image_node("edge input", values).outputs["Image"], factor.inputs[socket])
+    blur.mute = item.feather == 0
+    bpy.ops.render.render()
+    path = str(Path(tmp) / "edge.exr")
+    bpy.data.images["Render Result"].save_render(path, scene=scene)
+    img = bpy.data.images.load(path, check_existing=False)
+    data = np.empty(len(img.pixels), np.float32)
+    img.pixels.foreach_get(data)
+    blender_factor = data.reshape(height, width, 4)[::-1, :, 0]
+    bpy.data.images.remove(img)
+    full = (slice(0, height), slice(0, width))
+    preview, _ = gradient_mask.factor(ramp, full, film, item.feather)
+    target = np.divide(ramp, film, out=np.zeros_like(ramp), where=film>0)
+    for name, result in (("preview", preview), ("compositor", blender_factor)):
+        edges[name+"_max_error"] = float(np.max(np.abs(result-target)))
+        np.testing.assert_allclose(result, target, atol=3e-6, rtol=0)
+    # Positive control: the previous default must actually produce spill.
+    soft, _ = gradient_mask.factor(ramp, full, film, 2.)
+    edges["old_spill"] = float(soft[-1,width//2+3])
+    assert edges["old_spill"] > 0 and soft[0,width//2+2] < 1
+if os.getenv("CF_EDGE_REPORT"):
+    Path(os.environ["CF_EDGE_REPORT"]).write_text(json.dumps({"edges":edges}), encoding="utf8")
 print("M01 FACTOR PASS", flush=True)
