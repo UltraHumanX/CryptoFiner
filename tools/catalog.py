@@ -78,12 +78,20 @@ def check_macho(data, name):
         raise ValueError(f"Unexpected dylib identity, signature or dependencies: {name}")
 
 
+MSVC_SECTIONS = frozenset(b".text .rdata .data .pdata .reloc".split())
+GNU_SECTIONS = MSVC_SECTIONS | {b".buildid", b".tls"}
+
+
 def runtime_sections(data, *, stripped):
     """Compare the Windows x64 runtime by section name, RVA, flags and bytes."""
-    pe = struct.unpack_from("<I", data, 60)[0]
-    if data[:2] != b"MZ" or data[pe:pe+6] != b"PE\0\0\x64\x86":
+    pe = int.from_bytes(data[60:64], "little")
+    if (pe < 64 or pe + 24 > len(data) or data[:2] != b"MZ"
+            or data[pe:pe+6] != b"PE\0\0\x64\x86"):
         raise ValueError("Expected Windows x64 PE")
     count, _, symbols, entries, optional, flags = struct.unpack_from("<HIIIHH", data, pe+6)
+    headers = pe + 24 + optional + count * 40
+    if optional != 240 or data[pe+24:pe+26] != b"\x0b\x02" or headers > len(data):
+        raise ValueError("Invalid PE32+ header")
     if not flags & 0x2000 or (stripped and (symbols or entries)):
         raise ValueError("Expected stripped DLL")
     sections = {}
@@ -94,12 +102,14 @@ def runtime_sections(data, *, stripped):
         name = name.rstrip(b"\0")
         if not stripped and name.startswith((b"/", b".debug")):
             continue
-        if name in sections or start + length > len(data):
+        if name in sections or start < headers or not length or start + length > len(data):
             raise ValueError("Invalid PE section")
         sections[name] = (size, rva, data[pos+36:pos+40], data[start:start+length])
         end = max(end, start + length)
-    expected = set(b".text .rdata .buildid .data .pdata .tls .reloc".split())
-    if sections.keys() != expected or (stripped and end != len(data)):
+    if sections.keys() == MSVC_SECTIONS:
+        if symbols or entries or count != len(MSVC_SECTIONS) or end != len(data):
+            raise ValueError("Unexpected MSVC symbols or trailing data")
+    elif sections.keys() != GNU_SECTIONS or (stripped and end != len(data)):
         raise ValueError("Unexpected DLL sections or trailing data")
     return sections
 

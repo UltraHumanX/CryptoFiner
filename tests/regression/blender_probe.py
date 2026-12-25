@@ -44,7 +44,7 @@ if case in ("pixels", "uv", "layers"):
     def freeze_render(image, scene, path, kind, *args, **kwargs):
         result = save_render(image, scene, path, kind, *args, **kwargs)
         if kind == "EXR" and Path(path).name == "render.exr":
-            if os.environ["CF_VARIANT"] == "gnu" and not shared.exists():
+            if os.environ["CF_VARIANT"] == "msvc-lto" and not shared.exists():
                 shutil.copyfile(path, shared)
             else:
                 shutil.copyfile(shared, path)
@@ -69,7 +69,7 @@ f.result.update(
 
 
 def replay_gradient(d, state, cache, index, sample, inputs):
-    """Redraw in a separate framebuffer with the first GNU Viewer's exact pixels."""
+    """Redraw in a separate framebuffer with the first MSVC Viewer's exact pixels."""
     import gpu
 
     def read(tex):
@@ -83,7 +83,7 @@ def replay_gradient(d, state, cache, index, sample, inputs):
         traces.append(trace)
         base = read(state["base_tex"])
         under = read(state["under_tex"])
-        if os.environ["CF_VARIANT"] == "gnu":
+        if os.environ["CF_VARIANT"] == "msvc-lto":
             np.save(path, base)
             np.save(under_path, under)
         reference = np.load(path, allow_pickle=False)
@@ -155,6 +155,17 @@ def stress():
     if case in ("drag", "quality"):
         sc.cycles.samples = 32 if case == "quality" else 2
         sc.cycles.use_adaptive_sampling = False
+        ctx.view_layer.use_pass_cryptomatte_material = True
+        f.result["view_layer"] = ctx.view_layer.name
+        save = f.ops._save_render
+
+        def capture_exr(image, scene, path, kind, *args, **kwargs):
+            result = save(image, scene, path, kind, *args, **kwargs)
+            if kind == "EXR" and Path(path).name == "render.exr":
+                shutil.copyfile(path, os.environ["CF_MASK_EXR"])
+            return result
+
+        f.ops._save_render = capture_exr
     ctx.view_layer.use_pass_uv = True
     ctx.view_layer.update_render_passes()
     bpy.ops.render.render()
@@ -168,6 +179,33 @@ def stress():
         yield 0.25
         measure_viewer()
     phase = ["setup"]
+    maxima = f.result["stage_max_ms"] = {}
+
+    def profile(name):
+        original = getattr(d, name)
+
+        def measure(*args, **kwargs):
+            started = time.perf_counter()
+            try:
+                return original(*args, **kwargs)
+            finally:
+                label = phase[0] + "." + name
+                maxima[label] = max(
+                    maxima.get(label, 0), round(1000 * (time.perf_counter() - started), 2)
+                )
+
+        setattr(d, name, measure)
+
+    for name in (
+        "warmup",
+        "_viewer_pixels",
+        "_viewer_texture",
+        "_stationary_atlas",
+        "_upload",
+        "_render",
+        "finish",
+    ):
+        profile(name)
     heartbeat = {}
     clock = [time.perf_counter()]
 
@@ -293,7 +331,13 @@ def stress():
         release = 1000 * (now() - t)
         yield 0.04
         while f.grade.busy() or ui.drag_preview:
-            assert now() - t < 15
+            assert now() - t < 15, (
+                key,
+                f.grade._compositing,
+                f.grade._settle,
+                bool(ui.drag_preview),
+                bpy.app.is_job_running("COMPOSITE"),
+            )
             yield 0.02
         assert ticks, "No live preview updates"
         r = {

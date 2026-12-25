@@ -1,9 +1,8 @@
-"""Interleaved, seeded native benchmarks with byte comparisons before timing."""
+"""Seeded native benchmarks with byte comparisons before timing."""
 
 import ctypes as ct
 import hashlib
 import json
-import random
 import statistics
 import sys
 import time
@@ -12,38 +11,15 @@ from pathlib import Path
 import numpy as np
 
 D = Path(sys.argv[1])
-sys.path.insert(0, str(D / "gnu" / "cfprobe"))
+sys.path.insert(0, str(D / "msvc-lto" / "cfprobe"))
 import native
 
-paths = {key: D / key / "cfprobe/cf310.dll" for key in ("gnu", "msvc-lto")}
-libs = {}
-for name, path in paths.items():
-    lib = ct.CDLL(str(path), winmode=0x800)
-    buf = ct.create_unicode_buffer(1024)
-    ct.windll.kernel32.GetModuleFileNameW(ct.c_void_p(lib._handle), buf, 1024)
-    assert Path(buf.value).samefile(path)
-    for sym in [
-        "undo",
-        "quant",
-        "clip",
-        "owner",
-        "scatter",
-        "murmur",
-        "typical",
-        "panel_layout",
-        "panel_motion",
-        "cf_drag",
-        "cf_spring",
-        "roi",
-        "cf_gesture",
-    ]:
-        fn = getattr(lib, sym)
-        orig = getattr(native.lib, sym)
-        fn.argtypes, fn.restype = orig.argtypes, orig.restype
-    libs[name] = lib
-assert len({v._handle for v in libs.values()}) == len(paths)
+lib = native.lib
+buf = ct.create_unicode_buffer(32768)
+ct.windll.kernel32.GetModuleFileNameW(ct.c_void_p(lib._handle), buf, len(buf))
+assert Path(buf.value).samefile(D / "msvc-lto/cfprobe/cf310.dll")
+expected = json.loads(Path(__file__).with_name("reference.json").read_text())
 rng = np.random.default_rng(840)
-rand = random.Random(840)
 W = 2048
 N = W * W
 f = np.float32
@@ -113,27 +89,20 @@ tests = [
 ]
 result = {"ms": {}, "cpu_ui": {}, "digests": {}}
 for label, init, call, arrays in tests:
-    times = {n: [] for n in libs}
-    for n, l in libs.items():
-        init()
-        ret = call(l)
-        assert ret in (1, None)
-        h = [hashlib.sha256(a).hexdigest() for a in arrays]
-        assert h == result["digests"].setdefault(label, h), (n, label)
+    times = []
+    init()
+    assert call(lib) in (1, None)
+    digests = [hashlib.sha256(a).hexdigest() for a in arrays]
+    assert digests == expected[label], label
+    result["digests"][label] = digests
     for i in range(17):
-        order = list(libs)
-        rand.shuffle(order)
-        for n in order:
-            lib = libs[n]
-            init()
-            t = time.perf_counter_ns()
-            call(lib)
-            delta = (time.perf_counter_ns() - t) / 1e6
-            if i >= 2:
-                times[n].append(delta)
+        init()
+        t = time.perf_counter_ns()
+        call(lib)
+        if i >= 2:
+            times.append((time.perf_counter_ns() - t) / 1e6)
     result["ms"][label] = times
-    print(label, [round(statistics.median(a), 3) for a in times.values()], flush=True)
-    (D / "bench.json").write_text(json.dumps(result, indent=2))
+    print(label, statistics.median(times), flush=True)
 
 
 def ui(l):
@@ -141,6 +110,7 @@ def ui(l):
     b = np.zeros((4096, 3), np.float64)
     state = np.zeros(56, np.float64)
     trace = np.empty((4096, 56), np.float64)
+    hashes = np.empty(4096, np.uint32)
     for j in range(4096):
         t = j / 4095
         l.panel_layout(p(a[j]), 0.85, 300 + t * 240, 600, 60, 75, 25, t)
@@ -148,15 +118,11 @@ def ui(l):
         assert l.cf_gesture(p(state), 56, j / 120, (j % 100) * 0.8, -j % 94, 1 if j % 22 else 2)
         trace[j] = state
         s = ("mask" + str(j)).encode()
-        assert l.murmur(s, len(s), j) == libs["gnu"].murmur(s, len(s), j)
-    return (a, b, trace)
+        hashes[j] = l.murmur(s, len(s), j)
+    return (a, b, trace, hashes)
 
 
-ref = ui(libs["gnu"])
-for n, l in libs.items():
-    actual = ui(l)
-    result["cpu_ui"][n] = [float(np.abs(a - b).max()) for a, b in zip(actual, ref)]
-    print(n, result["cpu_ui"][n])
-    for a, b in zip(actual, ref):
-        np.testing.assert_allclose(a, b, atol=1e-10, rtol=1e-12)
+result["cpu_ui"] = [hashlib.sha256(a).hexdigest() for a in ui(lib)]
+assert set(result["digests"]) == set(expected) - {"cpu_ui"}
 (D / "bench.json").write_text(json.dumps(result, indent=2))
+assert result["cpu_ui"] == expected["cpu_ui"], "Motion or hash output changed"

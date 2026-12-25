@@ -39,6 +39,14 @@ try:
     p._act(ctx, ("paste_adj",))
     assert source.exposure == 1.25 and left.exposure == right.exposure == .5
     assert not addon.props.muted
+    grade = addon.grade
+    grade._composite_started()
+    assert grade.busy()
+    completed = grade._compositing["finished"]
+    grade._compositing["since"] -= grade.STUCK + 1
+    assert not bpy.app.is_job_running("COMPOSITE")
+    assert not grade.busy() and not grade.busy()
+    assert grade._compositing["finished"] == completed + 1
     print("PASS adjustment snapshot, group and single paste, legacy operator and mixed values")
 finally:
     addon.unregister()

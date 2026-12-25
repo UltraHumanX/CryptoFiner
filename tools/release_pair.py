@@ -49,8 +49,11 @@ def verify(folder, commit, root=ROOT):
                 if archive.read(name).replace(b"\r\n", b"\n") != source:
                     raise ValueError(f"Stale {platform} source: {name}")
             if platform == "windows-x64":
-                raw = catalog.runtime_sections((root / "cf310.dll").read_bytes(), stripped=False)
-                if catalog.runtime_sections(archive.read("cf310.dll"), stripped=True) != raw:
+                source = (root / "cf310.dll").read_bytes()
+                raw = catalog.runtime_sections(source, stripped=False)
+                dll = archive.read("cf310.dll")
+                if (catalog.runtime_sections(dll, stripped=True) != raw
+                        or (raw.keys() == catalog.MSVC_SECTIONS and dll != source)):
                     raise ValueError("Windows binary differs from the checked-in development DLL")
     return dict(version=version, commit=commit, assets=assets)
 

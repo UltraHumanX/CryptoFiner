@@ -9,20 +9,24 @@ import tomllib
 import zipfile
 
 if __package__:
-    from .catalog import RUNTIME, catalog, runtime_sections
+    from .catalog import MSVC_SECTIONS, RUNTIME, catalog, runtime_sections
 else:
-    from catalog import RUNTIME, catalog, runtime_sections
+    from catalog import MSVC_SECTIONS, RUNTIME, catalog, runtime_sections
 
 ROOT = Path(__file__).resolve().parents[1]
 
 
-def build(objcopy):
+def build(objcopy=None):
     source = ROOT / "cf310.dll"
-    original = runtime_sections(source.read_bytes(), stripped=False)
-    with tempfile.TemporaryDirectory(suffix="-CryptoFiner") as temp:
-        target = Path(temp) / source.name
-        subprocess.run([objcopy, "--strip-all", source, target], check=True)
-        dll = target.read_bytes()
+    dll = source.read_bytes()
+    original = runtime_sections(dll, stripped=False)
+    if original.keys() != MSVC_SECTIONS:
+        if objcopy is None:
+            raise ValueError("Rebuild cf310.dll with MSVC or specify --objcopy for legacy GNU")
+        with tempfile.TemporaryDirectory(suffix="-CryptoFiner") as temp:
+            target = Path(temp) / source.name
+            subprocess.run([objcopy, "--strip-all", source, target], check=True)
+            dll = target.read_bytes()
     if runtime_sections(dll, stripped=True) != original:
         raise ValueError("Stripping changed runtime sections")
     files = {name: (ROOT / name).read_bytes().replace(b"\r\n", b"\n")
@@ -44,7 +48,7 @@ def build(objcopy):
 
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
-    parser.add_argument("--objcopy", default="rust-objcopy")
+    parser.add_argument("--objcopy", help="Strip a legacy GNU development DLL")
     args = parser.parse_args()
     version, data, digest = build(args.objcopy)
     out = ROOT / "dist" / f"CryptoFiner-{version}-Windows-x64.zip"

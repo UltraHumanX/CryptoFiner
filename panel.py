@@ -8200,6 +8200,10 @@ class CCB_GT_panel(bpy.types.Gizmo):
             if owner is not None:
                 ui.slider_focus=key
                 ui.slider_owner=(context.scene.session_uid,owner.as_pointer(),ops.mask_map_version)
+        # A release can be the last UI event. Also wake when the compositor
+        # coalesces this request without sending another completion callback.
+        if ui.drag_preview and "released" in ui.drag_preview:
+            _schedule(_preview_idle_tick,.025)
         context.area.tag_redraw()
 
 

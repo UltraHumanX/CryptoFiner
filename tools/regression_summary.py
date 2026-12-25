@@ -21,102 +21,95 @@ def metrics(data):
 
 
 def compare_control(folder, case, builds, summary, lines):
-    rows = [load(folder / f"{key}-{case}.json") for key in ("gnu", "gnu-repeat", "msvc-lto")]
-    ref = rows[0]
+    ref, row = [load(folder / f"{key}-{case}.json") for key in ("msvc-lto", "repeat")]
     if not ref.get("input_sha256") or any(
-        row.get(field) != ref.get(field)
-        for row in rows[1:]
+        ref.get(field) != row.get(field)
         for field in ("input_sha256", "devices", "renderer", "blender")
     ):
         raise ValueError("Different source render or environment")
-    if rows[1]["dll"] != builds["gnu"]["sha256"] or not rows[1]["ok"]:
-        raise ValueError("Invalid GNU repeat")
-    if rows[1]["delta"].keys() != rows[2]["delta"].keys():
-        raise ValueError("Different frame sets")
-    for key, row in zip(("gnu-repeat", "msvc-lto"), rows[1:]):
-        if case == "pixels" and "gradient_trace" in ref:
-            left, right = ref["gradient_trace"], row["gradient_trace"]
-            if (
-                len(left) != 4
-                or len(right) != 4
-                or any(len(t[field]) != 8 for t in left + right for field in ("replay", "controls"))
-            ):
-                raise ValueError("Incomplete gradient replay")
-            trace = {
-                "gnu_replay_vs_live": sum(
+    if row["dll"] != builds["msvc-lto"]["sha256"] or not row["ok"]:
+        raise ValueError("Invalid repeat")
+    if len(row["delta"]) != {"pixels": 32, "uv": 6, "layers": 10}[case]:
+        raise ValueError("Missing frames")
+    key = "repeat"
+    if case == "pixels" and "gradient_trace" in ref:
+        left, right = ref["gradient_trace"], row["gradient_trace"]
+        if (
+            len(left) != 4
+            or len(right) != 4
+            or any(len(t[field]) != 8 for t in left + right for field in ("replay", "controls"))
+        ):
+            raise ValueError("Incomplete gradient replay")
+        trace = {
+            "initial_replay_vs_live": sum(
+                x != y
+                for t, g in zip(left, ref["gestures"])
+                for x, y in zip(t["replay"], g["samples"])
+            ),
+            "viewer_changed": sum(t["viewer_changed"] for t in right),
+            "viewer_max": max(t["viewer_max"] for t in right),
+            "under_differences": sum(a["under"] != b["under"] for a, b in zip(left, right)),
+            "operation_differences": sum(
+                a["operations"] != b["operations"] for a, b in zip(left, right)
+            ),
+        }
+        for field in ("controls", "replay"):
+            trace[field + "_differences"] = sum(
+                x != y for a, b in zip(left, right) for x, y in zip(a[field], b[field])
+            )
+        summary.setdefault("gradient_trace", {})[key] = trace
+        if "fixed_under" in left[0]:
+            if any(len(t["fixed_under"]) != 8 for t in left + right):
+                raise ValueError("Incomplete fixed underlay replay")
+
+            def differences(a, b, field):
+                return sum(
                     x != y
-                    for t, g in zip(left, ref["gestures"])
-                    for x, y in zip(t["replay"], g["samples"])
-                ),
-                "viewer_changed": sum(t["viewer_changed"] for t in right),
-                "viewer_max": max(t["viewer_max"] for t in right),
-                "under_differences": sum(a["under"] != b["under"] for a, b in zip(left, right)),
-                "operation_differences": sum(
-                    a["operations"] != b["operations"] for a, b in zip(left, right)
-                ),
-            }
-            for field in ("controls", "replay"):
-                trace[field + "_differences"] = sum(
-                    x != y for a, b in zip(left, right) for x, y in zip(a[field], b[field])
+                    for first, second in zip(a, b)
+                    for x, y in zip(first["fixed_under"], second[field])
                 )
-            summary.setdefault("gradient_trace", {})[key] = trace
-            if "fixed_under" in left[0]:
-                if any(len(t["fixed_under"]) != 8 for t in left + right):
-                    raise ValueError("Incomplete fixed underlay replay")
 
-                def differences(a, b, field):
-                    return sum(
-                        x != y
-                        for first, second in zip(a, b)
-                        for x, y in zip(first["fixed_under"], second[field])
-                    )
-
-                trace["fixed_under_differences"] = differences(left, right, "fixed_under")
-                trace["gnu_fixed_vs_live"] = differences(left, ref["gestures"], "samples")
-                trace["fixed_vs_repeat"] = differences(
-                    right, rows[1]["gradient_trace"], "fixed_under"
-                )
-                lines.append(
-                    f"{key} vs GNU with shared Viewer and underlay: "
-                    f"{trace['fixed_under_differences']}/32 different frames, "
-                    f"GNU self-check {trace['gnu_fixed_vs_live']}/32"
-                )
-                if trace["fixed_under_differences"] or trace["gnu_fixed_vs_live"]:
-                    summary["errors"][key + "-fixed-under"] = "Fixed underlay replay mismatch"
+            trace["fixed_under_differences"] = differences(left, right, "fixed_under")
+            trace["initial_fixed_vs_live"] = differences(left, ref["gestures"], "samples")
             lines.append(
-                f"{key} gradient vs GNU: {trace['viewer_changed']} Viewer pixels differ, "
-                f"{trace['controls_differences']}/32 controls differ, "
-                f"{trace['replay_differences']}/32 frames differ with shared Viewer"
+                f"{key} vs initial MSVC with shared Viewer and underlay: "
+                f"{trace['fixed_under_differences']}/32 different frames, "
+                f"initial MSVC self-check {trace['initial_fixed_vs_live']}/32"
             )
-            if trace["replay_differences"] or trace["controls_differences"]:
-                summary["errors"][key + "-replay"] = (
-                    "Gradient controls or fixed-input replay differ"
-                )
-        for export in [False, True] if case == "uv" else [False]:
-            label = key + "-" + ("export" if export else case)
-            samples = [v for k, v in row["delta"].items() if k.startswith("export-") == export]
-            count = sum(v["pixels"] for v in samples)
-            changed = sum(v["changed"] for v in samples)
-            mismatch = sum(not v["identical"] for v in samples)
-            stats = dict(
-                frames=len(samples),
-                different_frames=mismatch,
-                pixels=count,
-                changed=changed,
-                changed_pct=100 * changed / count,
-                over_8bit=sum(v["over_8bit"] for v in samples),
-                mean_abs=sum(v["mean_abs"] * v["pixels"] for v in samples) / count,
-                max_abs=max(v["max_abs"] for v in samples),
-                alpha_max=max(v["alpha_max"] for v in samples),
-            )
-            summary.setdefault("pixel_deltas_vs_gnu", {})[label] = stats
-            lines.append(
-                f"{label} vs GNU: {mismatch}/{len(samples)} frames differ, "
-                f"{changed}/{count} pixels ({stats['changed_pct']:.6g}%), "
-                f"MAE {stats['mean_abs']:.6g}, max {stats['max_abs']:.6g}, alpha max {stats['alpha_max']:.6g}"
-            )
-            if mismatch and key == "gnu-repeat":
-                summary["errors"][label] = "GNU repeat is not bit-exact"
+            if trace["fixed_under_differences"] or trace["initial_fixed_vs_live"]:
+                summary["errors"][key + "-fixed-under"] = "Fixed underlay replay mismatch"
+        lines.append(
+            f"{key} gradient vs initial MSVC: {trace['viewer_changed']} Viewer pixels differ, "
+            f"{trace['controls_differences']}/32 controls differ, "
+            f"{trace['replay_differences']}/32 frames differ with shared Viewer"
+        )
+        if trace["replay_differences"] or trace["controls_differences"]:
+            summary["errors"][key + "-replay"] = "Gradient controls or fixed-input replay differ"
+    for export in [False, True] if case == "uv" else [False]:
+        label = key + "-" + ("export" if export else case)
+        samples = [v for k, v in row["delta"].items() if k.startswith("export-") == export]
+        count = sum(v["pixels"] for v in samples)
+        changed = sum(v["changed"] for v in samples)
+        mismatch = sum(not v["identical"] for v in samples)
+        stats = dict(
+            frames=len(samples),
+            different_frames=mismatch,
+            pixels=count,
+            changed=changed,
+            changed_pct=100 * changed / count,
+            over_8bit=sum(v["over_8bit"] for v in samples),
+            mean_abs=sum(v["mean_abs"] * v["pixels"] for v in samples) / count,
+            max_abs=max(v["max_abs"] for v in samples),
+            alpha_max=max(v["alpha_max"] for v in samples),
+        )
+        summary.setdefault("pixel_deltas_vs_initial", {})[label] = stats
+        lines.append(
+            f"{label} vs initial MSVC: {mismatch}/{len(samples)} frames differ, "
+            f"{changed}/{count} pixels ({stats['changed_pct']:.6g}%), "
+            f"MAE {stats['mean_abs']:.6g}, max {stats['max_abs']:.6g}, alpha max {stats['alpha_max']:.6g}"
+        )
+        if mismatch:
+            summary["errors"][label] = "initial MSVC repeat is not bit-exact"
 
 
 def summarize(folder):
@@ -124,64 +117,65 @@ def summarize(folder):
     errors = state["errors"].copy()
     warnings = []
     builds = state["builds"]
-    names = ["gnu", "msvc-lto"]
-    lines = [
-        f"GNU -> MSVC LTO | DLL {builds['gnu']['bytes']} -> {builds['msvc-lto']['bytes']} bytes"
-    ]
-    summary = {
-        "builds": builds,
-        "cases": {},
-        "warnings": warnings,
-        "errors": errors,
-        "git": state["git"],
-        "run": folder.name,
-        "selected": state["cases"],
-        "core_sha256": state.get("core_sha256"),
-        "baseline_zip_sha256": state.get("baseline_zip_sha256"),
-        "scene": state["scene"],
-    }
-    peaks = {key: {"peak_rss_mb": 0, "board_mb": 0} for key in names}
-    expected = ["gnu-native", "msvc-lto-native", "bench", "m03", "m04"]
-    expected.extend(key + "-" + case for case in state["cases"] for key in names)
-    expected.extend("gnu-repeat-" + case for case in state.get("controls", []))
+    backend = state["backend"]
+    lines = [f"MSVC + LTO | DLL {builds[backend]['bytes']} bytes"]
+    summary = dict(
+        builds=builds,
+        cases={},
+        warnings=warnings,
+        errors=errors,
+        git=state["git"],
+        run=folder.name,
+        selected=state["cases"],
+        scene=state["scene"],
+        core_sha256=state["core_sha256"],
+        skipped=state["skipped"],
+    )
+    peaks = {"peak_rss_mb": 0, "board_mb": 0}
+    expected = (
+        [backend + "-native", "bench", "m03", "m04"]
+        + [backend + "-" + c for c in state["cases"]]
+        + ["repeat-" + c for c in state["controls"]]
+    )
     for label in expected:
-        if label not in state["passed"] and label not in errors:
+        if label not in state["passed"] and label not in errors and label not in state["skipped"]:
             errors[label] = "Missing or interrupted check"
+    for label in state["skipped"]:
+        lines.append(f"SKIP {label} because the reference failed")
     if "bench" in state["passed"]:
-        try:
-            bench = load(folder / "bench.json")
-            if len(bench["ms"]) not in (9, 11) or set(bench["digests"]) != set(bench["ms"]):
-                raise ValueError("Incomplete native checks")
-            times = {
-                k: [statistics.median(row[n]) for n in names] for k, row in bench["ms"].items()
-            }
-            summary["native_ms"] = times
-            summary["motion_max_delta"] = bench["cpu_ui"]
-            for k, (a, b) in times.items():
-                if b > a * 1.10:
-                    warnings.append(f"{k}: median +{(b / a - 1) * 100:.1f}%")
-        except (OSError, ValueError, KeyError, TypeError, ZeroDivisionError) as exc:
-            errors["bench"] = f"Cannot read performance data: {exc}"
+        bench = load(folder / "bench.json")
+        if len(bench["ms"]) != 11 or set(bench["ms"]) != set(bench["digests"]):
+            errors["bench"] = "Incomplete native checks"
+        summary["native_ms"] = {k: round(statistics.median(v), 4) for k, v in bench["ms"].items()}
+        lines.append(f"Native medians (ms): {summary['native_ms']}")
     matched = 0
     for case in state["cases"]:
-        labels = [key + "-" + case for key in names]
-        if case in state.get("controls", []) and labels[0] in errors:
-            lines.append(f"SKIP {case} pixel comparisons: GNU reference failed")
-            summary.setdefault("skipped_comparisons", []).append(case)
-        if not all(k in state["passed"] for k in labels):
+        labels = [backend + "-" + case]
+        if labels[0] not in state["passed"]:
             continue
-        if case in state.get("controls", []) and "gnu-repeat-" + case in state["passed"]:
+        if case in state["controls"] and "repeat-" + case in state["passed"]:
+            labels.append("repeat-" + case)
             try:
                 compare_control(folder, case, builds, summary, lines)
-            except (OSError, KeyError, ValueError, TypeError, ZeroDivisionError) as exc:
-                errors[case + "-control"] = f"Cannot compare frames: {exc}"
+            except (OSError, ValueError, TypeError, KeyError, ZeroDivisionError) as exc:
+                errors[case + "-control"] = str(exc)
+        names = [backend, "repeat"][: len(labels)]
         try:
-            a, b = [load(folder / (k + ".json")) for k in labels]
+            results = [load(folder / (k + ".json")) for k in labels]
         except (OSError, ValueError) as exc:
             errors[case] = f"Cannot read evidence: {exc}"
             continue
-        for key, data in zip(names, (a, b)):
+        for key, data in zip(names, results):
             if "viewer_stats" in data:
+                mask = data["mask_audit"]
+                summary.setdefault("mask_audit", {})[case] = mask
+                lines.append(
+                    f"{case} EXR: {mask['materials']} material masks matched, {mask['isolated']} isolated pixels, {mask['above_alpha']} above alpha"
+                )
+                if mask["above_alpha"]:
+                    warnings.append(
+                        f"{case} coverage exceeds alpha at {mask['above_alpha']} pixels"
+                    )
                 v = data["viewer_stats"]
                 summary.setdefault("viewer_stats", {})[key + "-" + case] = v
                 lines.append(
@@ -210,11 +204,12 @@ def summarize(folder):
                     lines.append(f"{key} edges: {data['edges']}")
             if (
                 case not in ("adjustments", "safety", "edges")
-                and data.get("dll") != builds[key]["sha256"]
+                and data.get("dll") != builds[backend]["sha256"]
             ):
                 errors[key + "-" + case] = "Invalid result or DLL"
-            for field in peaks[key]:
-                peaks[key][field] = max(peaks[key][field], data.get(field, 0))
+            for field in peaks:
+                peaks[field] = max(peaks[field], data.get(field, 0))
+        a, b = results[0], results[-1]
         for field in (
             "renderer",
             "input_sha256",
@@ -260,14 +255,14 @@ def summarize(folder):
                 errors[case] = "Missing response data"
                 continue
             summary["cases"][case] = {
-                key: {field: row[field] for field in fields} for key, row in zip(names, (a, b))
+                key: {field: row[field] for field in fields} for key, row in zip(names, results)
             }
-            for key, row in zip(names, (a, b)):
+            for key, row in zip(names, results):
                 if row["different_pixels"]:
                     errors[key + "-response"] = "Output differs from reference"
                 if row["max_frame_gap_ms"] > 100:
                     warnings.append(f"{key} response gap >100ms")
-        for key, data in zip(names, (a, b)):
+        for key, data in zip(names, results):
             intervals = [v for row in metrics(data).values() for v in row["intervals_ms"]]
             if not intervals:
                 if case in ("drag", "quality", "pixels", "uv", "layers"):
@@ -292,39 +287,33 @@ def summarize(folder):
             elif item["over33"]:
                 warnings.append(f"{key} {case}: {item['over33']} gaps >33ms")
             aggregates.append(item)
-        for label in left.keys() & right.keys():
+        for label in left.keys() & right.keys() if len(results) == 2 else []:
             for field in ("samples", "pixels"):
                 x, y = left[label].get(field, []), right[label].get(field, [])
                 if x != y:
                     errors[case + "-" + label] = "Different GPU pixel hashes"
                 else:
                     matched += len(x)
-        if aggregates and len(aggregates) == 2:
+        if aggregates:
             summary["cases"][case] = dict(zip(names, aggregates))
-            x, y = aggregates
-            if case != "pixels" and y["p95_ms"] > 1.15 * x["p95_ms"]:
-                warnings.append(f"{case}: p95 increased >15%")
-            if case != "pixels":
+            for key, x in zip(names, aggregates):
                 lines.append(
-                    f"{case}: {x['updates']}/{x['requested']} -> {y['updates']}/{y['requested']}, p95 {x['p95_ms']} -> {y['p95_ms']} ms, max {x['worst_ms']} -> {y['worst_ms']} ms"
+                    f"{key} {case}: {x['updates']}/{x['requested']} updates, p95 {x['p95_ms']} ms, max {x['worst_ms']} ms"
                 )
-        if case in ("drag", "quality") and len(aggregates) == 2:
-            for key, data in zip(names, (a, b)):
-                summary["cases"][case][key]["timer"] = data["timer"]
-                summary["cases"][case][key]["settle_ms"] = [r["settled"] for r in data["gestures"]]
-                gaps = {k: v["worst"] for k, v in data["timer"].items() if v["over100"]}
-                if gaps:
-                    warnings.append(
-                        f"{key} {case} UI gaps >100ms: "
-                        + ", ".join(f"{p} {v}ms" for p, v in gaps.items())
-                    )
+        if case in ("drag", "quality") and aggregates:
+            item = aggregates[0]
+            item["timer"] = a["timer"]
+            item["settle_ms"] = [r["settled"] for r in a["gestures"]]
+            item["stage_max_ms"] = a.get("stage_max_ms", {})
+            gaps = {k: v["worst"] for k, v in a["timer"].items() if v["over100"]}
+            if gaps:
+                warnings.append(f"{case} UI gaps >100ms: {gaps}")
     summary["matching_gpu_frames"] = matched
     summary["memory_mib"] = peaks
-    if not all(d["board_mb"] for d in peaks.values()):
+    if not peaks["board_mb"]:
         warnings.append("GPU memory unavailable")
     lines.append(
-        f"Identical GPU samples: {matched} | Peak process RAM / device-wide VRAM (MiB): "
-        + " -> ".join(f"{v['peak_rss_mb'] or '?'} / {v['board_mb'] or '?'}" for v in peaks.values())
+        f"Identical GPU samples: {matched} | Peak process RAM / device-wide VRAM (MiB): {peaks['peak_rss_mb']} / {peaks['board_mb']}"
     )
     summary["passed"] = len(state["passed"])
     status = "FAIL" if errors else ("REVIEW" if warnings else "PASS")

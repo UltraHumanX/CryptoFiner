@@ -1,4 +1,4 @@
-"""Build and compare two Windows backends in private Blender processes."""
+"""Test one MSVC LTO build in private Blender processes."""
 
 import argparse
 import ctypes as ct
@@ -11,14 +11,14 @@ import sys
 import tempfile
 import time
 import traceback
-import zipfile
 from pathlib import Path
 
-from catalog import RUNTIME, runtime_sections
+from catalog import RUNTIME
+from build_windows import msvc_command
 
 ROOT = Path(__file__).resolve().parents[1]
 TEST = ROOT / "tests/regression"
-BACKENDS = ("gnu", "msvc-lto")
+BACKEND = "msvc-lto"
 FRAME_COUNTS = {"pixels": 32, "uv": 6, "layers": 10}
 CASES = {
     "edges": "m01/blender_factor.py",
@@ -114,49 +114,19 @@ def run(args, log, env=None, monitor=None, timeout=180):
 def build(args, work, out):
     rust = args.rust / "bin/rustc.exe"
     tool = args.msvc
-    base = [rust, "--edition", "2021", "--crate-type", "cdylib", "-O", "core.rs"]
-    flags = {
-        "gnu": ["-Clinker=rust-lld", "-Clink-self-contained=yes"],
-        "msvc-lto": [
-            "--target=x86_64-pc-windows-msvc",
-            "--sysroot",
-            tool / "sysroot",
-            "-Clinker=" + str(tool / "bin/link.exe"),
-            "-Lnative=" + str(tool / "lib"),
-            "-Clto=fat",
-            "-Ccodegen-units=1",
-        ],
-    }
-    versions = {}
-    for key in BACKENDS:
-        root = work / key / "cfprobe"
-        root.mkdir(parents=True)
-        dll = root / "cf310.dll"
-        if key == "gnu" and args.baseline:
-            with zipfile.ZipFile(args.baseline) as archive:
-                if sorted(archive.namelist()) != sorted(RUNTIME):
-                    raise ValueError("Unexpected reference ZIP layout")
-                for name in RUNTIME:
-                    (root / name).write_bytes(archive.read(name))
-            runtime_sections(dll.read_bytes(), stripped=True)
-        else:
-            for name in RUNTIME - {"cf310.dll"}:
-                shutil.copyfile(ROOT / name, root / name)
-            run([*base, *flags[key], "-o", dll], out / (key + "-build.log"))
-            if key == "gnu":
-                raw = dll.rename(root.parent / "raw.dll")
-                obj = args.rust / "lib/rustlib/x86_64-pc-windows-gnu/bin/rust-objcopy.exe"
-                run([obj, "--strip-all", raw, dll], out / "strip.log")
-                if runtime_sections(raw.read_bytes(), stripped=False) != runtime_sections(
-                    dll.read_bytes(), stripped=True
-                ):
-                    raise ValueError("Stripping changed GNU runtime")
-        versions[key] = {
+    root = work / BACKEND / "cfprobe"
+    root.mkdir(parents=True)
+    dll = root / "cf310.dll"
+    for name in RUNTIME - {"cf310.dll"}:
+        shutil.copyfile(ROOT / name, root / name)
+    run(msvc_command(rust, dll, tool), out / "msvc-lto-build.log")
+    return {
+        BACKEND: {
             "bytes": dll.stat().st_size,
             "sha256": digest(dll),
             "files": {n: digest(root / n) for n in sorted(RUNTIME)},
         }
-    return versions
+    }
 
 
 def pixel_delta(reference, candidate):
@@ -181,7 +151,7 @@ def pixel_delta(reference, candidate):
 
 
 def compare_frames(work, case, key):
-    ref = work / f"gnu-{case}"
+    ref = work / f"{BACKEND}-{case}"
     other = work / f"{key}-{case}"
     names = {path.name for path in ref.glob("*.npy")}
     if len(names) != FRAME_COUNTS[case] or names != {path.name for path in other.glob("*.npy")}:
@@ -191,7 +161,7 @@ def compare_frames(work, case, key):
 
 def blender_case(args, work, out, env, monitor, key, case):
     dst = out / f"{key}-{case}.json"
-    addon = work / ("gnu" if key == "gnu-repeat" else key) / "cfprobe"
+    addon = work / BACKEND / "cfprobe"
     env = dict(
         env,
         CF_CASE=case,
@@ -202,6 +172,8 @@ def blender_case(args, work, out, env, monitor, key, case):
         CF_TEST_UV="1",
     )
     bg = case in BACKGROUND
+    if case in ("drag", "quality"):
+        env["CF_MASK_EXR"] = str(work / (case + ".exr"))
     if case == "edges":
         env["CF_EDGE_REPORT"] = str(dst)
     if case in FRAME_COUNTS:
@@ -235,11 +207,25 @@ def blender_case(args, work, out, env, monitor, key, case):
     if not dst.with_suffix(".png").is_file():
         raise RuntimeError(data.get("capture_error", "Missing screenshot"))
     data.update(stats)
-    if case in FRAME_COUNTS and key != "gnu":
-        if (out / ("gnu-" + case + ".error.txt")).exists():
-            data["comparison_skipped"] = "GNU reference failed"
-        else:
-            data["delta"] = compare_frames(work, case, key)
+    if case in ("drag", "quality"):
+        mask_report = dst.with_suffix(".masks.json")
+        run(
+            [
+                sys.executable,
+                "-B",
+                TEST / "mask_audit.py",
+                addon,
+                env["CF_MASK_EXR"],
+                data["view_layer"],
+                mask_report,
+            ],
+            dst.with_suffix(".masks.log"),
+            env,
+            timeout=args.timeout,
+        )
+        data["mask_audit"] = json.loads(mask_report.read_text("utf8"))["summary"]
+    if key == "repeat":
+        data["delta"] = compare_frames(work, case, key)
     save(dst, data)
     return data
 
@@ -255,10 +241,7 @@ def main():
     parser.add_argument(
         "--msvc", type=Path, required=True, help="Portable bin, lib and sysroot directory"
     )
-    parser.add_argument("--rust", type=Path, required=True, help="GNU Rust toolchain directory")
-    parser.add_argument(
-        "--baseline", type=Path, help="Use a trusted local reference ZIP instead of rebuilding GNU"
-    )
+    parser.add_argument("--rust", type=Path, required=True, help="Rust toolchain directory")
     parser.add_argument("--out", type=Path, default=ROOT / "dist/regression")
     parser.add_argument("--timeout", type=int, default=180)
     parser.add_argument("--cases", nargs="+", choices=list(CASES), default=list(CASES))
@@ -290,7 +273,8 @@ def execute(args, out):
     state = {
         "controls": [case for case in args.cases if case in FRAME_COUNTS],
         "core_sha256": digest(ROOT / "core.rs"),
-        "baseline_zip_sha256": digest(args.baseline) if args.baseline else None,
+        "backend": BACKEND,
+        "skipped": [],
         "git": sp.check_output(["git", "rev-parse", "HEAD"], cwd=ROOT, text=True).strip(),
         "scene": digest(args.scene),
         "errors": {},
@@ -329,21 +313,21 @@ def execute(args, out):
         env["PYTHONNOUSERSITE"] = "1"
         state["builds"] = build(args, work, out)
         save(out / "progress.json", state)
-        for key in BACKENDS:
-            check(
-                key + "-native",
-                lambda key=key: run(
-                    [
-                        sys.executable,
-                        "-B",
-                        "tests/m01/test_native.py",
-                        work / key / "cfprobe/cf310.dll",
-                        "--deferred",
-                    ],
-                    out / (key + "-native.log"),
-                    env,
-                ),
-            )
+        key = BACKEND
+        check(
+            key + "-native",
+            lambda key=key: run(
+                [
+                    sys.executable,
+                    "-B",
+                    "tests/m01/test_native.py",
+                    work / key / "cfprobe/cf310.dll",
+                    "--deferred",
+                ],
+                out / (key + "-native.log"),
+                env,
+            ),
+        )
         check(
             "bench",
             lambda: run(
@@ -368,18 +352,19 @@ def execute(args, out):
             env,
         )
         monitor = (gpu_reader(),)
-        for i, case in enumerate(args.cases):
-            order = (
-                ("gnu", "gnu-repeat", "msvc-lto")
-                if case in FRAME_COUNTS
-                else BACKENDS[:: 1 if i % 2 == 0 else -1]
+        for case in args.cases:
+            check(
+                BACKEND + "-" + case,
+                lambda: blender_case(args, work, out, env, monitor, BACKEND, case),
             )
-            for key in order:
+            if case in FRAME_COUNTS:
+                if BACKEND + "-" + case in state["errors"]:
+                    state["skipped"].append("repeat-" + case)
+                    save(out / "progress.json", state)
+                    continue
                 check(
-                    key + "-" + case,
-                    lambda key=key, case=case: blender_case(
-                        args, work, out, env, monitor, key, case
-                    ),
+                    "repeat-" + case,
+                    lambda: blender_case(args, work, out, env, monitor, "repeat", case),
                 )
         for suite in ("m03", "m04"):
             check(

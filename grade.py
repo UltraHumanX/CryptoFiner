@@ -1693,9 +1693,11 @@ _warm_tick=None
 def _free():
     now = time.perf_counter()
     if _compositing["running"]:
-        # Recover a missing completion callback, never interrupt a slow job.
-        return (now - _compositing["since"] > STUCK
-                and not bpy.app.is_job_running("COMPOSITE"))
+        if now - _compositing["since"] <= STUCK or bpy.app.is_job_running("COMPOSITE"):
+            return False
+        # A dropped post/cancel callback must also retire the stale generation.
+        # Otherwise busy() and the released preview can wait indefinitely.
+        _composite_ended()
     return now >= _compositing["due"]
 
 
@@ -1801,7 +1803,7 @@ def _settle_tick():
 def busy():
     """A picture is on its way: whatever needs the finished one waits for this."""
     state = _compositing
-    return (state["waiting"] is not None or state["running"] or time.perf_counter() < state["due"]
+    return (state["waiting"] is not None or not _free()
             or _settle["scene"] is not None or _warming)
 
 
