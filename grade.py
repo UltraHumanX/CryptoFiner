@@ -9,7 +9,7 @@ see-through glass stays see-through and soft edges stay clean. The chain:
 
 render > glow > straight > white balance, exposure > masks' exposure and Raw colour >
 hue/saturation > vignette >
-log: lights and shadows, brightness, levels, curve, contrast, gamma, offset, masks' lights >
+log: lights and shadows, brightness, masks' levels and curves, levels, curve, contrast, gamma, offset, masks' lights >
 view > picture's gradients > masks' Color and gradients > alpha
 
 Tones work in log, as a colourist's tools do: a stop is the same step anywhere.
@@ -23,6 +23,7 @@ view can't, like a saturated red, but keeps the render's lightness.
 The Cryptomatte node can't live in a node group, so each mask has its own at
 the top level. Our nodes all start with PREFIX and sit in one frame."""
 
+from functools import lru_cache
 import json
 import math
 import sys
@@ -59,7 +60,7 @@ EFFECT_NAME = "Crypto Color"
 EFFECT_KEY = "ccb_effect"  # Blender 5.3+: the node tree is our own effect in the scene's stack
 GROUP_KEY = "ccb_generated_group"
 SLOT_KEY = "ccb_effect_slot"
-GRAPH_REVISION = 15
+GRAPH_REVISION = 16
 # Blender 5.3 composites with a stack of effects, each a node tree fed by the one
 # before it (the first by the render); 5.2 has one node tree per scene.
 EFFECTS = "compositor_effects" in bpy.types.Scene.bl_rna.properties
@@ -900,9 +901,10 @@ def same_masks(scene):
     return True
 
 
-def curve_node(scene):
+def curve_node(scene, index=None):
     tree = tree_of(scene)
-    return tree.nodes.get(PREFIX + "Curves") if tree is not None else None
+    name = "Curves" if index is None else f"Curves {index}"
+    return tree.nodes.get(PREFIX + name) if tree is not None else None
 
 
 def _curve_points(node):
@@ -935,13 +937,16 @@ def put_curve(node, stored):
     node.mapping.update()
 
 
-def set_curve(scene, stored, *, refresh=True):
+def set_curve(scene, stored, *, refresh=True, index=None):
     """Apply a curve. Preset transactions refresh once after all fields are set."""
     settings = scene.crypto_color
-    settings.curves = stored
-    node = curve_node(scene)
+    owner = settings if index is None else settings.items[index]
+    owner.curves = stored
+    node = curve_node(scene, index)
     if node is not None:
         put_curve(node, stored)
+        if index is not None:
+            node["cf_curve"] = stored
         node.inputs["Factor"].default_value = 1.0  # setting a socket is what updates the tree
     if refresh:
         request(scene)
@@ -1363,6 +1368,20 @@ def _masked_adjust(tree,i,source,adjusted,factor,label):
     return result
 
 
+def _levels_nodes(tree, source, owner, suffix=""):
+    levels = _affine_node(tree, "Levels" + suffix, source)
+    middle = tree.nodes.new("ShaderNodeGamma")
+    middle.name = PREFIX + "Levels Middle" + suffix
+    tree.links.new(levels.outputs[0], middle.inputs[0])
+    curves = tree.nodes.new("CompositorNodeCurveRGB")
+    curves.name = PREFIX + "Curves" + suffix
+    put_curve(curves, owner.curves)
+    if suffix and owner.curves:
+        curves["cf_curve"] = owner.curves
+    tree.links.new(middle.outputs[0], curves.inputs["Image"])
+    return curves.outputs[0]
+
+
 def rebuild(scene):
     """Build our nodes anew: the mask list decides how many there are."""
     if not is_on(scene):
@@ -1468,15 +1487,12 @@ def rebuild(scene):
     last = _affine_node(tree, "Log Scale", last).outputs[0]
     tones = _tones_node(tree, "Tones", last)
     tones.inputs["Factor"].default_value = 1.0
-    levels = _affine_node(tree, "Levels", tones.outputs[0])
-    middle = tree.nodes.new("ShaderNodeGamma")
-    middle.name = PREFIX + "Levels Middle"
-    tree.links.new(levels.outputs[0], middle.inputs[0])
-    curves = tree.nodes.new("CompositorNodeCurveRGB")
-    curves.name = PREFIX + "Curves"
-    put_curve(curves, settings.curves)
-    tree.links.new(middle.outputs[0], curves.inputs["Image"])
-    contrast = _affine_node(tree, "Contrast", curves.outputs[0])
+    last = tones.outputs[0]
+    for i, item in enumerate(settings.items):
+        adjusted = _levels_nodes(tree, last, item, f" {i}")
+        last = _masked_adjust(tree, i, last, adjusted, factors[i], "Levels")
+    last = _levels_nodes(tree, last, settings)
+    contrast = _affine_node(tree, "Contrast", last)
     gamma = tree.nodes.new("ShaderNodeGamma")
     gamma.name = PREFIX + "Gamma"
     tree.links.new(contrast.outputs[0], gamma.inputs[0])
@@ -1583,16 +1599,36 @@ def _set_space(node, source, target):
         _writes += 1
 
 
-def _tones_in_use(settings):
+@lru_cache(maxsize=128)
+def _curve_active(stored):
+    """Match curve_is_flat without walking the compositor for each mask."""
+    return bool(stored) and any(
+        len(points) != 2 or any((round(x, 5), round(y, 5)) != (i, i)
+                                for i, (x, y, _) in enumerate(points))
+        for points in json.loads(stored))
+
+
+def _tones_in_use(settings, *, curve_override=None, index=None):
     """Anything that works in log: without it the picture skips the trip there and back."""
     if (settings.g_highlights or settings.g_shadows or settings.g_whites or settings.g_blacks or settings.g_brightness
             or settings.g_contrast or settings.g_gamma != 1 or settings.g_offset or settings.level_black
             or settings.level_white != 100 or settings.level_middle != 1):
         return True
-    node = curve_node(settings.id_data)
-    if node is not None and not curve_is_flat(node):
-        return True
-    return any(item.enabled and (item.highlights or item.shadows or item.contrast) for item in settings.items)
+    if index is None and curve_override is not None:
+        if _curve_active(curve_override):
+            return True
+    else:
+        node = curve_node(settings.id_data)
+        if node is not None and not curve_is_flat(node):
+            return True
+    for i, item in enumerate(settings.items):
+        if not item.enabled:
+            continue
+        if (item.highlights or item.shadows or item.contrast or item.level_black
+                or item.level_white != 100 or item.level_middle != 1
+                or _curve_active(curve_override if i == index and curve_override is not None else item.curves)):
+            return True
+    return False
 
 
 def _sync_log(nodes, settings):
@@ -1631,16 +1667,32 @@ def _sync_vignette(node, settings):
         _put(node.inputs["Reach"], 100.0 / settings.vignette_soft)
 
 
-def _sync_levels(nodes, settings):
+def _sync_levels(nodes, settings, index=None):
     """The black and white points are places in n, between AgX's black and white."""
     black, white = settings.level_black / 100.0, settings.level_white / 100.0
     scale = 1.0 / max(white - black, 0.01)
-    _put_affine(nodes[PREFIX + "Levels"], scale, -black * scale)
-    middle = nodes[PREFIX + "Levels Middle"]
-    _mute(middle, settings.level_middle == 1)
+    suffix = "" if index is None else f" {index}"
+    active = index is None or settings.enabled
+    levels = nodes[PREFIX + "Levels" + suffix]
+    _put_affine(levels, scale, -black * scale, active)
+    middle = nodes[PREFIX + "Levels Middle" + suffix]
+    _mute(middle, not active or settings.level_middle == 1)
     _put(middle.inputs["Gamma"], 1.0 / settings.level_middle)
-    curves = nodes[PREFIX + "Curves"]
-    _mute(curves, curve_is_flat(curves))
+    curves = nodes[PREFIX + "Curves" + suffix]
+    if index is None:
+        _mute(curves, curve_is_flat(curves))
+        return
+    # Mask settings can be replaced in bulk (recipe, rollback or reset).
+    # Never copy a previous occupant's node back onto the new mask.
+    stored = settings.curves
+    if curves.get("cf_curve", "") != stored:
+        global _writes
+        put_curve(curves, stored)
+        curves["cf_curve"] = stored
+        curves.inputs["Factor"].default_value = 1.0
+        _writes += 1
+    _mute(curves, not active or not _curve_active(stored))
+    _mute(nodes[PREFIX + "Levels Mix" + suffix], levels.mute and middle.mute and curves.mute)
 
 
 def _linear(value):
@@ -1707,6 +1759,8 @@ def sync(scene, removed=(), *, moved=None):
     wanted = ["grad2 %d" % i for i in range(len(settings.items))] + ["Tone %d" % i for i in range(len(settings.items))]
     wanted += ["Balance %d"%i for i in range(len(settings.items))]
     wanted += ["Fill %d" % i for i in range(len(settings.items))]
+    wanted += [f"{name} {i}" for i in range(len(settings.items))
+               for name in ("Levels", "Levels Middle", "Curves", "Levels Mix")]
     wanted += ["Grain","Exposure", "Compare", "Picture grad2", "Tones", "Curves", "Vignette", "Log Out"]
     if _legacy_vibrance(nodes) or any(PREFIX + name not in nodes for name in wanted) or any(PREFIX + name not in nodes for name in ("Glare", "Glare Picture", "Glare Alpha", "Straight", "Alpha")):
         rebuild(scene)
@@ -1768,6 +1822,7 @@ def sync(scene, removed=(), *, moved=None):
 
     _sync_stack(nodes,settings,"Global",(0,0,1,1),size)
     for i, item in enumerate(settings.items):
+        _sync_levels(nodes, item, i)
         wb=nodes[PREFIX+"Balance %d"%i]
         temperature,tint=_temperature_inputs(wb)
         _put(temperature,6500.+item.temperature*30.)
@@ -1891,6 +1946,22 @@ def _apply_edit(scene, handle):
     """Resolve RNA and current node references after undo."""
     if handle is None or not is_on(scene):
         return sync(scene)
+    if handle[0] == "light":
+        # A completed light gesture changes only the radiance delta. Resolve
+        # fresh RNA references after undo and let mixed requests use full sync.
+        tree = tree_of(scene)
+        if tree is None or tree.get("cf_graph_revision") != GRAPH_REVISION:
+            return sync(scene)
+        settings = scene.crypto_color
+        render, output = _base_nodes(tree)
+        if render is None or output is None or tree.get("cf_stack") != _stack_key(settings, render):
+            return sync(scene)
+        nodes = {node.name: node for node in tree.nodes}
+        if (FRAME not in nodes or any(PREFIX + name not in nodes for name in
+                ("Glare", "Glare Add", "Straight")) or
+                any(PREFIX + f"Factor {i}" not in nodes for i in range(len(settings.items)))):
+            return sync(scene)
+        return _sync_lighting(tree, nodes, render, settings)
     if handle[0] == "fill":
         return _apply_fill_edit(scene,handle[1:])
     if handle[0] == "delete":

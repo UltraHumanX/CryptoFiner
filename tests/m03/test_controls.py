@@ -385,6 +385,16 @@ class ControlTests(unittest.TestCase):
             self.assertAlmostEqual(y-c.y, 108*u)
             self.assertFalse(c.calls)
 
+    def test_levels_bind_only_the_selected_object(self):
+        state = SimpleNamespace(level_black=10., level_middle=1.5, level_white=90.)
+        self.c.x0, self.c.x1 = 20., 340.
+        self.p._level_row(self.c, state, 3)
+        hits = [args[0] for kind,args,*_ in self.c.calls if kind == "hit"]
+        self.assertEqual(hits, [("level","mask",3,prop)
+                               for prop in ("level_black","level_middle","level_white")])
+        self.assertEqual(self.p._key_slider(hits[1]), ("slider","mask",3,"level_middle"))
+        self.assertEqual(self.p._key_slider(("level","level_white")), ("slider","picture","level_white"))
+
     def test_slider_mixed_and_single_use_same_value_and_rail_bounds(self):
         from unittest.mock import patch
         spec = ("exposure","Exposure",-3.,3.,"%+.2f")

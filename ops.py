@@ -743,7 +743,8 @@ class CCB_OT_save_graded(bpy.types.Operator):
 
 
 MASK_VALUES = ("feather", "fill_type", "color", "enabled", "fill", "mix_mode", "keep_light", "exposure", "hue", "saturation",
-               "highlights", "shadows", "vibrance", "temperature", "contrast", "tint", *grade.LIGHT_FIELDS)
+               "highlights", "shadows", "vibrance", "temperature", "contrast", "tint", "level_black", "level_white",
+               "level_middle", "curves", *grade.LIGHT_FIELDS)
 
 
 GRADIENT_VALUES = ("tint_source","pos_a","pos_b","image_x","image_y","image_scale","image_rotation","paint", "label", "enabled", "color_a", "color_b", "alpha_a", "alpha_b", "kind", "mode", "opacity", "angle",
@@ -1868,8 +1869,9 @@ def _prefix_signature(scene):
         amount = (tint.opacity*item.stack_opacity/100 if tint.enabled else 0.) if tint else (0. if item.fill_type == 'GRADIENT' else item.fill)
         color = (amount,item.hue,item.saturation,tuple(tint.color_a if tint else item.color)) if raw and (amount or item.hue or item.saturation != 1) else ()
         values = (item.temperature,item.tint,item.exposure,item.contrast,item.highlights,item.shadows)
-        if color or any(values):
-            items.append((item.name,item.feather,values,color))
+        tone=(item.level_black,item.level_white,item.level_middle,item.curves)
+        if color or any(values) or tone!=(0.,100.,1.,""):
+            items.append((item.name,item.feather,values,color,tone))
     return (scene.session_uid, scene.render.compositor_precision, scene.render.compositor_device,
             bpy.data.colorspace.working_space, tuple(getattr(settings,k) for k in global_keys),
             tuple(settings.glare_tint), repr(grade._curve_points(curve)) if curve else '',tuple(items),

@@ -1,5 +1,6 @@
 """M01 pixel regressions, executed by Blender with --background --factory-startup."""
 import importlib
+import json
 from pathlib import Path
 import sys
 import tempfile
@@ -92,6 +93,12 @@ def check_light_splice():
 
     with patch.object(addon.ops, "lighting_for", return_value=object()), \
             patch.dict(grade.LIGHT_PASSES, diffuse_direct=("Image", "Image")):
+        with patch.object(grade, "light_edits", return_value=(first,)), \
+                patch.object(grade, "sync", side_effect=AssertionError("full sync on light release")):
+            grade._apply_edit(scene, ("light",))
+            assert grade._LIGHT + "0 diffuse_direct weight" in tree.nodes
+        grade._apply_edit(scene, ("light",))
+        assert not any(n.name.startswith(grade._LIGHT) for n in tree.nodes)
         apply(second)
         tree.nodes[label + "add"]["kept"] = True
         apply(first, second)
@@ -205,7 +212,8 @@ with tempfile.TemporaryDirectory() as tmp:
     }
     controls_local = {'exposure': .5, 'highlights': 35, 'shadows': 35,
                       'hue': .15, 'saturation': .4, 'contrast': 35,
-                      'temperature': 40, 'tint': 40}
+                      'temperature': 40, 'tint': 40, 'level_black': 12,
+                      'level_white': 85, 'level_middle': 1.4}
     for owner, values in ((settings, controls), (item, controls_local)):
         for key, value in values.items():
             default = owner.bl_rna.properties[key].default
@@ -217,6 +225,46 @@ with tempfile.TemporaryDirectory() as tmp:
             setattr(owner, key, default)
             restored = pixels(tmp, key+'_neutral')
             assert delta(base, restored) < 4e-5, key
+    # Local curves are editable at neutral. Check the same log transform as
+    # Global at full coverage and one feathered mix of the complete adjustment.
+    local = grade.curve_node(scene, 0)
+    assert local.mute and grade.curve_is_flat(local) and not grade._tones_in_use(settings)
+    points = grade._curve_points(local)
+    points[3].insert(1, (.5, .62, "AUTO"))
+    stored = json.dumps(points)
+    assert grade._tones_in_use(settings, curve_override=stored, index=0)
+    grade.set_curve(scene, stored, index=0)
+    assert not grade._tones_in_use(settings, curve_override="", index=0)
+    assert grade.curve_is_flat(grade.curve_node(scene))
+    item.feather = 0
+    item.level_middle = 1.15
+    sharp = pixels(tmp, "object_levels")
+    assert delta(centers(sharp)[0], colors[0]) > .01
+    np.testing.assert_allclose(centers(sharp)[1:], colors[1:], atol=4e-5)
+    item.feather = 8
+    assert delta(sharp, pixels(tmp, "object_levels_feather")) > .001
+    item.feather = 0
+    grade.rebuild(scene)
+    assert item.curves == stored and grade._curve_points(grade.curve_node(scene, 0)) == points
+    np.testing.assert_array_equal(sharp, pixels(tmp, "object_levels_rebuilt"))
+    settings.compare = True
+    np.testing.assert_allclose(base, pixels(tmp, "object_levels_compare"), atol=4e-5)
+    settings.compare = False
+    item.enabled = False
+    assert not grade._tones_in_use(settings)
+    np.testing.assert_allclose(base, pixels(tmp, "object_levels_disabled"), atol=4e-5)
+    settings.level_middle = 1.15
+    grade.set_curve(scene, stored)
+    np.testing.assert_allclose(centers(sharp)[0], centers(pixels(tmp, "global_levels"))[0], atol=4e-5)
+    grade.set_curve(scene, "")
+    settings.level_middle = item.level_middle = 1.
+    item.curves = ""
+    grade.sync(scene)
+    assert grade.curve_is_flat(grade.curve_node(scene, 0))
+    item.enabled = True
+    assert not grade._tones_in_use(settings)
+    np.testing.assert_array_equal(base, pixels(tmp, "object_levels_reset"))
+    item.feather = item.bl_rna.properties['feather'].default
     # Local Feather changes the width of the masked adjustment boundary.
     item.exposure = .5
     item.feather = 0

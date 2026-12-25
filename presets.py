@@ -299,7 +299,7 @@ class CCB_OT_apply_preset(bpy.types.Operator):
         except (TypeError, AttributeError, ValueError, KeyError, RuntimeError, OSError, OverflowError) as e:
             props.muted = True
             for target, original in snapshots:
-                curve = original.pop("curves", None)
+                curve = original.pop("curves", None) if target == settings else None
                 ops._set_mask_values(target, original)
                 if curve is not None:
                     grade.set_curve(context.scene, curve, refresh=False)

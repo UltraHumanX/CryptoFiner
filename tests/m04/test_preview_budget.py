@@ -131,6 +131,80 @@ class ViewerReuse(unittest.TestCase):
         self.assertGreater(float(pixels[-1, -1, 3]), 1.)
 
 
+class ObjectCurveReplay(unittest.TestCase):
+    def setUp(self):
+        import numpy as np
+        root = Path(__file__).resolve().parents[2]
+        functions = []
+        for filename in ("raw_preview.py", "drag_preview.py"):
+            tree = ast.parse((root / filename).read_text(encoding="utf-8"))
+            functions.extend(n for n in tree.body if isinstance(n, ast.FunctionDef)
+                             and n.name in {"_curve_target", "curve_table", "parameters"})
+        self.grade = Mock(LIFT=.1)
+        self.grade._log_space.return_value = ("test", 1., 0.)
+        self.grade._tones_in_use.return_value = True
+        self.grade.curve_is_flat.side_effect = lambda node: node.flat
+        self.env = dict(np=np, bpy=Mock(), grade=self.grade, _IDENTITY_CURVE=np.ones((8, 4), np.float32),
+                        _curve_row=lambda node, **kw: np.full((8, 4), node.value, np.float32),
+                        _white_balance=lambda *args: np.eye(3), _raw_gain=lambda *args: (1.,)*3,
+                        bloom_values=lambda _: None)
+        exec(compile(ast.Module(body=functions, type_ignores=[]), "<object curves>", "exec"), self.env)
+        items = [SimpleNamespace(name=name, enabled=True, curves="", exposure=0, contrast=0,
+                                 highlights=0, shadows=0, temperature=0, tint=0,
+                                 level_black=0., level_white=100., level_middle=1.) for name in "ABCD"]
+        settings = SimpleNamespace(items=items, scene_exposure=0, g_exposure=0, g_hue=0, g_saturation=1,
+                                   g_highlights=0, g_shadows=0, g_whites=0, g_blacks=0, g_temperature=0,
+                                   g_tint=0, g_brightness=0, g_contrast=0, g_gamma=1, g_offset=0, grain=0,
+                                   level_black=0, level_white=100, level_middle=1, vignette=0,
+                                   vignette_size=0, vignette_soft=1)
+        self.scene = SimpleNamespace(crypto_color=settings)
+        self.state = dict(colorspace=(), raw_masks=[(it.name, (2, 1, 0, 0), (3, 4)) for it in items])
+
+    def test_ordered_levels_skip_neutral_and_disabled_masks(self):
+        a, b, c, d = self.scene.crypto_color.items
+        a.level_black, a.level_white, a.level_middle = 25., 75., 2.
+        c.enabled = False
+        self.state.update(curve_rows={"C": 1, "D": 2})
+        p = self.env["parameters"](self.scene, self.state)
+        self.assertEqual(tuple(p[8, 0]), (1., 0., 2., 0.))
+        self.assertEqual(tuple(p[6, 1:, 0]), (1, 4, 0, 0))
+        self.assertEqual(tuple(p[5, 1]), (2., -.5, .5, 0.))
+        self.assertEqual(tuple(p[5, 4]), (1., 0., 1., 2.))
+        self.assertFalse(p[5, 2:4].any())
+
+    def test_local_override_on_carried_global_preserves_other_rows(self):
+        np = self.env["np"]
+        settings = self.scene.crypto_color
+        settings.items[1].curves = settings.items[3].curves = "active"
+        self.grade.curve_node.side_effect = lambda _, i=None: SimpleNamespace(flat=False, value=9 if i is None else i)
+        state = self.state
+        state.update(path=("picture",), adjustment="curves")
+        original = state["curve_values"] = self.env["curve_table"](self.scene, state)
+        rows = state["curve_rows"]
+        self.env["_curve_target"](state, settings, ("mask", 1))
+        self.assertEqual((state["curve_target"], state["curve_index"]), ("B", 1))
+        groups = self.env["bpy"].data.node_groups
+        node = groups.new.return_value.nodes.new.return_value
+        node.mapping.curves = range(4)
+        node.mapping.evaluate.side_effect = lambda _, x: x
+        node.flat, node.value = False, 7
+        state["curve_override"] = "move"
+        state["curve_values"] = self.env["curve_table"](self.scene, state)
+        np.testing.assert_array_equal(state["curve_values"][:, 0, 0], [9, 7, 3])
+        self.assertEqual(len(state["curve_draw"][0]), 65)
+        node.flat, state["curve_override"] = True, ""
+        reset = self.env["curve_table"](self.scene, state)
+        np.testing.assert_array_equal(reset[:, 0, 0], [9, 3])
+        self.assertEqual(state["curve_rows"], {None: 0, "D": 1})
+        self.assertEqual(rows, {None: 0, "B": 1, "D": 2})
+        np.testing.assert_array_equal(original[:, 0, 0], [9, 1, 3])
+        self.assertEqual(groups.remove.call_count, 2)
+        self.env["_curve_target"](state, settings, ("picture",))
+        self.assertIsNone(state["curve_target"])
+        self.assertNotIn("curve_override", state)
+        self.assertNotIn("curve_draw", state)
+
+
 class RawMaskTiles(unittest.TestCase):
     def test_compact_tiles_match_full_masks_for_offset_windows(self):
         import numpy as np

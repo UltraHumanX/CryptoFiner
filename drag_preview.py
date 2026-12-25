@@ -447,6 +447,16 @@ def _handoff(scene,key,g,adjustment,control):
     return full
 
 
+def _curve_target(state,settings,path):
+    # A full-frame replay can carry a local gesture. Its edit_key and path
+    # describe the cached framebuffer, not the owner of the moving point.
+    state.pop('curve_override',None)
+    state.pop('curve_draw',None)
+    index=path[1] if state.get('adjustment')=='curves' and path[0]=='mask' else None
+    state['curve_index']=index
+    state['curve_target']=settings.items[index].name if index is not None else None
+
+
 def begin(context, ui, g, path=None, *, adjustment=None, all_objects=False, targets=(), use_ready=True, ready_only=False):
     global _reuse
     ui.drag_preview = None
@@ -455,6 +465,7 @@ def begin(context, ui, g, path=None, *, adjustment=None, all_objects=False, targ
     control = path is not None
     path = path if control else ui.edit
     if (not path or path[0] not in {"mask","picture"} or g is not None and not g.enabled and path[-1] != "ramp"
+            or path[0]=='mask' and (len(path)<2 or not 0<=path[1]<len(settings.items))
             or g is not None and g.paint == "GRADIENT" and g.kind not in {"LINEAR","RADIAL"}
             or not control and (g is None or g.paint != "GRADIENT")
             or settings.grain and scene.render.compositor_device != "GPU"
@@ -482,6 +493,7 @@ def begin(context, ui, g, path=None, *, adjustment=None, all_objects=False, targ
             shared=_handoff(scene,key,g,adjustment,control)
             if shared is not None:
                 _reuse=None
+                _curve_target(shared,settings,path)
                 ui.drag_preview=shared
                 return
             if _reuse[1].get('live_fill'):
@@ -513,6 +525,15 @@ def begin(context, ui, g, path=None, *, adjustment=None, all_objects=False, targ
                 if full is not previous:_ready.pop('global',None)
                 full.pop('released',None)
                 full.update(control=control,adjustment=adjustment,carry=True,prepared=True)
+                _curve_target(full,settings,path)
+                if full is not previous:
+                    # A light drag updates only the underlay. Catch up the
+                    # preceding cropped edit before that fast path runs.
+                    from . import raw_preview
+                    if previous.get('curve_override') is not None:
+                        full['curve_values']=raw_preview.curve_table(scene,full)
+                    full['raw_values']=raw_preview.parameters(scene,full)
+                    full['raw_revision']+=1
                 ui.drag_preview=full
                 return
         _prune_ready(scene)
@@ -523,6 +544,7 @@ def begin(context, ui, g, path=None, *, adjustment=None, all_objects=False, targ
             _reuse=None
             state=ready[1]
             state.update(control=control,adjustment=adjustment,current=None,prepared=True)
+            _curve_target(state,settings,path)
             ui.drag_preview=state
             return
         _reuse=None
@@ -745,8 +767,9 @@ def begin(context, ui, g, path=None, *, adjustment=None, all_objects=False, targ
         if feather_tiles:
             state['raw_atlas_current']=raw_atlas.copy()
         state['bloom']=state['bloom_old']=raw_preview.bloom_values(settings)
-        state['raw_old']=state['raw_values']=raw_preview.parameters(scene,state)
+        _curve_target(state,settings,path)
         state['curve_old']=state['curve_values']=raw_preview.curve_table(scene,state)
+        state['raw_old']=state['raw_values']=raw_preview.parameters(scene,state)
     state['workspace_bytes']=workspace
     state['edit_key']=key[0]
     ui.drag_preview = state
@@ -774,6 +797,11 @@ def adjust(scene,ui,*,curve=None):
         return True
     from . import raw_preview
     if curve is not None:
+        index=state.get('curve_index')
+        if index is not None and (not 0<=index<len(scene.crypto_color.items)
+                or scene.crypto_color.items[index].name!=state['curve_target']):
+            ui.drag_preview=None
+            return False
         state['curve_override']=curve
         state['curve_values']=raw_preview.curve_table(scene,state)
     state['raw_values']=raw_preview.parameters(scene,state)
@@ -850,6 +878,8 @@ def finish(scene, ui, *, request=True):
                 if (is_fill_preview(state) and not state["edit_key"][4]
                         and str(path[-1]).startswith("layer:")):
                     grade.request_fill(scene,path)
+                elif state.get("adjustment")=="light":
+                    grade.request(scene,("light",))
                 else:
                     grade.request(scene)
             else:
@@ -1477,6 +1507,8 @@ def _rebase(scene,state,g,adjustment):
         if 'uv' in state:
             state['uv']=state['original_uv']=uv_preview.transform(g)
     if state.get('raw_input'):
+        state.pop('curve_override',None)
+        state.pop('curve_draw',None)
         state['light_start']=state['light_edits']=grade.light_edits(scene.crypto_color)
         state['raw_old']=state['raw_values']
         state['curve_old']=state['curve_values']
@@ -1598,10 +1630,17 @@ def _refresh_parameters(scene,state,adjustment):
     state['light_start']=state['light_edits']=grade.light_edits(scene.crypto_color)
     state.pop('raw_previous_tex',None)
     state.pop('shown',None)
+    parent=_ready.get('global')
+    if parent and parent[0]==_ready_key(scene,('picture',),None,'warm',False,()):
+        # A cropped replay uses the same lookup rows as this settled frame.
+        # The next curve edit replaces the table instead of mutating it.
+        for field in ('curve_values','curve_old','curve_rows','curve_old_tex'):
+            state[field]=parent[1][field]
+    else:
+        state['curve_values']=state['curve_old']=raw_preview.curve_table(scene,state)
+        state['curve_old_tex']=_texture(state['curve_old'])
     state['raw_values']=state['raw_old']=raw_preview.parameters(scene,state)
-    state['curve_values']=state['curve_old']=raw_preview.curve_table(scene,state)
     state['raw_old_tex']=_texture(state['raw_old'])
-    state['curve_old_tex']=_texture(state['curve_old'])
     state['bloom']=state['bloom_old']=raw_preview.bloom_values(scene.crypto_color)
     state['grain']=scene.crypto_color.grain/100
     state['raw_revision']+=1
@@ -1639,7 +1678,7 @@ def _local_from_global(scene,key,adjustment,colorspace):
     state={k:full[k] for k in (
         'version','scene','revision','half_coords','size','grain','grain_dimensions','bounded',
         'raw_input','colorspace','post_indices','stack_indices','mode_slots','bloom','bloom_old',
-        'curve_old','curve_values','stationary_tex','raw_masks_tex','curve_old_tex','ramp','original_ramp')}
+        'curve_old','curve_values','curve_rows','stationary_tex','raw_masks_tex','curve_old_tex','ramp','original_ramp')}
     state.update(workspace_bytes=active.size*84,control=True,path=path,edit_key=key[0],adjustment=adjustment,feather_tiles={},
                  raw_revision=0,shape=0,origin=(0.,0.,0.,0.),box=tuple(owner.bbox),offset=(x,y),
                  mask_active=active,mask_window=(ys,xs),raw_masks=masks,metadata=metadata)
@@ -1701,7 +1740,7 @@ def _layer_from_parent(scene,key,g,colorspace):
     state={k:local[k] for k in (
         'version','scene','revision','half_coords','box','size','offset','grain','grain_dimensions',
         'bounded','raw_input','colorspace','raw_masks','post_indices','stack_indices','mask_window',
-        'mask_active','bloom','bloom_old','raw_old','raw_values','curve_old','curve_values',
+        'mask_active','bloom','bloom_old','raw_old','raw_values','curve_old','curve_values','curve_rows',
         'base_tex','under_tex','weight_tex','stationary_tex','raw_masks_tex','raw_old_tex','curve_old_tex')}
     ramp=_ramp(g)
     state.update(workspace_bytes=workspace,control=True,path=path,edit_key=key[0],adjustment=None,feather_tiles={},raw_revision=0,

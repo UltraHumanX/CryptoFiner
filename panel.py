@@ -212,7 +212,7 @@ class State:
     image_move = None
     tab = "picture"  # or "mask"
     open = {"light": True, "tones": False, "color": False, "levels": False, "gradients": False, "effects": False,
-            "settings": False,"legacy":False, "mask_tune": True, "mask_gradients": False}
+            "settings": False,"legacy":False, "mask_tune": True, "mask_levels": False, "mask_gradients": False}
     wipe_zone = None
     wipe = None  # where the line of Before / After is, 0 to 1 across the frame; None when it is off
     wipe_pixels = None  # the picture without corrections, bottom row first
@@ -2503,6 +2503,13 @@ def _mask_detail(c, settings):
     _gap(c,19)
     _sliders(c,"mask_tune","Light & Color",path,LOCAL)
     _gap(c,10)
+    # A curve belongs to the selected object even when other rows are marked.
+    owner=settings.items[settings.index]
+    node=grade.curve_node(settings.id_data,settings.index)
+    changed=(node is not None and not grade.curve_is_flat(node)) or _is_set(owner,LEVEL_SLIDERS)
+    for _ in _section(c,"mask_levels","Curves & Levels",reset=changed):
+        _levels(c,owner,settings.id_data,settings.index)
+        _gap(c,12)
 
 
 def _object_header(settings):
@@ -2648,11 +2655,12 @@ def _modified(st):
     return dirty
 
 def _change_curve(scene,coords,x,y,begin=False,remove=False):
-    x0,y0,w,h,ch=coords
+    x0,y0,w,h,ch=coords[:5]
     px=min(1.,max(0.,(x-x0)/w))
     py=min(1.,max(0.,(y-y0)/h))
     if begin:
-        node=grade.curve_node(scene)
+        ui.curve_owner=coords[5] if len(coords)>5 else None
+        node=grade.curve_node(scene,ui.curve_owner)
         if not node:return False
         ui.curve_scene=None
         ui.curve_fallback=False
@@ -2660,7 +2668,8 @@ def _change_curve(scene,coords,x,y,begin=False,remove=False):
         ui.curve_data=[[[*point.location,point.handle_type] for point in curve.points]
                        for curve in node.mapping.curves]
         ui.press_value=json.dumps(ui.curve_data)
-        ui.curve_stored=scene.crypto_color.curves
+        settings=scene.crypto_color
+        ui.curve_stored=(settings if ui.curve_owner is None else settings.items[ui.curve_owner]).curves
         points=ui.curve_data[ch]
         dist=[math.hypot((p[0]-px)*w,(p[1]-py)*h) for p in points]
         i=dist.index(min(dist))
@@ -2668,7 +2677,7 @@ def _change_curve(scene,coords,x,y,begin=False,remove=False):
         if remove:
             if near and 0<i<len(points)-1:
                 points.pop(i)
-                grade.set_curve(scene,json.dumps(ui.curve_data))
+                grade.set_curve(scene,json.dumps(ui.curve_data),index=ui.curve_owner)
                 _undo_step()
             ui.curve_data=None
             return False
@@ -2688,7 +2697,7 @@ def _change_curve(scene,coords,x,y,begin=False,remove=False):
     if not begin and points[i][0]==px and points[i][1]==py:return True
     points[i][:2]=[px,py]
     if bpy.app.background or ui.press!=("graph",):
-        grade.set_curve(scene,json.dumps(ui.curve_data))
+        grade.set_curve(scene,json.dumps(ui.curve_data),index=ui.curve_owner)
     else:
         # One replaceable position per view. Build Blender's private curve
         # outside draw and never queue intermediate input samples.
@@ -2713,14 +2722,14 @@ def _curve_tick():
                 pending=True
                 continue
             v.curve_fallback=True
-            grade.set_curve(scene,value)
+            grade.set_curve(scene,value,index=v.curve_owner)
             grade.tree_of(scene).update_tag()
         v.curve_scene=None
         _request_redraw(v,time.perf_counter())
     return .016 if pending else None
 
 
-def _levels(c,st,scene):
+def _levels(c,st,scene,owner_index=None):
     u=c.u
     _setting_row(c,"Channel",ui.channel,("channel",))
     _gap(c,137)
@@ -2730,13 +2739,15 @@ def _levels(c,st,scene):
         for i in (1,2,3):
             c.shape(x+w*i/4,y,1,h,PILL)
             c.shape(x,y+h*i/4,w,1,PILL)
-        node=grade.curve_node(scene)
+        node=grade.curve_node(scene,owner_index)
         channel={"RGB":3,"Red":0,"Green":1,"Blue":2}[ui.channel]
         curve=node.mapping.curves[channel] if node else None
         last=None
         ink=CHANNEL_INK[ui.channel]
         current=getattr(ui,'drag_preview',None)
-        live=current.get('curve_draw') if current and current.get('adjustment')=='curves' else None
+        target=st.name if owner_index is not None else None
+        live=(current.get('curve_draw') if current and current.get('adjustment')=='curves'
+              and current.get('curve_target')==target else None)
         for i in range(65):
             t=i/64
             v=live[channel][i] if live is not None else node.mapping.evaluate(curve,t) if node else t
@@ -2750,18 +2761,19 @@ def _levels(c,st,scene):
                 a,b=point[:2]
                 c.shape(*_flex(c,("graph",) if index==getattr(ui,"curve_index",-1) else (),x+(w-8*u)*a,y+(h-8*u)*b,8*u,8*u),TEXT,4*u)
         if curve:
-            c.hit(("graph",),x,y,w,h,(x+4*u,y+4*u,w-8*u,h-8*u,channel))
-    _level_row(c,st)
+            data=(x+4*u,y+4*u,w-8*u,h-8*u,channel)
+            c.hit(("graph",),x,y,w,h,data if owner_index is None else (*data,owner_index))
+    _level_row(c,st,owner_index)
     _gap(c,16)
 
 
-def _level_row(c,st):
+def _level_row(c,st,owner_index=None):
     _gap(c,80)
     if c.dry:return
     u=c.u
     for i,(prop,label) in enumerate((("level_black","Black"),("level_middle","Midtone"),("level_white","White"))):
         x=c.x0+i*design.LEVEL_STEP*u
-        k=("level",prop)
+        k=("level",prop) if owner_index is None else ("level","mask",owner_index,prop)
         c.text(x,c.y+design.LEVEL_LABEL_OFFSET*u,label,MUTED,design.TYPE_CAPTION)
         box=(x,c.y+design.LEVEL_INSET*u,design.LEVEL_WIDTH*u,design.FIELD_HEIGHT*u)
         v=getattr(st,prop)
@@ -3091,7 +3103,7 @@ def _marked(st):
     return [it for it in st.items if it.marked]
 
 def _adjustments(item):
-    return {prop:getattr(item,prop) for prop in TUNE_FIELDS}
+    return {prop:getattr(item,prop) for prop in (*TUNE_FIELDS, "curves", "level_black", "level_white", "level_middle")}
 
 def _apply_adjustments(scene,targets,values):
     muted=props.muted
@@ -3982,7 +3994,7 @@ def _begin_fill_control(context, settings, key):
         return
     if key[0] == 'level':
         try:
-            drag_preview.begin(context,ui,None,('picture',),adjustment=key[-1])
+            drag_preview.begin(context,ui,None,key[1:-1] or ("picture",),adjustment=key[-1])
         except (RuntimeError,ValueError,BufferError,MemoryError,ImportError) as exc:
             ui.drag_preview=None
             print('CryptoFiner adjustment preview unavailable:',exc)
@@ -4541,7 +4553,8 @@ def _reset_mask(scene, item):
             state.stop="color_a"
             state.scroll=0
         item.property_unset("feather")
-        for field in grade.LIGHT_FIELDS:item.property_unset(field)
+        for field in (*grade.LIGHT_FIELDS,"curves","level_black","level_white","level_middle"):
+            item.property_unset(field)
         item.stack_mode="PASS"
         item.stack_opacity=100
         ui.edit = None
@@ -7127,8 +7140,9 @@ def _act(context, key):
         _menu(key,"Channel",[(q,q) for q in ("RGB","Red","Green","Blue")],ui.channel)
         return
     if kind=="level":
-        val=getattr(settings,key[1])
-        _entry("%.2f"%val if key[1]=="level_middle" else str(round(val*2.55)),"level",(("picture",),key[1]),key)
+        path=key[1:-1] or ("picture",)
+        val=getattr(_owner(settings,path),key[-1])
+        _entry("%.2f"%val if key[-1]=="level_middle" else str(round(val*2.55)),"level",(path,key[-1]),key)
         return
     if kind=="area_px":
         _entry(str(settings.min_pixels),"pixels",(("picture",),"min_pixels"),key)
@@ -7377,6 +7391,11 @@ def _act(context, key):
             for name in ("bg_buffer","bg_stamp","bg_front","bg_plan"):_gpu.pop(name,None)
             _undo_step()
             _redraw()
+            return
+        if section=="mask_levels":
+            if item is not None:
+                grade.set_curve(scene,"",refresh=False,index=settings.index)
+                _reset(scene,item,[spec[0] for spec in LEVEL_SLIDERS])
             return
         if section=="levels":grade.set_curve(scene,"")
         if section in ("effects","settings"):
@@ -7704,7 +7723,7 @@ def _begin_panel_edit(context, key):
 
 def _key_slider(key):
     if key[0]=="amount":return ("slider",)+key[1:]+("opacity",)
-    if key[0]=="level":return ("slider","picture",key[1])
+    if key[0]=="level":return ("slider",)+(key[1:-1] or ("picture",))+(key[-1],)
     return ("slider",)+key[1:]
 
 
@@ -8017,7 +8036,8 @@ class CCB_GT_panel(bpy.types.Gizmo):
         if key==("graph",):
             try:
                 if not (_control_modifier(event) or event.alt):
-                    drag_preview.begin(context,ui,None,('picture',),adjustment='curves')
+                    path=("mask",data[5]) if len(data)>5 else ("picture",)
+                    drag_preview.begin(context,ui,None,path,adjustment="curves")
             except (RuntimeError,ValueError,BufferError,MemoryError,ImportError) as exc:
                 ui.drag_preview=None
                 print('CryptoFiner curve preview unavailable:',exc)
@@ -8063,7 +8083,7 @@ class CCB_GT_panel(bpy.types.Gizmo):
             ui.uv_layer=g.as_pointer()
             ui.press_value=(g.image_x,g.image_y) if key[0]=="uvdrag" else (g.image_scale,g.image_rotation)
         elif key and (key[0]=="level" or _scrub_number(key)):
-            ui.scrub_owner=("picture",) if key[0]=="level" else key[1:-1]
+            ui.scrub_owner=key[1:-1] or ("picture",)
             ui.press_value=getattr(_owner(settings,ui.scrub_owner),key[-1])
             ui.press_moved=False
         elif key and key[0]=="amount":
@@ -8282,8 +8302,9 @@ class CCB_GT_panel(bpy.types.Gizmo):
             ui.curve_scene=None
             if cancel:
                 if ui.curve_fallback:
-                    grade.set_curve(context.scene,ui.press_value)
-                    settings.curves=ui.curve_stored
+                    grade.set_curve(context.scene,ui.press_value,index=ui.curve_owner)
+                    owner=settings if ui.curve_owner is None else settings.items[ui.curve_owner]
+                    owner.curves=ui.curve_stored
                 ui.drag_preview=None
             else:
                 value=json.dumps(ui.curve_data)
@@ -8292,7 +8313,7 @@ class CCB_GT_panel(bpy.types.Gizmo):
                 if pending and ui.drag_preview:
                     drag_preview.adjust(context.scene,ui,curve=value)
                 if value!=ui.press_value or ui.curve_fallback:
-                    grade.set_curve(context.scene,value)
+                    grade.set_curve(context.scene,value,index=ui.curve_owner)
                 drag_preview.finish(context.scene,ui,request=False)
                 if value!=ui.press_value:_undo_step()
             ui.curve_data=None

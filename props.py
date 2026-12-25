@@ -127,6 +127,11 @@ class CCB_Gradient(bpy.types.PropertyGroup):
 
 
 class CCB_Mask(bpy.types.PropertyGroup):
+    level_black: FloatProperty(name="Black Point", min=0.0, max=100.0, update=_grade_update)
+    level_white: FloatProperty(name="White Point", default=100.0, min=0.0, max=100.0, update=_grade_update)
+    level_middle: FloatProperty(name="Midtones", default=1.0, min=0.1, max=5.0, update=_grade_update,
+                                description="Values above one brighten the image")
+    curves: StringProperty()  # Four RGB mapping curves, carried with the object across mask reordering.
     light_enabled: BoolProperty(name="Light Pass", default=True, update=_grade_update)
     light_diffuse_direct: _light_gain("Direct Light")
     light_diffuse_indirect: _light_gain("Bounce Light")

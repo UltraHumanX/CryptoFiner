@@ -98,7 +98,7 @@ def observe_manual(view):
 
     for name in ("begin", "_render", "finish", "warmup"):
         measure(preview, name)
-    for name in ("_sync_lighting", "_append_fill", "rebuild"):
+    for name in ("_sync_lighting", "_append_fill", "rebuild", "_apply_edit", "sync"):
         measure(f.grade, name)
     bpy.app.timers.register(tick, first_interval=.008)
 
@@ -107,7 +107,7 @@ def exercise():
     p, ui, scene, settings = f.p, f.p.ui, f.scene, f.settings
     interactive = os.environ.get("CF_TEST_INTERACTIVE") == "1"
     scene.render.engine = "CYCLES"
-    scene.cycles.samples = 32 if interactive or stress else 2
+    scene.cycles.samples = 512 if interactive else (32 if stress else 2)
     scene.cycles.use_adaptive_sampling = False
     scene.cycles.use_denoising = False
     layer = f.ctx.view_layer
@@ -119,7 +119,7 @@ def exercise():
     layer.update_render_passes()
     bpy.ops.render.render()
     f.area.spaces.active.image = bpy.data.images["Render Result"]
-    limit = time.monotonic() + 90
+    limit = time.monotonic() + (300 if interactive else 90)
     while not f.ops.read_count or f.grade.busy():
         assert time.monotonic() < limit, "No completed mask read"
         yield .05
@@ -128,6 +128,8 @@ def exercise():
     f.area.spaces.active.image = f.ops.viewer_image()
     bpy.ops.image.view_all(fit_view=True)
     ui.folded = False
+    if interactive:
+        ui.open.update(mask_tune=False, mask_levels=True)
     f.area.tag_redraw()
     yield .45
     if ui.tab != "mask":

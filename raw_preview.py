@@ -196,14 +196,16 @@ def parameters(scene,state):
     colorspace=state['colorspace']
     _,log_scale,log_shift=grade._log_space(s)
     p=np.zeros((10,len(state['raw_masks'])+1,4),np.float32)
-    p[0,0]=(2.**(s.scene_exposure+s.g_exposure),s.g_hue,s.g_saturation,float(grade._tones_in_use(s) or bool(state.get('curve_override'))))
+    active=grade._tones_in_use(s,curve_override=state.get('curve_override'),index=state.get('curve_index'))
+    p[0,0]=(2.**(s.scene_exposure+s.g_exposure),s.g_hue,s.g_saturation,float(active))
     p[1,0]=(s.g_highlights,s.g_shadows,s.g_whites,s.g_blacks)
     p[2:5,0,:3]=_white_balance(s.g_temperature,s.g_tint,colorspace)
     level_scale=1./max((s.level_white-s.level_black)/100.,.01)
     p[5,0]=(s.g_brightness,2.**(s.g_contrast/50.),level_scale,-s.level_black/100.*level_scale)
     p[6,0]=(s.g_gamma,s.g_offset*grade.LIFT,s.level_middle,s.grain/100.)
     p[7,0]=(s.vignette/100.,s.vignette_size/100.,100./s.vignette_soft,0.)
-    p[8,0,:2]=log_scale,log_shift
+    rows=state['curve_rows']
+    p[8,0]=(log_scale,log_shift,0.,float(None in rows))
     bloom=bloom_values(s)
     if bloom is not None:
         threshold,size,strength,saturation,tint=bloom
@@ -211,6 +213,9 @@ def parameters(scene,state):
         count=max(1,int(np.log2(max(1.,dimension*size))))
         p[7,0,3]=saturation
         p[9,0]=(*[c*strength/count for c in tint],strength)
+    # Dense, ordered list of non-neutral masks. Keep it independent of the
+    # spatial index so adjusting a level never invalidates the tile atlas.
+    level_count=0
     items={item.name:item for item in s.items}
     for i,(name,rect,extent) in enumerate(state['raw_masks'],1):
         item=items.get(name)
@@ -219,8 +224,16 @@ def parameters(scene,state):
         p[0,i]=(2.**item.exposure,2.**(item.contrast/50.),item.highlights,item.shadows)
         p[1,i,:3]=_raw_gain(item,s,colorspace)
         p[2:5,i,:3]=_white_balance(item.temperature,item.tint,colorspace)
+        row=rows.get(name,0)
+        if row or item.level_black or item.level_white!=100 or item.level_middle!=1:
+            black,white=item.level_black/100.,item.level_white/100.
+            scale=1./max(white-black,.01)
+            p[5,i]=(scale,-black*scale,1./item.level_middle,row)
+            level_count+=1
+            p[6,level_count,0]=i
         p[8,i]=rect
         p[9,i,:2]=extent
+    p[8,0,2]=level_count
     return p
 
 
@@ -232,39 +245,76 @@ def bloom_values(settings):
 
 
 _CURVE_SAMPLES=np.linspace(-2.,3.,2048,dtype=np.float32).tolist()
+_IDENTITY_CURVE=np.ones((len(_CURVE_SAMPLES),4),np.float32)
+_IDENTITY_CURVE[:,:3]=np.asarray(_CURVE_SAMPLES,np.float32)[:,None]
+
+
+def _curve_row(node,private=False):
+    mapping=node.mapping
+    evaluate=mapping.evaluate
+    master=mapping.curves[3]
+    mapped=[evaluate(master,x) for x in _CURVE_SAMPLES]
+    data=np.ones((len(mapped),4),np.float32)
+    # A private node starts each channel with identical settings. Share
+    # evaluations only for exactly equal coordinates and handle types.
+    channels={}
+    for k in range(3):
+        curve=mapping.curves[k]
+        key=tuple((tuple(p.location),p.handle_type) for p in curve.points) if private else k
+        if key not in channels:
+            channels[key]=[evaluate(curve,x) for x in mapped]
+        data[:,k]=channels[key]
+    return data
 
 
 def curve_table(scene,state):
-    node=grade.curve_node(scene)
+    """Reserve row zero for Global. Store only non-neutral object curves."""
     override=state.get('curve_override')
+    if override is None:
+        rows={}
+        node=grade.curve_node(scene)
+        if node is not None and not grade.curve_is_flat(node):
+            rows[None]=0
+            data=[_curve_row(node)]
+        else:
+            data=[_IDENTITY_CURVE]
+        visible={name for name,_,_ in state['raw_masks']}
+        for index,item in enumerate(scene.crypto_color.items):
+            if not item.enabled or not item.curves or item.name not in visible:continue
+            node=grade.curve_node(scene,index)
+            if node is None or grade.curve_is_flat(node):continue
+            rows[item.name]=len(data)
+            data.append(_curve_row(node))
+        state['curve_rows']=rows
+        return np.stack(data)
+    # Never edit the scene's compositor or a sibling's baseline. Re-evaluate
+    # only the moving row, even when the replay is borrowed from Global.
+    target=state.get('curve_target')
+    rows=state['curve_rows'].copy()
+    data=state['curve_values']
     tree=None
     try:
-        if override is not None:
-            # Never edit the scene's compositor to calculate a preview.
-            tree=bpy.data.node_groups.new('CF temporary curve','CompositorNodeTree')
-            node=tree.nodes.new('CompositorNodeCurveRGB')
-            grade.put_curve(node,override)
-        t=_CURVE_SAMPLES
-        data=np.empty((1,len(t),4),np.float32)
-        if node is None or grade.curve_is_flat(node):
-            data[0,:,:3]=np.asarray(t,dtype=np.float32)[:,None]
+        tree=bpy.data.node_groups.new('CF temporary curve','CompositorNodeTree')
+        node=tree.nodes.new('CompositorNodeCurveRGB')
+        grade.put_curve(node,override)
+        state['curve_draw']=[[node.mapping.evaluate(curve,i/64.) for i in range(65)] for curve in node.mapping.curves]
+        if grade.curve_is_flat(node):
+            row=rows.pop(target,None)
+            if row:
+                data=np.delete(data,row,axis=0)
+                rows={name:i-int(i>row) for name,i in rows.items()}
+            elif row==0:
+                data=data.copy()
+                data[0]=_IDENTITY_CURVE
         else:
-            mapping=node.mapping
-            evaluate=mapping.evaluate
-            master=mapping.curves[3]
-            mapped=[evaluate(master,x) for x in t]
-            # A private node starts each channel with identical settings. Share
-            # evaluations only for exactly equal coordinates and handle types.
-            channels={}
-            for k in range(3):
-                curve=mapping.curves[k]
-                key=tuple((tuple(p.location),p.handle_type) for p in curve.points) if tree else k
-                if key not in channels:
-                    channels[key]=[evaluate(curve,x) for x in mapped]
-                data[0,:,k]=channels[key]
-        if override is not None:
-            state['curve_draw']=[[node.mapping.evaluate(curve,i/64.) for i in range(65)] for curve in node.mapping.curves]
-        data[...,3]=1.
+            row=rows.setdefault(target,0 if target is None else len(data))
+            values=_curve_row(node,private=True)
+            if row==len(data):
+                data=np.concatenate((data,values[None]))
+            else:
+                data=data.copy()
+                data[row]=values
+        state['curve_rows']=rows
         return data
     finally:
         if tree is not None:
@@ -289,12 +339,28 @@ float toneShift(vec3 c,vec4 tone,float middle){
     return .0025*(l*l*tone.x+d*d*tone.y+l*l*l*l*tone.z+d*d*d*d*tone.w+4.*l*d*middle);
 }
 vec3 gammaCorrection(vec3 c,float gamma){return mix(c,pow(max(c,vec3(0.)),vec3(gamma)),greaterThan(c,vec3(0.)));}
-float curveValue(float c,int channel){
+float curveValue(float c,int channel,int row){
     float p=(c+2.)/5.*2047.;
     int i=clamp(int(floor(p)),0,2046);
-    float a=texelFetch(rawCurve,ivec2(i,0),0)[channel];
-    float b=texelFetch(rawCurve,ivec2(i+1,0),0)[channel];
+    float a=texelFetch(rawCurve,ivec2(i,row),0)[channel];
+    float b=texelFetch(rawCurve,ivec2(i+1,row),0)[channel];
     return mix(a,b,p-float(i));
+}
+vec3 applyCurve(vec3 c,int row){
+    return vec3(curveValue(c.r,0,row),curveValue(c.g,1,row),curveValue(c.b,2,row));
+}
+vec3 objectLevels(vec3 c,ivec2 pixel,int count){
+    for(int j=1;j<=count;++j){
+        int i=int(rawParam(j,6).x);
+        float m=rawMask(pixel,i);
+        if(m==0.)continue;
+        vec4 levels=rawParam(i,5);
+        vec3 changed=c*levels.x+levels.y;
+        if(levels.z!=1.)changed=gammaCorrection(changed,levels.z);
+        if(levels.w!=0.)changed=applyCurve(changed,int(levels.w));
+        c=mix(c,changed,m);
+    }
+    return c;
 }
 vec3 rawGrade(vec3 c,ivec2 pixel,vec2 coord){
     vec4 root=rawParam(0,0);
@@ -332,13 +398,14 @@ vec3 rawGrade(vec3 c,ivec2 pixel,vec2 coord){
         c*=1.+vignette.x*t*t*(3.-2.*t);
     }
     if(root.w!=0.){
-        vec2 logParams=rawParam(0,8).xy;
+        vec4 logParams=rawParam(0,8);
         c=cfLog(vec4(c,1.)).rgb*logParams.x+logParams.y;
         vec4 a=rawParam(0,5),b=rawParam(0,6);
         c+=toneShift(c,rawParam(0,1),a.x);
+        if(logParams.z!=0.)c=objectLevels(c,pixel,int(logParams.z));
         c=c*a.z+a.w;
         c=gammaCorrection(c,1./b.z);
-        c=vec3(curveValue(c.r,0),curveValue(c.g,1),curveValue(c.b,2));
+        if(logParams.w!=0.)c=applyCurve(c,0);
         c=c*a.y+.606060606*(1.-a.y);
         c=gammaCorrection(c,1./b.x);
         c=c*(1.-b.y)+b.y;
