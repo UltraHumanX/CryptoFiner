@@ -126,15 +126,19 @@ def inspector_motion(index):
     yield .55
     original = p._tool_window
     frames = {}
+    positions = []
+    travel = f.result["inspector_travel"] = {}
     def observe(c, box, x, rest, title, drag, close, fold=0., opening=1.):
         if drag[0] in ("side_drag","advanced_drag"):
             frames.setdefault(title, []).append((opening, fold, box[3]))
+        if drag==("advanced_drag",):
+            positions.append((box[0],box[1]+box[3]))
         return original(c, box, x, rest, title, drag, close, fold, opening)
     p._tool_window = observe
     muted = p.props.muted
     old_index, added = item.layer_index, len(item.layers)
     pos = ui.advanced_position
-    ui.advanced_position = (12., f.region.height-12.)
+    ui.advanced_position = None
     try:
         p.props.muted = True
         layer = item.layers.add()
@@ -143,16 +147,30 @@ def inspector_motion(index):
         f.click(("advanced", *target))
         yield .6
         f.hit(("close_advanced",))
+        home = np.array(positions[-1])
         for kind in ("SOLID", "IMAGE", "GRADIENT"):
             layer.paint = kind
+            start = len(positions)-1
             p._inspect(settings, path)
             f.area.tag_redraw()
             yield .55
             assert ui.side_box and ui.advanced_box
             f.hit(("close_advanced",))
+            turn = len(positions)-1
             f.click(("close_inspector",))
             yield .5
             assert ui.closing_side is None and ui.advanced == target
+            assert not ui.side_hits
+            outward = np.array(positions[start:turn+1])
+            back = np.array(positions[turn:])
+            distance = np.linalg.norm(back[0]-home)
+            assert distance>1 and np.linalg.norm(back[-1]-home)<.5, (kind,home,back[[0,-1]])
+            travel[kind] = dict(distance=round(float(distance),2))
+            for name, points in (("open",outward),("close",back)):
+                steps = np.linalg.norm(np.diff(points,axis=0),axis=1)
+                travel[kind][name] = dict(moving=int(np.count_nonzero(steps>.1)),
+                                          largest_step=round(float(steps.max()),2))
+                assert np.count_nonzero(steps>.1)>=4 and steps.max()<distance*.8, travel
         f.click(("close_advanced",))
         assert ui.advanced is None and ui.closing_advanced == target
         assert ui.advanced_box is None and not any(hit[0]==("close_advanced",) for hit in ui.hits)

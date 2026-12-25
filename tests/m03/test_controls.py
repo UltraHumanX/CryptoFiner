@@ -54,7 +54,7 @@ class Canvas:
 def panel_functions(source):
     names = set("""
     _action_atom _text_button _circle_action _button_motion _elastic _hover _ease _gap _footer _tool_alpha _resolve_notices
-    _act _retire_hits _inspector_progress _show_inspector
+    _act _retire_hits _inspector_progress _show_inspector _inspector_window _draw_advanced _advanced_origin
     _lift _pulse _checkbox _eye _indicator_pair _tool_header _field_shell _field
     _setting_field _setting_row _icon_label _input_box _draw_entry _grip_radii _flex _grip_box _scrub_capsule _progress
     _percent_label _number_hover _slider_grip _rail_grip _arrival _bubble
@@ -248,6 +248,41 @@ class ControlTests(unittest.TestCase):
         self.assertEqual((spring.x,spring.v),pose)
         self.assertEqual(spring.preset,motion.INSPECTOR_OPEN)
         self.assertEqual(ui.anim.channels["inspector"].target,1.)
+
+    def test_fill_reserves_the_same_space_while_opening_and_closing(self):
+        from unittest.mock import Mock, patch
+        ui = self.ui
+        ui.advanced, ui.closing_advanced = ("CryptoObject","card"), None
+        ui.advanced_position = None
+        settings = SimpleNamespace(light_pass=True, id_data=SimpleNamespace(render=SimpleNamespace(engine="CYCLES")))
+        def place(px, progress, closing):
+            c = Canvas(1.,ui)
+            c.alpha, c.width = 1., 1500
+            ui.hits = []
+            def shell(c, box, *args):
+                c.hit(("background",), *box)
+                return box
+            with patch.dict(self.env, gpu=Mock(), _tool_window=shell):
+                for _ in self.p._inspector_window(c,"inspector","Gradient Fill",
+                                                  (px-368,710),360,460,progress,closing):
+                    c.hit(("body",))
+            if closing:
+                self.assertIsNone(ui.side_box)
+                self.assertFalse(ui.hits)
+            window = Mock(return_value=())
+            with patch.dict(self.env, _inspector_window=window, _owner=lambda *_:None, ops=Mock()):
+                self.p._draw_advanced(c,settings,px,710)
+            return window.call_args.args[3]
+        for px in (1080,685):
+            opening = [place(px,i/60,False) for i in range(61)]
+            closing = [place(px,i/60,True) for i in range(60,-1,-1)]
+            self.assertEqual(closing[0],opening[-1])
+            self.assertEqual(closing,opening[::-1])
+            self.assertEqual(closing[-1],(px-368,710))
+            self.assertGreater(math.dist(closing[0],closing[-1]),300)
+            self.assertLess(max(map(math.dist,closing,closing[1:])),35)
+        ui.advanced_position = (140.,580.)
+        self.assertEqual(place(1080,.5,True),ui.advanced_position)
 
     def test_notice_copy_and_wrapping(self):
         camera='No camera found in scene "Scene" (used in compositor)'

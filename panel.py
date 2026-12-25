@@ -822,6 +822,7 @@ class Canvas:
         self.menu_content_alpha=1.
         self.menu_content_clip=None
         self.menu_radius=None
+        self.side_layout=None
         self.squeeze=self.fold=0.
         self.in_motion=False
         self.u = scale
@@ -5301,6 +5302,10 @@ def _inspector_window(c,channel,title,origin,w,full_h,progress,closing,*,folded=
     t0,h=_fold_geometry(c,t0,full_h,fold)
     box,x,rest=_window_pose(c,drag,x0+trim,t0-h-bend,w-trim,h)
     bottom=box[1]
+    if not advanced:
+        # Layout follows the retiring fill until its last drawn frame. Input
+        # bounds disappear as soon as the user closes it.
+        c.side_layout=(x,bottom,x-trim,motion.header_scale(progress))
     head=design.TOOL_HEADER_HEIGHT*u
     c.px,c.pw=x-trim,w
     c.x0,c.x1=c.px+design.TITLE_INSET*u,c.px+w-design.TITLE_INSET*u
@@ -5330,6 +5335,19 @@ def _inspector_window(c,channel,title,origin,w,full_h,progress,closing,*,folded=
             ui.advanced_box,ui.advanced_hits=visible,span
         else:
             ui.side_box,ui.side_hits=visible,span
+
+
+def _advanced_origin(c,px,top,w):
+    if ui.advanced_position is not None:return ui.advanced_position
+    gap=8*c.u
+    home=px-w-gap
+    if c.side_layout is None:return home,top
+    left,bottom,expanded_left,scale=c.side_layout
+    # Choose the row from the expanded width, so a shrinking header cannot
+    # switch a narrow editor from a vertical stack to a horizontal one.
+    if expanded_left-w-gap<gap:
+        return home,top+(bottom-gap-top)*scale
+    return home+(left-px)*scale,top
 
 
 def _draw_advanced(c,settings,px,top):
@@ -5371,11 +5389,8 @@ def _draw_advanced(c,settings,px,top):
     body=(len(rows)*design.SLIDER_STEP+footer if rows else
           design.SWITCH_STEP*setup+design.SLIDER_STEP)
     h=(design.TOOL_HEADER_HEIGHT+name_step+body+design.HEADER_INSET)*u
-    x0,t0=ui.advanced_position or (px-w-8*u,top)
-    if ui.side_box and not ui.advanced_position:
-        x0=ui.side_box[0]-w-8*u
-        if x0<8*u:x0,t0=px-w-8*u,ui.side_box[1]-8*u
-    for _ in _inspector_window(c,"advanced","Advanced Edit",(x0,t0),w,h,progress,ui.closing_advanced):
+    origin=_advanced_origin(c,px,top,w)
+    for _ in _inspector_window(c,"advanced","Advanced Edit",origin,w,h,progress,ui.closing_advanced):
         _gap(c,name_step)
         _advanced_body(c,target,path,item,rows,setup,message,tint_step,footer)
 
