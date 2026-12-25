@@ -5,6 +5,7 @@ from contextlib import ExitStack
 from pathlib import Path
 import sys
 import tempfile
+import numpy as np
 
 root = Path(sys.argv[-1])
 sys.path.insert(0, str(root.parent))
@@ -65,6 +66,33 @@ with tempfile.TemporaryDirectory(suffix="-CryptoFiner") as tmp, ExitStack() as c
         bpy.ops.wm.open_mainfile(filepath=name)
         assert current().parent.parent == Path(name).parent / "masks", current()
         assert current().read_bytes() == b"mask"
+    bpy.ops.wm.open_mainfile(filepath=two)
+    scene = bpy.context.scene
+    item = scene.crypto_color.items[0]
+
+    def render_mask():
+        plane = np.ones((8, 8), np.float32)
+        mask = dict(name="Cube", mask=plane, window=np.s_[:, :], frame_shape=plane.shape)
+        _, jobs = ops._mask_jobs(scene, base, [mask])
+        ops.masks_written()
+        item.mask_file = str(jobs[0][0])
+        return current()
+
+    working = render_mask()
+    assert second.exists() and working.is_file()
+    ops._save_masks(two)
+    ops._failed_masks(two)
+    assert current() == working and working.exists() and second.exists()
+    latest = render_mask()
+    assert second.exists() and latest.exists() and not working.exists()
+    assert bpy.ops.wm.save_as_mainfile(filepath=two) == {"FINISHED"}
+    assert latest == current() and item.mask_file.startswith("//")
+    if Path(two + "1").is_file():
+        assert second.read_bytes() == b"mask"
+    unsaved = render_mask()
+    assert latest != unsaved and latest.exists()
+    bpy.ops.wm.open_mainfile(filepath=two)
+    assert current() == latest and current().read_bytes().startswith(b"\x89PNG")
 
 addon.unregister()
-print("PASS save failure, first save, Save As, Save a Copy, repeated save and reopen")
+print("PASS save failure, first save, Save As, Save a Copy, repeated save, unsaved render and reopen")

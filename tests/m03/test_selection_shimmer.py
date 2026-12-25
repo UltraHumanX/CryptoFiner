@@ -84,7 +84,7 @@ def blender_fixtures():
     try:
         with target.bind(), patch.object(panel, "_gpu", {}), \
                 patch.object(panel, "_frame_on_screen", return_value=(0, 0, size, size)), \
-                patch.multiple(panel.ops, owners_of=lambda _: owners, mask_map=owners,
+                patch.multiple(panel.ops, owners_of=lambda _: owners, mask_map=owners, mask_map_version=1,
                                mask_owners=["obj", "other"], preview_masks=masks):
             frame = gpu.state.active_framebuffer_get()
 
@@ -112,6 +112,14 @@ def blender_fixtures():
             np.testing.assert_allclose(black[110, 44], fallback[110, 44]*.25, atol=1e-5)
             np.testing.assert_array_equal(original, roi)
             assert fallback[64, 32, 2] > fallback[64, 96, 2]
+            for count, dtype in ((256, np.uint16), (65537, np.uint32)):
+                owners = owners.astype(dtype)
+                owners[:, 8:] = count
+                owners[:, :8] = count - 65536 if count > 65536 else 255
+                panel.ops.mask_map = owners
+                panel.ops.mask_owners = ["other"]*(count-1) + ["obj"]
+                panel.ops.mask_map_version += 1
+                np.testing.assert_array_equal(draw((0.,)*3), fallback)
             print("M03 SELECTION SHIMMER GLSL PASS", flush=True)
     finally:
         target.free()

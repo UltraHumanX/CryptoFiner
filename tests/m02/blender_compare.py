@@ -18,6 +18,8 @@ def measure(c,k,*args,**kwargs):
 p._flex=measure
 
 def exercise():
+    f.ctx.view_layer.use_pass_uv=True
+    f.ctx.view_layer.update_render_passes()
     f.bpy.ops.render.render()
     f.area.spaces.active.image=f.bpy.data.images["Render Result"]
     deadline=f.time.perf_counter()+45
@@ -135,5 +137,42 @@ def exercise():
     assert abs(centers[-1]-(y-70))<5 and p.ui.wipe==target
     g.exit(None,ctx,False)
     f.result["uv_drag"]=True
+    p._toggle_wipe(f.scene)
+    assert p.ui.wipe is None and not any(m[4] in {"A01","A02"} for m in p.ui.feedback)
+    yield .4
+    # Keep one local plane across releases. Use actual hit targets and data
+    # from the real UV pass, including the first click after moving an image.
+    frame=p.ui.uv_frame
+    assert frame and p.ui.uv_hit is not None
+    scale=layer.image_scale
+    angle=layer.image_rotation
+    def gesture(kind,delta,cancel=False):
+        k=(kind,)+path
+        try:x,y=f.hit(k)
+        except AssertionError:
+            f.result["unreachable"]=dict(kind=kind,handles=[(a[0],x+w/2,y+h/2,str(p._find(round(x+w/2),round(y+h/2))[0]))
+                for a,x,y,w,h,d in p.ui.hits if a[0].startswith("uv")],
+                box=p.ui.box,side=p.ui.side_box,viewport=(f.region.width,f.region.height))
+            raise
+        g.invoke(None,ctx,f.event(x,y))
+        assert p.ui.press==k
+        g.modal(None,ctx,f.event(x+delta[0],y+delta[1]),set())
+        g.exit(None,ctx,cancel)
+    for delta in [(12,5),(-12,-5),(8,-6),(-8,6)]:
+        gesture("uvdrag",delta)
+        yield .2
+        assert p.ui.uv_frame is frame and layer.image_rotation==angle and layer.image_scale==scale
+    gesture("uvscale",(18,13))
+    yield .25
+    assert layer.image_scale!=scale and layer.image_rotation==angle
+    assert p.ui.uv_frame is frame
+    gesture("uvrotate",(31,-8))
+    yield .25
+    assert layer.image_rotation!=angle and p.ui.uv_frame is frame
+    saved=(layer.image_x,layer.image_y,layer.image_scale,layer.image_rotation)
+    gesture("uvrotate",(-20,17),cancel=True)
+    yield .3
+    assert saved==(layer.image_x,layer.image_y,layer.image_scale,layer.image_rotation)
+    f.result.update(uv_plane=True,uv_rotate=True,uv_scale=True,uv_cancel=True)
     f.result.update(ok=True,rest=rest,hover=hover,grab=grab,samples=len(sizes))
 f.steps=exercise()

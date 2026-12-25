@@ -15,9 +15,9 @@ def hexc(h, a=1.0):
 
 # Base swatches and the tonal steps between them are resolved once on import.
 INK = hexc("121214")
-ON_WHITE = hexc("000000")
+ON_WHITE = hexc("101012")
 PANEL = hexc("1C1C1F")
-PILL = hexc("27272B")
+PILL = hexc("29292E")
 TRACK = hexc("333338")
 TEXT = hexc("F1F1F2")
 TEXT_DOWN = hexc("D8D8D9")
@@ -43,11 +43,13 @@ DETAIL_ROW = _tone(PILL,TRACK,.60)
 STOP_FIELD = _tone(TRACK,TEXT_DOWN,.16)
 STOP_FIELD_HOT = _tone(TRACK,TEXT_DOWN,.23)
 HOVER = PILL
-ERROR = _tone(ALERT,TEXT,.40)
+ERROR = hexc("FF536C")
 FIELD = _tone(PANEL,PILL,.45)
 FIELD_HOT = _tone(INK,PANEL,.65)
 PROGRESS = _tone(TRACK,TEXT_DOWN,.085)
-NOTICE_DETAIL = _tone(TEXT,ALERT,.09)
+NOTICE_TEXT = hexc("FFFFFF")
+NOTICE_DETAIL = hexc("FFFFFF", .78)
+NOTICE_BADGE = hexc("E1475D")
 GUIDE = _tone(ACCENT_HOT,TEXT,.42)
 CHANNEL_INK = {"RGB":GUIDE,"Red":ERROR,"Green":hexc("78D9AC"),"Blue":hexc("82A6FF")}
 

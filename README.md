@@ -55,7 +55,7 @@ Blender 5.3 or newer is required. Intel Macs are unsupported. Photoshop integrat
 
 </details>
 
-This checkout contains stable 0.8.3 source.
+This checkout contains 0.8.4 development source. The published stable version is 0.8.3. A native macOS build of 0.8.4 has not been verified.
 
 ## Quick start
 

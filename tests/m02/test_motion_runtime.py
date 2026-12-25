@@ -129,6 +129,14 @@ def check_preview_gate():
     other.press=None
     a.request(clock.t+.035,sampled=True)
     assert not ready()
+    view.sheet=("blend",)
+    env["_blend_menu"]=lambda v:v.sheet==("blend",)
+    assert ready()
+    active[2]=(None,clock.t+.01)
+    assert not ready()
+    del active[2]
+    other.press=("slider",)
+    assert not ready()
     a.finish(True)
 
 check_preview_gate()

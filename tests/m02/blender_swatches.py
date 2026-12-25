@@ -9,9 +9,10 @@ import blender_rapid_tabs as f
 def exercise():
     p, settings = f.p, f.settings
     def type_key(key,ch=""):
-        op=f.SimpleNamespace(state=p.ui,scene_id=f.scene.as_pointer(),area_id=f.area.as_pointer())
+        op=f.SimpleNamespace(state=p.ui,edit=p.ui.entry,scene_id=f.scene.as_pointer(),area_id=f.area.as_pointer())
+        op.cancel=lambda ctx:p.CCB_OT_edit_field.cancel(op,ctx)
         event=f.event(0,0)
-        event.type,event.unicode=key,ch
+        event.type,event.unicode,event.oskey=key,ch,False
         return p.CCB_OT_edit_field.modal(op,f.ctx,event)
     p.ui.folded = False
     p.ui.tab = "picture"
@@ -152,7 +153,7 @@ def exercise():
         try:
             canvas=p.Canvas(f.region,1.)
             canvas.dry=False
-            p.ui.pick={"pixels":p.np.ones((9,9,4),p.np.float32)}
+            p.ui.pick={"pixels":p.np.ones((9,9,4),p.np.float32),"premul":False}
             for px in (0,4,8):p._loupe(canvas,px,px,10,10,8)
             for scale in (.75,1.,1.5,2.):
                 canvas.u=scale
@@ -250,8 +251,27 @@ def exercise():
     finally:
         p._later = later
     plus = ("gpick", *path)
-    f.click(plus)
-    yield .4
+    alphas=[]
+    header=p._tool_shell
+    painter=p._action_atom
+    def observe_shell(c,*args,**kw):
+        if not c.dry and args[3]=="Add Color":alphas.append(0.)
+        return header(c,*args,**kw)
+    def observe_add(c,key,*args,**kw):
+        if key==("wheel_add",) and not c.dry:alphas[-1]=c.alpha
+        return painter(c,key,*args,**kw)
+    p._tool_shell=observe_shell
+    p._action_atom=observe_add
+    try:
+        f.click(plus)
+        yield .55
+    finally:
+        p._tool_shell=header
+        p._action_atom=painter
+    assert alphas and max(alphas)>.99
+    visible=next(i for i,a in enumerate(alphas) if a>.95)
+    assert min(alphas[visible:])>.9,alphas
+    f.result["palette_frames"]=len(alphas)
     assert p._wheel_active(p.ui) and palette()==original
     assert all(abs(a-b)<1. for a,b in zip(saved_position,p.ui.sheet_box))
     f.click(("wheel","v"))
@@ -295,9 +315,17 @@ def exercise():
     yield .4
     f.click(("wheel","hs"))
     expected=p._hex(p.ui.sheet[3]["rgb"])
+    f.click(("wheel_add",))
+    yield .3
+    assert p._wheel_active(p.ui) and palette()==original+[expected]
+    p._wheel_write(settings,p.ui.sheet[3],(.32,.54,.79))
+    f.click(("wheel_add",))
+    yield .3
+    assert p._wheel_active(p.ui) and palette()==original+[expected,p._hex((.32,.54,.79))]
+    p._wheel_write(settings,p.ui.sheet[3],(.18,.37,.67))
     f.click(("dismiss",))
     yield .4
-    assert palette()==original+[expected] and tuple(layer.color_a)==color
+    assert palette()==original+[expected,p._hex((.32,.54,.79))] and tuple(layer.color_a)==color
     assert p._edit_palette(settings,"restore")
     f.click(("gswap",*path))
     yield .5

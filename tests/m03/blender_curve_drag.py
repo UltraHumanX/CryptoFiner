@@ -100,6 +100,9 @@ def exercise():
         return np.array([[m.evaluate(m.curves[k],m.evaluate(m.curves[3],float(v)))
                           for k in range(3)] for v in t],dtype=np.float32)
     np.testing.assert_array_equal(table[0,:,:3],reference())
+    p._toggle_clip(scene)
+    yield .55
+    assert p.ui.clip and p.ui.clip_codes is not None
     for channel in ("Red","Green","Blue"):
         p.ui.channel=channel
         f.area.tag_redraw()
@@ -122,11 +125,15 @@ def exercise():
             yield .12
             assert f.settings.curves==stored and p.ui.curve_scene is None
     f.result["channels"]=True
-    # Clipping disables GPU replay. Exercise the compositor path, then cancel.
-    p.ui.clip=True
+    # RGB edits must retain replay with clipping. Also keep the cancellation
+    # check for an unavailable GPU path, independent of the overlay.
+    f.result["clipped_gpu"]=True
+    p._toggle_clip(scene)
     stored=f.settings.curves
     old=reference()
-    g.invoke(None,ctx,f.event(x,y))
+    from unittest.mock import patch
+    with patch.object(p.drag_preview,"begin",side_effect=RuntimeError("test unavailable preview")):
+        g.invoke(None,ctx,f.event(x,y))
     assert p.ui.drag_preview is None
     g.modal(None,ctx,f.event(x+4,y-14),set())
     yield .35

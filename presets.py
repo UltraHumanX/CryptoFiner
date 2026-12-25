@@ -5,8 +5,10 @@ on one mask, ready to put on another mask or in another scene. Each is one file
 in a folder from the add-on's preferences."""
 
 import json
+import math
 import os
 import re
+import tempfile
 
 import bpy
 from . import icons
@@ -43,8 +45,17 @@ def folder(kind):
 
 
 def _write(path, values):
-    with open(path, "w", encoding="utf-8", newline="\n") as f:
-        json.dump(values, f, ensure_ascii=False, indent=1)
+    temp = tempfile.NamedTemporaryFile(mode="w", encoding="utf-8", newline="\n",
+                                       dir=os.path.dirname(path), delete=False)
+    try:
+        with temp as f:
+            json.dump(values, f, ensure_ascii=False, indent=1, allow_nan=False)
+            f.flush()
+            os.fsync(f.fileno())
+        os.replace(temp.name, path)
+    finally:
+        if os.path.exists(temp.name):
+            os.unlink(temp.name)
 
 
 def file_name(name):
@@ -107,6 +118,91 @@ def _recipe_values(item):
     return values
 
 
+def _validate_field(owner, key, value):
+    prop = owner.bl_rna.properties[key]
+    if prop.type == "ENUM":
+        valid = isinstance(value, str) and value in prop.enum_items
+    elif prop.type == "BOOLEAN":
+        valid = type(value) is bool
+    elif prop.type == "STRING":
+        valid = isinstance(value, str) and "\0" not in value
+    else:
+        values = value if prop.is_array else [value]
+        valid = (isinstance(values, list) and len(values) == (prop.array_length or 1)
+                 and all(type(v) in (int, float) and math.isfinite(v)
+                         and (prop.type != "INT" or type(v) is int)
+                         and prop.hard_min <= v <= prop.hard_max for v in values))
+    if not valid:
+        raise ValueError("Invalid " + key)
+
+
+def _validate_gradient(data):
+    if not isinstance(data, dict):
+        raise ValueError("Expected a fill")
+    for key, value in data.items():
+        if key in ops.GRADIENT_VALUES or key == "fade":
+            _validate_field(props.CCB_Gradient, key, value)
+        elif key in ("image_path", "image_name"):
+            if not isinstance(value, str) or "\0" in value:
+                raise ValueError("Invalid image reference")
+        elif key == "stops":
+            if not isinstance(value, list) or len(value) > grade.MAX_STOPS:
+                raise ValueError("Invalid gradient stops")
+            for stop in value:
+                if not isinstance(stop, dict) or set(stop) != {"color", "alpha", "position"}:
+                    raise ValueError("Incomplete gradient stop")
+                for field, part in stop.items():
+                    _validate_field(props.CCB_Stop, field, part)
+        else:
+            raise ValueError("Unknown fill setting " + key)
+
+
+def _validate_curves(stored):
+    if not stored:
+        return
+    curves = json.loads(stored)
+    handles = bpy.types.CurveMapPoint.bl_rna.properties["handle_type"].enum_items
+    if not isinstance(curves, list) or len(curves) != 4:
+        raise ValueError("Invalid curves")
+    for curve in curves:
+        if not isinstance(curve, list) or len(curve) < 2:
+            raise ValueError("Invalid curve")
+        for x, y, handle in curve:
+            if (not all(type(v) in (int, float) and math.isfinite(v) for v in (x, y))
+                    or not isinstance(handle, str) or handle not in handles):
+                raise ValueError("Invalid curve point")
+
+
+def _validate(values, look):
+    """Only allow preset fields. Validate nested data before clearing live layers."""
+    if not isinstance(values, dict):
+        raise ValueError("Expected a preset object")
+    values.pop("g_vibrance", None)
+    values.pop("vibrance", None)
+    owner = props.CCB_Settings if look else props.CCB_Mask
+    gradients = []
+    for key, value in values.items():
+        if key == "layers":
+            if not isinstance(value, list):
+                raise ValueError("Expected a list of layers")
+            gradients.extend(value)
+        elif key in ("grad1", "grad2") or (not look and key == "ramp"):
+            gradients.append(value)
+        elif key in (LOOK_VALUES if look else ops.MASK_VALUES) or key in (
+                "stack_mode", "stack_opacity", "layer_index"):
+            _validate_field(owner, key, value)
+            if key == "curves":
+                _validate_curves(value)
+        else:
+            raise ValueError("Unknown preset setting " + key)
+    for g in gradients:
+        _validate_gradient(g)
+    for g in gradients:
+        name, path = g.get("image_name", ""), g.get("image_path", "")
+        if (name or path) and ops._gradient_image(name, path) is None:
+            raise ValueError("Image unavailable: " + (path or name))
+
+
 class CCB_OT_save_preset(bpy.types.Operator):
     bl_idname = "crypto_color.save_preset"
     bl_label = "Save"
@@ -146,7 +242,7 @@ class CCB_OT_save_preset(bpy.types.Operator):
             values = _recipe_values(item)
         try:
             _write(path_of(self.kind, name), _plain(values))
-        except OSError as e:
+        except (OSError, ValueError, TypeError) as e:
             self.report({"ERROR"}, "Save failed: %s" % e)
             return {"CANCELLED"}
         if self.kind=="LOOK":settings.look=name
@@ -172,34 +268,52 @@ class CCB_OT_apply_preset(bpy.types.Operator):
         except (OSError, ValueError) as e:
             self.report({"ERROR"}, "Cannot read %s: %s" % (self.name, e))
             return {"CANCELLED"}
+        muted = props.muted
         props.muted = True
+        snapshots = []
         try:
-            # Old presets remain readable. Vibrance is a retired adjustment.
-            values.pop("g_vibrance", None)
-            values.pop("vibrance", None)
+            _validate(values, self.kind == "LOOK")
             if self.kind == "LOOK":
                 values.setdefault("grain",0.)
                 curves = values.pop("curves", "")
+                snapshots.append((settings, dict(_plain(_look_values(settings)), look=settings.look)))
                 ops._set_mask_values(settings, values)
-                grade.set_curve(context.scene, curves)
+                grade.set_curve(context.scene, curves, refresh=False)
                 settings.look = self.name
             else:
                 targets = [it for it in settings.items if it.marked]
-                if settings.index < len(settings.items):
+                if settings.index < len(settings.items) and not settings.items[settings.index].marked:
                     targets.append(settings.items[settings.index])
+                if not targets:
+                    raise ValueError("Select a mask first")
                 values.setdefault("fill_type", "SOLID")
                 for name in ("grad1", "grad2"):  # hand-made files may have just one
                     values.setdefault(name, {"enabled": False})
                 for item in targets:
+                    snapshots.append((item, dict(ops._mask_values(item), recipe=item.recipe, marked=item.marked)))
                     ops._set_mask_values(item, values)
                     item.recipe = self.name
                     item.marked = False
-        except (TypeError, AttributeError, ValueError, KeyError) as e:
+            props.muted = muted
+            grade.sync(context.scene)
+        except (TypeError, AttributeError, ValueError, KeyError, RuntimeError, OSError, OverflowError) as e:
+            props.muted = True
+            for target, original in snapshots:
+                curve = original.pop("curves", None)
+                ops._set_mask_values(target, original)
+                if curve is not None:
+                    grade.set_curve(context.scene, curve, refresh=False)
+            if snapshots:
+                props.muted = muted
+                try:
+                    grade.sync(context.scene)
+                except RuntimeError as err:
+                    self.report({"ERROR"}, "Settings restored. Preview refresh failed: %s" % err)
+                    return {"CANCELLED"}
             self.report({"ERROR"}, "Invalid preset %s: %s" % (self.name, e))
             return {"CANCELLED"}
         finally:
-            props.muted = False
-        grade.sync(context.scene)
+            props.muted = muted
         return {"FINISHED"}
 
 

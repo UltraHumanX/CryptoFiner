@@ -35,6 +35,8 @@ def dismiss(point=None):
 
 def exercise():
     p,ui=f.p,f.p.ui
+    f.ctx.view_layer.use_pass_uv=True
+    f.ctx.view_layer.update_render_passes()
     f.bpy.ops.render.render()
     f.area.spaces.active.image=f.bpy.data.images["Render Result"]
     deadline=time.monotonic()+90

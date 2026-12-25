@@ -39,6 +39,11 @@ def exercise():
     yield .6
     for location in ("default","corner"):
         if location=="corner":
+            # Offset now takes one more row. Reveal the first section after
+            # editing a layer, just as a user would scroll back to the top.
+            ui.scroll=0
+            f.area.tag_redraw()
+            yield .45
             f.click(("section","light"))
             yield .55
             ui.main_position=(f.region.width-ui.box[2]-8*ui.overlay_scale,f.region.height-8*ui.overlay_scale)

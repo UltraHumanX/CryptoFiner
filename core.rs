@@ -315,7 +315,7 @@ pub unsafe extern "C" fn panel_layout(
             return ();
         }
 
-        let h = (full + foot + head).min(top - 12. * scale);
+        let h = (full + foot + head).min(top - 12. * scale).max(0.);
         let room = (h - foot - head).max(3.);
         let offset = scroll.max(0.).min((full - room).max(0.));
         let t = fold.clamp(0., 1.);
@@ -324,7 +324,7 @@ pub unsafe extern "C" fn panel_layout(
             room,
             offset,
             (360. - 288. * t) * scale,
-            h - foot + (40. * scale - h + foot) * t,
+            (h - foot + (40. * scale - h + foot) * t).max(0.),
         ]);
     })
     .unwrap_or(())
@@ -527,14 +527,21 @@ pub unsafe extern "C" fn cf_gesture(
         let s = &mut state;
         let dt = (now - s[6]).clamp(0., 2.);
         s[6] = now;
-        let damp = (-28. * dt).exp();
-        let co = damp * (22. * dt).cos();
-        let si = damp * (22. * dt).sin() / 22.;
-        for i in 0..2 {
-            let d = s[i] - s[i + 4];
-            let v = s[i + 2];
-            s[i] = s[i + 4] + co * d + si * (v + 28. * d);
-            s[i + 2] = co * v - si * (28. * v + 1268. * d);
+        // MOT.044: only a live capture rebases at the last displayed position.
+        // A released oscillator has no samples and continues through the gap.
+        if dt > 0.25 && s[7] > 0. {
+            s[2..6].fill(0.);
+            s[7] = 0.;
+        } else {
+            let damp = (-28. * dt).exp();
+            let co = damp * (22. * dt).cos();
+            let si = damp * (22. * dt).sin() / 22.;
+            for i in 0..2 {
+                let d = s[i] - s[i + 4];
+                let v = s[i + 2];
+                s[i] = s[i + 4] + co * d + si * (v + 28. * d);
+                s[i + 2] = co * v - si * (28. * v + 1268. * d);
+            }
         }
         if action == 0 {
             if !s.iter().all(|v| v.is_finite()) {

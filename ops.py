@@ -42,13 +42,42 @@ def photoshop_path(context):
     return addon.preferences.photoshop_path if addon else ""
 
 
-def run_in_photoshop(context, jsx, what):
+_psd_builds = {}
+
+
+def run_in_photoshop(context, jsx, what, *, build=None):
     """Start the script and pop up whatever error Photoshop or COM reports."""
     job = photoshop.run(jsx, photoshop_path(context))
+    if build:
+        uid = context.scene.session_uid
+        folder, choices = build
+        deadline = time.monotonic() + 300
+        _psd_builds[uid] = tick_id = object()
+        context.scene.crypto_color.psd_path = ""
 
     def tick():
-        if not job.done:
+        if not job.done and (not build or time.monotonic() < deadline):
             return 0.5
+        if build:
+            if _psd_builds.get(uid) is not tick_id:
+                folder.cleanup()
+                return None
+            try:
+                result = (Path(folder.name) / "saved.txt").read_text(encoding="utf-8-sig").strip()
+            except (OSError, UnicodeError):
+                result = ""
+            if not job.error and result not in choices and time.monotonic() < deadline:
+                return 0.5
+            _psd_builds.pop(uid, None)
+            folder.cleanup()
+            scene = next((s for s in bpy.data.scenes if s.session_uid == uid), None)
+            if scene is None:
+                return None
+            if not job.error:
+                if result in choices and os.path.isfile(choices[result]):
+                    scene.crypto_color.psd_path = choices[result]
+                else:
+                    job.error = "Could not confirm the saved PSD. Updates are disabled."
         text = job.error or job.result
         if text:
             print("Crypto Color Bridge:", what, text)
@@ -339,33 +368,135 @@ def script_items(settings):
             for it in settings.items]
 
 
-def missing_passes(context):
-    layer=grade.view_layer(context.scene,context.view_layer)
-    missing=[kind[6:] for kind,prop in PASS_PROPS.items() if not getattr(layer,prop)]
-    if not layer.use_pass_uv:missing.append("UV")
+_PASS_FLAGS = {"Combined": "use_pass_combined", **PASS_PROPS, "UV": "use_pass_uv"}
+_render_config = None
+_pass_data = None
+
+
+def _needs_uv(settings):
+    # No image fill is possible with just Blender's render and viewer buffers.
+    # Bound this check even when a project contains thousands of textures.
+    images = bpy.data.images
+    if len(images) <= 2 and all(im.type in {"RENDER_RESULT", "COMPOSITING"} for im in images):
+        return False
+    def uses_image(owner):
+        return any(g.enabled and g.paint == "IMAGE" and g.image for g in owner.layers)
+    return uses_image(settings) or any(item.enabled and uses_image(item) for item in settings.items)
+
+
+def _pass_requirements(context, uv=False, *, missing_only=False):
+    """Combined supplies the image, the selected matte supplies mask IDs.
+    Only image fills sample UV. Other matte types and lighting are optional."""
+    scene, layer = context.scene, context.view_layer
+    settings = scene.crypto_color
+    required = ["Combined", settings.layer]
+    if scene.render.engine not in {"CYCLES", "BLENDER_EEVEE", "BLENDER_EEVEE_NEXT"}:
+        return (), "Unsupported engine: " + scene.render.engine
+    check_uv = not missing_only or not getattr(layer, "use_pass_uv", False)
+    if uv or (check_uv and _needs_uv(settings)):
+        required.append("UV")
+    for kind in required:
+        if kind not in _PASS_FLAGS or not hasattr(layer, _PASS_FLAGS[kind]):
+            return (), kind + " unavailable on this engine"
+    return required, ""
+
+
+def missing_passes(context, *, offer_uv=False):
+    required, _ = _pass_requirements(context, missing_only=True)
+    missing = [kind.removeprefix("Crypto") for kind in required
+               if not getattr(context.view_layer, _PASS_FLAGS[kind])]
+    # Offer UV alongside a missing matte so the first render is ready for
+    # Image Fill. UV alone remains optional until a fill actually needs it.
+    if (offer_uv and "UV" not in missing and not getattr(context.view_layer, "use_pass_uv", True)
+            and context.scene.crypto_color.layer.removeprefix("Crypto") in missing):
+        missing.append("UV")
     return missing
 
 
-def enable_required(context, all_types=True):
-    layer=grade.view_layer(context.scene,context.view_layer)
-    if all_types:
-        if not layer.ccb_all_passes:layer.ccb_all_passes=True
-    else:
-        layer.use_pass_uv=True
-        setattr(layer,PASS_PROPS[context.scene.crypto_color.layer],True)
+def _pass_source(scene):
+    image = bpy.data.images.get("Render Result")
+    return (scene.session_uid, scene.render.engine, scene.frame_current,
+            image.session_uid if image else None, image.render_slots.active_index if image else None)
+
+
+def pass_status(context):
+    """Viewport preflight. Never save a render or schedule a read from draw."""
+    scene, layer = context.scene, context.view_layer
+    # When UV is already enabled, inspect fills only if source evidence
+    # actually lacks UV. The common complete-render draw stays constant time.
+    uv_name = layer.name + ".UV"
+    uv_absent = any(record is not None and uv_name not in record[1]
+                    for record in (_render_config, _pass_data))
+    required, problem = _pass_requirements(context, missing_only=not uv_absent)
+    if problem:
+        return "UNSUPPORTED", problem
+    missing = [k.removeprefix("Crypto") for k in required if not getattr(layer, _PASS_FLAGS[k])]
+    if missing:
+        return "MISSING", "Missing: " + " + ".join(missing)
+    if not layer.use:
+        return "UNKNOWN", "View Layer disabled"
+    if rendering():
+        return "UNKNOWN", "Rendering…"
+    source_layer = grade.view_layer(scene, layer)
+    if source_layer != layer:
+        return "UNKNOWN", "Editor uses " + source_layer.name
+    image = bpy.data.images.get("Render Result")
+    if _render_failed or image is None or not image.has_data:
+        return "UNKNOWN", "Configured · No render data"
+    source = _pass_source(scene)
+    if _render_config is not None:
+        origin, configured = _render_config
+        if origin != source:
+            return "STALE", "Source changed · Re-render required"
+        if any(layer.name + "." + k not in configured for k in required):
+            return "STALE", "Re-render required"
+    if _pass_data is None:
+        return "UNKNOWN", "Configured · Pass data unverified"
+    origin, available = _pass_data
+    if origin != source or any(layer.name + "." + k not in available for k in required):
+        return "STALE", "Re-render required"
+    return "READY", "Required passes available"
+
+
+def enable_required(context, all_types=False, *, uv=False):
+    required, problem = _pass_requirements(context, uv)
+    if problem or rendering():
+        return False
+    layer = context.view_layer
+    if all_types and not all(hasattr(layer, prop) for prop in _PASS_FLAGS.values()):
+        return False
+    legacy = all_types and not layer.ccb_all_passes
+    if legacy:
+        # Explicit legacy opt-in only. Keep the RNA toggle's restoration state.
+        layer.ccb_all_passes = True
+    changed = False
+    for kind in required:
+        prop = _PASS_FLAGS[kind]
+        if not getattr(layer, prop):
+            setattr(layer, prop, True)
+            changed = True
+    if changed:
         layer.update_render_passes()
-    context.scene.crypto_color.status=NO_RENDER
+    if (changed or legacy) and pass_status(context)[0]!="READY":
+        context.scene.crypto_color.status = NO_RENDER
+    return True
 
 
 class CCB_OT_enable_passes(bpy.types.Operator):
     bl_idname = "crypto_color.enable_passes"
-    bl_label = "Enable Cryptomatte"
-    bl_description = "Enable Object, Material, Asset and UV on the current view layer"
+    bl_label = "Enable Required Passes"
+    bl_description = "Enable Combined, the selected Cryptomatte type and UV for image fills"
     bl_options = {"REGISTER", "UNDO"}
+    include_uv: bpy.props.BoolProperty(default=False, options={"HIDDEN", "SKIP_SAVE"})
 
     def execute(self, context):
-        enable_required(context)
-        self.report({"INFO"}, "Render passes enabled. Press F12 to render")
+        if not enable_required(context, uv=self.include_uv):
+            self.report({"WARNING"}, pass_status(context)[1])
+            return {"CANCELLED"}
+        # The editor owns the render prompt. Restoring a checkbox can make
+        # the current render usable immediately, without a new F12.
+        if pass_status(context)[0] != "READY":
+            self.report({"INFO"}, "Render passes enabled")
         return {"FINISHED"}
 
 
@@ -463,9 +594,7 @@ class CCB_OT_setup_aces(bpy.types.Operator):
                 node.save_as_render = False  # keep EXR data scene-linear
                 done.append(node.name)
         if self.crypto:
-            context.view_layer.use_pass_uv = True
-            setattr(context.view_layer, PASS_PROPS[scene.crypto_color.layer], True)
-            done.append("Cryptomatte")
+            (done if enable_required(context) else failed).append("Cryptomatte")
         scene.crypto_color.color_mode = "ACES"
         if failed:
             self.report({"WARNING"}, "Failed to set %s" % ", ".join(failed))
@@ -554,10 +683,28 @@ def _graded_path(scene):
     return os.path.join(folder, stem + time.strftime("_%H%M%S.png"))
 
 
+def _output_display(scene, image):
+    """Private, straight RGBA after Blender's view transform, before BG Override."""
+    with managed_files.Scratch("copy") as directory:
+        path = os.path.join(directory, "graded.png")
+        _save_render(image, scene, path, "PNG16", packed=False)
+        return _load_display(path)
+
+
+def _save_output(scene, image, path):
+    from . import output
+    if not output.active(scene):
+        return _save_render(image, scene, path, "PNG16", fast=True)
+    rgba = _output_display(scene, image)
+    output.composite(rgba, scene.ccb_preview)
+    crypto.write_png(path, crypto.quantize(rgba, 16))
+
+
 class CCB_OT_save_graded(bpy.types.Operator):
     bl_idname = "crypto_color.save_graded"
     bl_label = "Save"
-    bl_description = "Save a graded PNG with transparency next to the render"
+    bl_description = "Save the graded image as a PNG"
+    filepath: bpy.props.StringProperty(subtype="FILE_PATH", options={"SKIP_SAVE"})
 
     def execute(self, context):
         scene = context.scene
@@ -565,14 +712,15 @@ class CCB_OT_save_graded(bpy.types.Operator):
         if result is None:
             self.report({"ERROR"}, "Render first (F12)")
             return {"CANCELLED"}
-        path = _graded_path(scene)
+        path = (bpy.path.ensure_ext(bpy.path.abspath(self.filepath), ".png")
+                if self.filepath else _graded_path(scene))
         try:
             os.makedirs(os.path.dirname(path), exist_ok=True)
-            _save_render(result, scene, path, "PNG16", fast=True)
+            _save_output(scene, result, path)
         except RuntimeError:  # after opening the file the Render Result is empty
             self.report({"ERROR"}, "Render first (F12)")
             return {"CANCELLED"}
-        except OSError as e:
+        except (OSError, ValueError, MemoryError) as e:
             self.report({"ERROR"}, "Save failed: %s" % e)
             return {"CANCELLED"}
         global last_saved
@@ -597,7 +745,7 @@ def gradient_values(gradient):
     values = _values(gradient, GRADIENT_VALUES)
     if gradient.image:
         values["image_name"] = gradient.image.name
-        values["image_path"] = bpy.path.abspath(gradient.image.filepath) if gradient.image.filepath else ""
+        values["image_path"] = _image_path(gradient.image)
     values["stops"] = [{"color": tuple(s.color), "alpha": s.alpha, "position": s.position} for s in gradient.stops]
     return values
 
@@ -616,13 +764,26 @@ def _mask_values(item):
     return values
 
 
+def _image_path(image):
+    return bpy.path.abspath(image.filepath, library=image.library) if image.filepath else ""
+
+
+def _gradient_image(name, path):
+    image = bpy.data.images.get(name) if name else None
+    if not path:
+        return image
+    path = os.path.normpath(bpy.path.abspath(path))
+    if image and os.path.normcase(os.path.normpath(_image_path(image))) == os.path.normcase(path):
+        return image
+    if os.path.isfile(path):
+        return bpy.data.images.load(path, check_existing=True)
+    return None
+
+
 def _set_gradient(gradient, values):
     values = dict(values)
-    image = bpy.data.images.get(values.pop("image_name", ""))
-    path = values.pop("image_path", "")
-    if image is None and path and os.path.isfile(path):
-        image = bpy.data.images.load(path, check_existing=True)
-    gradient.image = image
+    name, path = values.pop("image_name", ""), values.pop("image_path", "")
+    gradient.image = _gradient_image(name, path)
     values.setdefault("pos_a",0.0)
     values.setdefault("pos_b",100.0)
     stops = values.pop("stops", ())
@@ -720,13 +881,24 @@ def _bounds(mask, window,frame=None):
 _writer = None
 
 
-def masks_written():
-    """The PNGs of the masks are on disk. Photoshop and Copy Selection read them."""
-    if _writer is not None:
-        _writer.join()
+def masks_written(batch=None, *, discard=False):
+    """Publish a complete generation only after its worker succeeds."""
+    global _writer
+    if batch is None:
+        batch, _writer = _writer, None
+    if batch is None:
+        return
+    scope, directory, thread, box = batch
+    thread.join()
+    files = _waited(box)
+    if discard:
+        managed_files._retire(directory, files)
+        return
+    managed_files.publish_batch(scope, directory, files)
+    return directory
 
 
-def _write_masks(scope, directory, jobs):
+def _write_masks(scope, directory, jobs, *, staged=False):
     """Off the main thread: numpy and zlib need nothing from Blender."""
     global _writer
 
@@ -735,9 +907,25 @@ def _write_masks(scope, directory, jobs):
         image[window]=crypto.quantize(mask,8)
         crypto.write_png(path,image)
 
-    _writer = threading.Thread(target=managed_files.write_batch,
-                               args=(scope,directory,jobs,encode), daemon=True)
-    _writer.start()
+    if not staged:
+        masks_written()
+    batch = (scope, directory, *_aside(lambda: managed_files._encode(directory, jobs, encode)))
+    if not staged:
+        _writer = batch
+    return batch
+
+
+def _mask_jobs(scene, folder, masks, *, staged=False):
+    project = bpy.data.filepath
+    directory = managed_files.generation(Path(project).parent if project else folder)
+    scope = (managed_files.working_scope(project, scene.name) if project else
+             (None if scene.crypto_color.out_dir.startswith("//") else "", scene.session_uid))
+    jobs = []
+    for i, mask in enumerate(masks):
+        safe = re.sub(r"[^\w.-]+", "_", mask["name"])[:60]
+        jobs.append((directory / ("%03d_%s.png" % (i, safe)), mask["mask"],
+                     mask["window"], mask["frame_shape"]))
+    return _write_masks(scope, directory, jobs, staged=staged), jobs
 
 
 # Which mask owns each pixel, bottom row first: for showing a mask on the picture
@@ -788,8 +976,9 @@ def owners_of(scene):
 
 def _owner_map(masks,check=lambda:None):
     best=np.zeros(masks[0].get("frame_shape",masks[0]["mask"].shape),np.float32)
-    owner=np.zeros(best.shape,np.uint8)
-    for i,m in enumerate(masks[:255]):
+    # Zero is background. Keep a single byte per pixel through owner 255.
+    owner=np.zeros(best.shape,np.min_scalar_type(len(masks)))
+    for i,m in enumerate(masks):
         check()
         win=m["window"] if "frame_shape" in m else np.s_[:,:]
         src=m["mask"]
@@ -824,7 +1013,7 @@ def _store_mask_map(masks, scene=None, owners=None, combined=None, display=None)
         mask_owners = []
         return
     mask_map_scene = scene.name
-    mask_owners = [m["name"] for m in masks[:255]]
+    mask_owners = [m["name"] for m in masks]
     mask_map = _owner_map(masks) if owners is None else owners
 
 
@@ -835,7 +1024,7 @@ class CCB_OT_read(bpy.types.Operator):
     bl_options = {"UNDO"}  # or Ctrl+Z after a click on this would take the new masks away with it
 
     def execute(self, context):
-        global _read_turn, reading
+        global _read_turn, reading, _pass_data
         scene = context.scene
         if not _can_read(scene):
             self.report({"INFO"}, "Wait for a complete render of this scene")
@@ -858,7 +1047,12 @@ class CCB_OT_read(bpy.types.Operator):
             except RuntimeError:
                 self.report({"ERROR"}, "Render first (F12)")
                 return {"CANCELLED"}
-            base, w, h, masks, combined = crypto.decode(*_decode_args(scene, context.view_layer, exr_path))
+            passes = []
+            try:
+                base, w, h, masks, combined = crypto.decode(
+                    *_decode_args(scene, context.view_layer, exr_path), on_passes=passes.append)
+            finally:
+                _pass_data = (_pass_source(scene), passes[0]) if passes else None
             display = _display_of(scene, result, combined, folder)
         except crypto.MissingLayer as e:
             self.report({"ERROR"}, _missing_layer_text(e,scene))
@@ -866,7 +1060,15 @@ class CCB_OT_read(bpy.types.Operator):
         except Exception as e:  # noqa: BLE001 - surface any decode problem to the user
             self.report({"ERROR"}, str(e))
             return {"CANCELLED"}
-        matched = _apply_masks(scene, folder, masks, _measure(masks, combined, display), combined=combined, display=display)
+        try:
+            measured = _measure(masks, combined, display)
+            _, jobs = _mask_jobs(scene, folder, masks)
+            masks_written()
+        except Exception as exc:
+            settings.status = "Could not write masks: %s" % exc
+            self.report({"ERROR"}, settings.status)
+            return {"CANCELLED"}
+        matched = _apply_masks(scene, folder, masks, measured, jobs, combined=combined, display=display)
         settings.status=""
         self.report({"INFO"}, "%s: %d masks in %.1f s%s" % (
             base, len(masks), time.time() - t0, ", rules matched: %d" % matched if matched else ""))
@@ -908,7 +1110,7 @@ def _measure(masks, combined, display,check=lambda:None):
     return measured
 
 
-def _apply_masks(scene, folder, masks, measured, owners=None, combined=None, display=None):
+def _apply_masks(scene, folder, masks, measured, jobs, owners=None, combined=None, display=None):
     """The new masks into the scene, what was set on them stays with their names."""
     global read_count
     settings = scene.crypto_color
@@ -917,23 +1119,17 @@ def _apply_masks(scene, folder, masks, measured, owners=None, combined=None, dis
            if settings.data_version >= 2 else {})
     settings.data_version = 2
     selected = settings.items[settings.index].name if settings.index < len(settings.items) else ""
-    masks_written()
-    directory = managed_files.generation(Path(bpy.data.filepath).parent if bpy.data.filepath else folder)
     glowing = glowing_names(settings.layer)
     materials = material_colors(settings.layer)
-    pngs = []
     props.muted = True
     try:
         settings.items.clear()
         for i, (m, found) in enumerate(zip(masks, measured)):
-            safe = re.sub(r"[^\w.-]+", "_", m["name"])[:60]
-            mask_path = os.path.join(directory, "%03d_%s.png" % (i, safe))
-            pngs.append((mask_path,m["mask"],m["window"],m["frame_shape"]))
             it = settings.items.add()
             it.name = m["name"]
             it.hash = "%08x" % m["hash"]
             it.pixels = m["pixels"]
-            it.mask_file = mask_path
+            it.mask_file = str(jobs[i][0])
             it.source = found["source"]
             it.glow = m["name"] in glowing
             it.has_material = m["name"] in materials
@@ -964,7 +1160,6 @@ def _apply_masks(scene, folder, masks, measured, owners=None, combined=None, dis
                     _temporary_render[path] = managed_files._identity(path)
                 except OSError:
                     pass
-    _write_masks((project, scene.name if project else scene.session_uid), directory, pngs)
     matched = 0
     # In Blender a new mask starts without corrections, Match is by hand.
     if settings.auto_match and not grade.is_on(scene):
@@ -1032,7 +1227,9 @@ class CCB_OT_send(bpy.types.Operator):
         folder = out_dir(settings)
         stem = os.path.splitext(bpy.path.basename(bpy.data.filepath))[0] or "render"
         psd = os.path.join(folder, stem + "_color.psd")
-        settings.psd_path = psd
+        if context.scene.session_uid in _psd_builds:
+            self.report({"WARNING"}, "Wait for Photoshop to finish saving")
+            return {"CANCELLED"}
         scene = context.scene
         aces = settings.color_mode == "ACES"
         lut = ""
@@ -1055,11 +1252,15 @@ class CCB_OT_send(bpy.types.Operator):
             "opacity": settings.opacity,
             "items": script_items(settings),
         }
-        jsx = os.path.join(folder, "build.jsx")
-        photoshop.build_script(jsx, data)
+        work = tempfile.TemporaryDirectory(prefix="CryptoFiner-PSD-")
         try:
-            run_in_photoshop(context, jsx, "PSD creation")
+            jsx = os.path.join(work.name, "build.jsx")
+            data["receipt"] = (Path(work.name) / "saved.txt").as_posix()
+            photoshop.build_script(jsx, data)
+            choices = {"primary": psd, "alternate": os.path.normpath(data["psdAlt"])}
+            run_in_photoshop(context, jsx, "PSD creation", build=(work, choices))
         except Exception as e:  # noqa: BLE001
+            work.cleanup()
             self.report({"ERROR"}, "Failed to start Photoshop: %s" % e)
             return {"CANCELLED"}
         self.report({"INFO"}, "Sent %d layers to Photoshop" % len(settings.items))
@@ -1409,7 +1610,7 @@ def _waited(box):
 
 def _read_steps(name, turn, retry=False):
     """A generator for a timer: each yield hands the main thread back for that long."""
-    global reading
+    global reading, _pass_data
     def check():
         if turn!=_read_turn:raise InterruptedError("Superseded render")
     while bpy.app.is_job_running("RENDER"):
@@ -1436,10 +1637,16 @@ def _read_steps(name, turn, retry=False):
         _save_render(result, scene, exr_path, "EXR")
         source = _source_key(scene)
         args = _decode_args(scene, window.view_layer, exr_path)
-        thread, box = _aside(lambda: crypto.decode(*args,check=check))
+        origin, passes = _pass_source(scene), []
+        thread, box = _aside(lambda: crypto.decode(*args,check=check,on_passes=passes.append))
         while thread.is_alive():
             yield 0.02
         if turn!=_read_turn:return
+        # Publish on the main thread only. A missing matte still yields useful
+        # channel metadata for other layers and the explicit rerender action.
+        if origin != _pass_source(scene):
+            return
+        _pass_data = (origin, passes[0]) if passes else None
         _base, _w, _h, masks, combined = _waited(box)
         yield 0.0
         if turn!=_read_turn:return
@@ -1454,8 +1661,22 @@ def _read_steps(name, turn, retry=False):
         if (not _can_read(scene) or source != _source_key(scene)
                 or args[-1] != grade.view_layer(scene, window.view_layer).name):
             return
+        project = bpy.data.filepath
+        batch, jobs = _mask_jobs(scene, folder, masks, staged=True)
+        while batch[2].is_alive():
+            yield 0.02
+        if (turn != _read_turn or project != bpy.data.filepath or not _can_read(scene)
+                or source != _source_key(scene) or scene.name != name
+                or args[-1] != grade.view_layer(scene, window.view_layer).name):
+            masks_written(batch, discard=True)
+            return
+        try:
+            masks_written(batch)
+        except Exception as exc:
+            settings.status = "Could not write masks: %s" % exc
+            return
         with bpy.context.temp_override(window=window):
-            _apply_masks(scene, folder, masks, measured, owners, combined, display)
+            _apply_masks(scene, folder, masks, measured, jobs, owners, combined, display)
             # Without its own step, Ctrl+Z after a colour would take the masks away too.
             bpy.ops.ed.undo_push(message="Crypto Color Masks")
         settings.status = ""
@@ -1626,7 +1847,11 @@ def _finish_prefix_capture(success):
 
 @persistent
 def _on_render_start(scene, *_):
-    global _render_scene, _render_active, _render_failed
+    global _render_scene, _render_active, _render_failed, _render_config, _pass_data
+    _pass_data = None
+    _render_config = (_pass_source(scene), frozenset(
+        layer.name + "." + kind for layer in scene.view_layers if layer.use
+        for kind, prop in _PASS_FLAGS.items() if getattr(layer, prop, False)))
     _render_scene, _render_active, _render_failed = scene.session_uid, True, False
     _invalidate_reads()
     _rendered.clear()
@@ -1666,7 +1891,11 @@ def _on_render_cancel(scene, *_):
 def _on_render_done(scene, *_):
     """After F12 the mask list follows the new render. Handlers run on the render
     thread, so the work goes to a timer on the main thread."""
-    global _render_scene, _render_active, _render_failed
+    global _render_scene, _render_active, _render_failed, _render_config
+    if _render_config is not None:
+        # Blender may only create Render Result during the first render.
+        origin, configured = _render_config
+        _render_config = (origin[:3] + _pass_source(scene)[3:], configured)
     _render_scene, _render_active, _render_failed = scene.session_uid, False, False
     _rendered.add(scene.name)
     if bpy.app.background:
@@ -1723,16 +1952,18 @@ def _save_masks(filepath, *_):
         sources = [Path(bpy.path.abspath(name)) for name in original]
         local = all(p.parent.parent == target.parent / "masks" for p in sources)
         try:
+            promoted = False
             if old == target and local:
                 if all(name.startswith("//") for name in original):
                     continue
-                batch = None
+                batch = managed_files.protect_masks(filepath, scene.name, sources)
+                promoted = batch is not None
                 paths = sources
             else:
                 batch = managed_files.stage_masks(target.parent, sources)
                 paths = [batch[0] / p.name for p in sources]
             temp = not old and settings.out_dir.startswith("//")
-            _pending_masks.append((scene, items, original, sources, batch, temp))
+            _pending_masks.append((scene, items, original, sources, batch, temp, promoted))
             for it, path in zip(items, paths):
                 it.mask_file = "//" + path.relative_to(target.parent).as_posix()
         except (OSError, ValueError) as exc:
@@ -1744,16 +1975,27 @@ def _finish_masks(filepath, success):
     pending = _pending_masks[:]
     _pending_masks.clear()
     saved = success and bool(filepath) and Path(bpy.data.filepath) == Path(filepath)
-    for scene, items, original, sources, batch, temp in pending:
+    for scene, items, original, sources, batch, temp, promoted in pending:
         if not saved:  # Save a Copy keeps the current document and its paths.
             for it, path in zip(items, original):
                 it.mask_file = path
         if batch is None:
             continue
-        if not success:
-            managed_files._retire(*batch)
+        try:
+            if not success:
+                if promoted:
+                    managed_files.commit_masks(managed_files.working_scope(filepath, scene.name), *batch)
+                else:
+                    managed_files._retire(*batch)
+                continue
+            # Blender may retain the prior project as .blend1. Its mask
+            # references are still live, even though Save just succeeded.
+            managed_files.commit_masks((filepath, scene.name), *batch,
+                                       collect=not Path(str(filepath) + "1").exists())
+        except OSError as exc:
+            # A successful Blender save may already refer to these PNGs.
+            scene.crypto_color.status = "Mask cleanup deferred: %s" % exc
             continue
-        managed_files.commit_masks((filepath, scene.name), *batch)
         if saved and temp:
             managed_files.release_temp(scene.session_uid, sources)
             if _temporary_render and _mask_source == _source_key(scene):
@@ -1774,6 +2016,7 @@ def _failed_masks(filepath, *_):
 @persistent
 def _on_load(*_):
     """A file saved with an active grade, opened without its UI, gets default 3D views."""
+    _psd_builds.clear()
     _move_fades()
     _temporary_render.clear()
     _reset_render()
@@ -1783,7 +2026,8 @@ def _on_load(*_):
 
 
 def _reset_render():
-    global _render_scene, _render_active, _render_failed, display_prefix
+    global _render_scene, _render_active, _render_failed, display_prefix, _render_config, _pass_data
+    _render_config = _pass_data = None
     display_prefix = None
     _finish_prefix_capture(False)
     _render_scene, _render_active, _render_failed = None, False, False
@@ -1807,6 +2051,7 @@ def register():
 
 
 def unregister():
+    _psd_builds.clear()
     if bpy.app.timers.is_registered(_move_fades):
         bpy.app.timers.unregister(_move_fades)
     bpy.app.handlers.load_post.remove(_on_load)

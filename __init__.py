@@ -1,7 +1,7 @@
 bl_info = {
     "name": "CryptoFiner",
     "author": "UltraHumanX",
-    "version": (0, 8, 3),
+    "version": (0, 8, 4),
     "blender": (5, 3, 0),
     "location": "Image Editor / 3D View > Sidebar > CryptoFiner; Output Properties > Output",
     "description": "Colour correction by Cryptomatte masks right in Blender, or a Photoshop "

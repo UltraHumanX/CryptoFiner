@@ -10,6 +10,7 @@ from types import SimpleNamespace
 ROOT = Path(__file__).resolve().parents[2]
 sys.path.insert(0, str(ROOT))
 import foundations as design
+import notices
 import motion
 import native
 
@@ -65,7 +66,7 @@ def panel_functions(source):
     """.split())
     tree = ast.parse(source)
     nodes = [n for n in tree.body if isinstance(n, ast.FunctionDef) and n.name in names]
-    env = dict(vars(design), design=design, motion=motion, math=math, re=re,
+    env = dict(vars(design), design=design, notices=notices, motion=motion, math=math, re=re,
                _copy_shimmer=lambda _: (.2, .8), _percent_height=lambda size: size*.7,
                _chevron=lambda *_: None,
                _wheel_active=lambda _: False, _width=lambda text, size: len(text)*size*.6,
@@ -296,8 +297,10 @@ class ControlTests(unittest.TestCase):
                     draw(("more",)+path+("layer:0",),[("copy","Duplicate"),("toggle","Disable"),("delete","Delete")])
                     self.assertEqual([a[1][3] for a in self.c.calls if a[0]=="text"],
                                      [design.TEXT,design.TEXT,design.ERROR])
-            self.assertEqual(len(draw(("looks",),[(0,""),(1,"")])),2)
-            self.assertIn("No presets in this folder", [a[1][2] for a in self.c.calls if a[0]=="text"])
+            for menu in (("looks",),("recipes",)):
+                self.assertEqual(len(draw(menu,[(0,""),(1,"")])),2)
+                self.assertEqual([a[1][2] for a in self.c.calls if a[0]=="text"],
+                                 ["Save As…","Open Folder"])
             self.ui.sheet_scroll = -1
             hits = draw(("choice","mode"), [(i,str(i)) for i in range(50)], 30)
             self.assertEqual(hits[len(hits)//2][0], ("option",30))
@@ -471,6 +474,12 @@ class ControlTests(unittest.TestCase):
         self.p._action_atom(self.c, key, 20, 10, 80, "Copy", design.PILL, hit=False)
         self.assertFalse(any(call[0] == "hit" for call in self.c.calls))
 
+    def test_copy_shimmer_never_dims_label(self):
+        for strength in (0., .25, 1., .6, 0.):
+            self.p._action_atom(self.c, ("copy_image",), 20, 10, 80, "Copy", design.PILL,
+                                shimmer=(.3, strength))
+            self.assertEqual(self.c.calls[-2][1][:4], (60, 25, "Copy", design.TEXT))
+
     def test_stretched_slider_and_halo_keep_semicircular_ends(self):
         from unittest.mock import patch
         for width, height in ((32, 18), (18, 32)):
@@ -498,7 +507,7 @@ class ControlTests(unittest.TestCase):
 
     def test_background_setting_icons(self):
         from unittest.mock import patch
-        bg = SimpleNamespace(enabled=True, image=None, color_a=(1., .5, 0.))
+        bg = SimpleNamespace(enabled=True, include_output=False, image=None, color_a=(1., .5, 0.))
         ctx = SimpleNamespace(scene=SimpleNamespace(ccb_preview=bg, crypto_color=None))
         self.ui.upload_error = None
         for paint, icons in (("GRADIENT", []), ("IMAGE", ["upload"]), ("SOLID", ["bucket"])):
@@ -510,6 +519,7 @@ class ControlTests(unittest.TestCase):
                             _gradient=lambda *_: None, _field=lambda *_: None):
                 self.p._background_controls(c, ctx)
             self.assertEqual(drawn, [(name,32) for name in ["custom_equalizer", *icons]])
+            self.assertIn("Include in Output", [args[2] for op,args,*_ in c.calls if op=="text"])
             self.assertIn((48,465,"Type"), [args[:3] for op,args,*_ in c.calls if op=="text"])
 
     def test_setting_rows_use_resting_field_bounds(self):
@@ -542,7 +552,8 @@ class ControlTests(unittest.TestCase):
             self.ui.hits = [(key, 10., 50., 64., h, None)]
             entry = dict(confirm=False, key=key, error="Invalid number")
             self.p._draw_entry(self.c, entry)
-            self.assertEqual(self.c.calls[-3], ("input", (10, 50+inset, 64, h-2*inset), size))
+            self.assertEqual(self.c.calls[-4], ("input", (10, 50+inset, 64, h-2*inset), size))
+            self.assertEqual(self.c.calls[-2][1][2], "Check Your Entry")
             self.assertEqual(self.c.calls[-1][1][2], "Invalid number")
             self.assertEqual(self.c.u, 1.)
 

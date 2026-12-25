@@ -217,8 +217,20 @@ def _encode(folder, jobs, encode):
                 path = Path(job[0])
                 if path.parent != folder:
                     raise ValueError("Mask outside its generation")
-                encode(*job)
-                files[path] = _identity(path)
+                if path in files or os.path.lexists(path):
+                    raise FileExistsError(path)
+                try:
+                    encode(*job)
+                    files[path] = _identity(path)
+                    if not files[path] or not files[path][2]:
+                        raise OSError("Empty or invalid mask file")
+                except Exception:
+                    # The encoder can create a partial PNG before raising.
+                    try:
+                        files[path] = _identity(path)
+                    except OSError:
+                        pass
+                    raise
         except Exception:
             _retire(folder, files)
             raise
@@ -252,23 +264,78 @@ def stage_masks(target, sources):
 
 
 def write_batch(scope, folder, jobs, encode):
-    """Called serially by the existing PNG writer. Never infer ownership by name."""
-    commit_masks(scope, folder, _encode(folder, jobs, encode))
+    """Synchronous counterpart of the staged writer."""
+    publish_batch(scope, folder, _encode(folder, jobs, encode))
 
 
-def commit_masks(scope, folder, files):
+def publish_batch(scope, folder, files):
+    """Only retire an unpublished generation, never a saved project's files."""
+    try:
+        commit_masks(scope, folder, files)
+    except Exception:
+        _retire(folder, files)
+        raise
+
+
+def working_scope(project, scene):
+    # Keep unsaved renders out of the saved project's journal, including
+    # generations published by earlier versions of the add-on.
+    return (project + "\0working", scene)
+
+
+def protect_masks(project, scene, paths):
+    """Detach this live render from automatic cleanup before Blender saves it."""
+    folder = paths[0].parent
+    index = _journal(working_scope(project, scene), folder.parent)
+    owner = (index, scene)
+    lease = _leases.get(owner)
+    if not lease or Path(lease.name).name != folder.name:
+        # A scene can be renamed between rendering and saving.
+        for owner, lease in _leases.items():
+            if (Path(lease.name).name == folder.name
+                    and owner[0] == _journal(working_scope(project, owner[1]), folder.parent)):
+                break
+        else:
+            return None
+    if any(p.parent != folder for p in paths):
+        raise ValueError("Mixed mask generations")
+    lease.seek(0)
+    stamps = json.load(lease)
+    files = {path: tuple(stamps[path.name]) for path in paths if path.name in stamps}
+    if len(files) != len(paths) or any(_identity(p) != stamp for p, stamp in files.items()):
+        raise ValueError("Mask changed since the render")
+    # Only the private record moves out of the collection namespace. The
+    # PNGs keep their paths on Save, even if Blender exits during the save.
+    # Invalidate the record while still holding the cross-process lock.
+    # Another Blender process may begin a collection as soon as we close.
+    lease.seek(0)
+    lease.truncate()
+    lease.flush()
+    _leases.pop(owner).close()
+    try:
+        Path(lease.name).unlink()
+    except OSError:
+        _COUNTS["masks_deferred"] += 1
+    return folder, files
+
+
+def commit_masks(scope, folder, files, *, collect=True):
     key = (scope, folder.parent)
     if isinstance(scope, tuple) and scope[0] != "":
         index = _journal(scope, folder.parent)
         owner = (index, scope[1])
         try:
             lease = _publish(index, folder, files) if files else None
+        except OSError:
+            _COUNTS["masks_deferred"] += 1
+            raise
+        try:
             previous = _leases.pop(owner, None)
             if lease:
                 _leases[owner] = lease
             if previous:
                 previous.close()
-            if index.exists():
+            if collect and index.exists():
                 _collect(index, folder.parent, folder.name if files else None)
                 if not lease:
                     try:

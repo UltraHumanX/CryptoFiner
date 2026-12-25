@@ -16,10 +16,12 @@ _full_window=None
 _sources=OrderedDict()
 _source_version=None
 _SOURCE_LIMIT=256*1024**2
+_downsample=None
 
 
 def clear_sources():
-    global _source_version,_uv_window,_full_window
+    global _source_version,_uv_window,_full_window,_downsample
+    _downsample=None
     _uv_window=_full_window=None
     _sources.clear()
     _source_version=None
@@ -33,25 +35,96 @@ def _trim_sources(extra):
     return used<=_SOURCE_LIMIT
 
 
-def _source_texture(image,byte):
+def _preview_size(source, frame, box, scale):
+    """Cover both projected axes, with one stable resolution per size band."""
+    iw,ih=source
+    left,bottom,right,top=box
+    x=frame[0]*abs(right-left)
+    y=frame[1]*abs(top-bottom)
+    span=max(iw,ih)
+    required=span*max(x/iw,y/ih)*scale/100
+    edge=min(2048,max(256,128*math.ceil(required/128)))
+    if span<=edge:
+        return iw,ih
+    return max(1,round(iw*edge/span)),max(1,round(ih*edge/span))
+
+
+def _downscale(image,size):
+    """Filter Blender's scene-linear GPU image into a private preview texture."""
+    global _downsample
+    if _downsample is None:
+        from gpu_extras.batch import batch_for_shader
+        info=gpu.types.GPUShaderCreateInfo()
+        info.vertex_in(0,'VEC2','pos')
+        info.fragment_out(0,'VEC4','frag')
+        info.sampler(0,'FLOAT_2D','sourceImage')
+        info.push_constant('VEC2','targetSize')
+        info.push_constant('INT','straightAlpha')
+        info.vertex_source('void main(){gl_Position=vec4(pos,0.,1.);}')
+        info.fragment_source("""
+        void main(){
+            ivec2 extent=textureSize(sourceImage,0);
+            vec2 footprint=vec2(extent)/targetSize;
+            vec2 origin=(gl_FragCoord.xy-.5)*footprint;
+            ivec2 steps=clamp(ivec2(ceil(footprint)),ivec2(2),ivec2(8));
+            vec4 total=vec4(0.);
+            for(int y=0;y<steps.y;++y){
+                for(int x=0;x<steps.x;++x){
+                    vec2 offset=(vec2(x,y)+.5)*footprint/vec2(steps);
+                    ivec2 pixel=clamp(ivec2(origin+offset),ivec2(0),extent-1);
+                    vec4 s=texelFetch(sourceImage,pixel,0);
+                    if(straightAlpha!=0) s.rgb*=s.a;
+                    total+=s;
+                }
+            }
+            frag=total/float(steps.x*steps.y);
+        }""")
+        shader=gpu.shader.create_from_info(info)
+        _downsample=shader,batch_for_shader(shader,'TRIS',{'pos':((-1,-1),(3,-1),(-1,3))})
+    shader,quad=_downsample
+    source=gpu.texture.from_image(image)
+    result=gpu.types.GPUTexture(size,format='RGBA16F')
+    fb=gpu.types.GPUFrameBuffer(color_slots=(result,))
+    viewport,blend=gpu.state.viewport_get(),gpu.state.blend_get()
+    try:
+        with fb.bind():
+            gpu.state.viewport_set(0,0,*size)
+            gpu.state.blend_set('NONE')
+            shader.bind()
+            shader.uniform_sampler('sourceImage',source)
+            shader.uniform_float('targetSize',size)
+            shader.uniform_int('straightAlpha',int(not image.is_float))
+            quad.draw(shader)
+    finally:
+        gpu.state.viewport_set(*viewport)
+        gpu.state.blend_set(blend)
+    return result
+
+
+def _source_texture(image,byte,proxy=None):
     global _source_version
     if _source_version!=ops.mask_map_version:
         clear_sources()
         _source_version=ops.mask_map_version
-    if not byte:
+    if not byte and proxy is None:
         return gpu.texture.from_image(image)
-    key=(image.as_pointer(),tuple(image.size),image.colorspace_settings.name,image.alpha_mode,image.filepath,byte)
+    key=(image.as_pointer(),tuple(image.size),image.colorspace_settings.name,image.alpha_mode,image.filepath,
+         byte,proxy,bpy.data.colorspace.working_space)
     if image.is_dirty:
         _sources.pop(key,None)
     if not image.is_dirty and key in _sources:
         _sources.move_to_end(key)
         return _sources[key][0]
-    pixels=np.empty(len(image.pixels),np.float32)
-    image.pixels.foreach_get(pixels)
-    buf=gpu.types.Buffer('FLOAT',pixels.size,pixels)
-    texture=gpu.types.GPUTexture(tuple(image.size),format='RGBA8',data=buf)
-    if not image.is_dirty:
+    if proxy:
+        texture=_downscale(image,proxy)
+        size=proxy[0]*proxy[1]*8
+    else:
+        pixels=np.empty(len(image.pixels),np.float32)
+        image.pixels.foreach_get(pixels)
+        buf=gpu.types.Buffer('FLOAT',pixels.size,pixels)
+        texture=gpu.types.GPUTexture(tuple(image.size),format='RGBA8',data=buf)
         size=int(image.size[0])*int(image.size[1])*4
+    if not image.is_dirty:
         if _trim_sources(size):
             _sources[key]=(texture,size)
     return texture
@@ -175,13 +248,17 @@ def prepare(state, g):
         return False
     iw, ih = image.size
     h, w = state["weight"].shape
-    # Byte images are uploaded as RGBA8, not RGBA32F. Budget the actual
-    # resident texture separately from the transient float upload buffer.
-    # A full 4K RGBA byte image needs 64 MiB on the GPU and 256 MiB staging.
+    if not iw or not ih or image.channels!=4:
+        return False
+    target=_preview_size((iw,ih),(width,height),state.get("box",(0.,0.,1.,1.)),getattr(g,"image_scale",100))
+    proxy=target if target!=(iw,ih) else None
+    # Proxies borrow Blender's original GPU image and never stage the whole
+    # source as float32 on the CPU. Count both images during the filter pass.
     image_bytes = iw * ih * (16 if image.is_float else 4)
-    staging_bytes = 0 if image.is_float else iw * ih * 16
-    if (not iw or not ih or image.channels != 4
-            or state["weight"].size*52 + image_bytes > 384*1024**2
+    staging_bytes = 0 if image.is_float or proxy else iw * ih * 16
+    if proxy:
+        image_bytes+=target[0]*target[1]*8
+    if (state["weight"].size*52 + image_bytes > 384*1024**2
             or staging_bytes > 256*1024**2):
         return False
     global _uv_window,_full_window,_source_version
@@ -209,9 +286,18 @@ def prepare(state, g):
         elif not full and roi.nbytes<=32*1024**2:
             _uv_window=(key,weakref.ref(uv),weakref.ref(valid),window)
     state["fill_source"] = image
+    state["fill_proxy"] = proxy
     state["fill_byte"] = 0 if image.is_float else (3 if non_color else 1 if space=="sRGB" else 2)
     state["fill_window"] = window
     return True
+
+
+def prepare_proxy(state):
+    # Finish the offscreen pass before binding the replay shader and samplers.
+    proxy=state.get("fill_proxy")
+    if proxy and "fill_image_tex" not in state:
+        state["fill_image_tex"]=_source_texture(state["fill_source"],state["fill_byte"],proxy)
+        state["fill_byte"]=0  # linear, premultiplied RGBA
 
 
 def bind(shader, state):
@@ -229,7 +315,8 @@ def bind(shader, state):
             del window["data"]
         state["fill_uv_tex"]=window["texture"]
         src = state.pop("fill_source")
-        state["fill_image_tex"] = _source_texture(src,state["fill_byte"])
+        if "fill_image_tex" not in state:
+            state["fill_image_tex"] = _source_texture(src,state["fill_byte"])
     shader.uniform_float("acesCG",float(bpy.data.colorspace.working_space=="ACEScg"))
     shader.uniform_float("fillByte", float(state["fill_byte"]))
     shader.uniform_float("fillHalf", float(state["half_coords"]))
@@ -240,6 +327,7 @@ def bind(shader, state):
 
 def sample_stationary(state, cache, target, position):
     """Evaluate a stationary Map UV once, with the same sampler as the edit."""
+    prepare_proxy(state)
     if 'uv_stationary' not in cache:
         from gpu_extras.batch import batch_for_shader
         info = gpu.types.GPUShaderCreateInfo()

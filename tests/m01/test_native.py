@@ -164,3 +164,57 @@ if "--deferred" in sys.argv:
     h = native.layout(1,8,300,30,60,0,0)[0]
     print("MOT.044 release vx",state[2],"UI.01 height",h)
     assert abs(state[2]) < .001 and h >= 0, "Deferred gesture/layout defects"
+
+    # A stalled frame, pointer sample or release must keep the shown position.
+    # Exactly 250 ms still advances the oscillator, as does a released tail.
+    for action in (0,1,2):
+        state = np.zeros(56,np.float64)
+        for t,x in ((1.,0.),(1.015625,20.),(1.03125,40.)):
+            assert lib.cf_gesture(ptr(state),56,t,x,-x,1)
+        shown = state[:2].copy()
+        assert np.all(shown != 0.)
+        edge = state.copy()
+        assert lib.cf_gesture(ptr(edge),56,t+.25,40.,-40.,2)
+        assert np.all(edge[2:4] != 0.)
+        assert lib.cf_gesture(ptr(edge),56,t+.75,0.,0.,0)
+        assert np.max(np.abs(edge[:4])) < .001
+        assert lib.cf_gesture(ptr(state),56,t+.251,70.,-70.,action)
+        np.testing.assert_array_equal(state[:2],shown)
+        assert not state[2:6].any() and state[7] == int(action == 1)
+        if action == 1:
+            np.testing.assert_array_equal(state[8:11],[t+.251,70.,-70.])
+            assert lib.cf_gesture(ptr(state),56,t+.27,80.,-80.,2)
+            assert state[2] > 0. and state[3] < 0.
+
+    sys.path.insert(0,str(root))
+    import motion
+    from types import SimpleNamespace
+    for backend in (native,SimpleNamespace(lib=None)):
+        clock = SimpleNamespace(t=1.)
+        grip = motion.Gesture(SimpleNamespace(now=lambda:clock.t,request=lambda end:None),backend)
+        key = ("slider","test")
+        grip.grab(key,0.,0.,1.,())
+        for i in range(1,4):
+            clock.t += .02
+            grip.sample(key,20.*i,-20.*i)
+            grip.update()
+        shown = grip.x,grip.y
+        assert shown[0] > 0. and shown[1] < 0.
+        clock.t += .5
+        grip.sample(key,100.,-100.,release=True)
+        grip.update()
+        np.testing.assert_allclose((grip.x,grip.y),shown,atol=1e-12)
+        assert (tuple(grip.state[2:6]) if grip.state is not None else
+                (grip.vx,grip.vy,grip.tx,grip.ty)) == (0.,)*4
+
+    for top in (-1,8,12,25,500):
+        for fold in (0.,.5,1.):
+            args = (1,top,300,30,60,10,fold)
+            actual = native.layout(*args)
+            assert min(actual) >= 0. and actual[0] == max(0,min(390,top-12))
+            try:
+                native.lib = None
+                np.testing.assert_allclose(actual,native.layout(*args))
+            finally:
+                native.lib = lib
+    print("MOT.044 and UI.01 PASS: capture stalls, autonomous tail, native/fallback layout")

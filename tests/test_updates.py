@@ -22,6 +22,10 @@ class UpdateHandoff(unittest.TestCase):
                         ops=Namespace(extensions=extensions, wm=Mock()))
         with patch.dict(sys.modules, {"bpy": bpy, module.__package__ + ".native": Namespace(LIBRARY=None)}):
             spec.loader.exec_module(module)
+        self.addon = Namespace(bl_info={"version": (0, 8, 3)})
+        modules = patch.dict(sys.modules, {module.__package__: self.addon})
+        modules.start()
+        self.addCleanup(modules.stop)
         self.repo = Namespace(remote_url=module.URL, module="managed", use_remote_url=True,
                               directory=str(root), enabled=True, use_sync_on_startup=False)
         self.local = Namespace(module=module.__package__, preferences=Namespace(
@@ -78,6 +82,16 @@ class UpdateHandoff(unittest.TestCase):
         self.connect("macos-arm64")
         self.assertEqual(self.local.module, "bl_ext.managed.crypto_color_bridge")
         self.assertEqual(self.module.pending, ("sample", "presets"))
+
+    def test_never_downgrade_on_connect(self):
+        self.addon.bl_info["version"] = (0, 8, 4)
+        for library, platform in (("cf310.dll", "windows-x64"), ("cf310.dylib", "macos-arm64")):
+            self.module.LIBRARY = library
+            with self.assertRaisesRegex(RuntimeError, "No compatible"):
+                self.connect(platform)
+            self.install.assert_not_called()
+            self.module.bpy.ops.wm.save_userpref.assert_not_called()
+            self.assertEqual(self.local.module, self.module.__package__)
 
 
 if __name__ == "__main__":

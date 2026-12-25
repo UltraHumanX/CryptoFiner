@@ -19,8 +19,8 @@ FILL_MODES = {name: i for i, name in enumerate(("NORMAL","SCREEN","SOFT_LIGHT","
     "DARKEN","MULTIPLY","PLUS_DARK","BURN","LIGHTEN","ADD","DODGE","OVERLAY",
     "HARD","DIFFERENCE","EXCLUSION","HUE","SATURATION","LUM","VIVID"))}
 LIMIT = (1024 if sys.platform == "darwin" else 512) * 1024**2
-# Bounded slots for Global, the current object, and the selected layer of
-# each scope. Each state retains the existing LIMIT check.
+# Global, current object and one selected layer per scope. The four slots
+# share stationary pixels. Keep the per-edit workspace cap independent.
 _ready = {}
 # Retired slots are never readable by input. Each may be refreshed once,
 # in place of rebuilding that slot, during a settled layout.
@@ -197,6 +197,17 @@ def _clean_base(settings):
     return src[1]
 
 
+def _mapped_image(settings, owner_index, layer_index):
+    # Match grade._sync_layers. An unlinked Image Fill is dormant, e.g.
+    # when Render Layers has no UV socket. A missing node is not evidence
+    # that the layer is dormant: keep the normal preparation safeguards.
+    tree = grade.tree_of(settings.id_data)
+    key = "Global" if owner_index < 0 else str(owner_index)
+    node = tree.nodes.get(grade.PREFIX + f"Layer {key} {layer_index}") if tree else None
+    texture = node.inputs.get("Texture") if node else None
+    return texture is None or texture.is_linked
+
+
 def _operations(settings, selected, alpha, factors, window, active):
     """Display order, including layer-group boundaries and actual intersections."""
     operations = []
@@ -225,7 +236,9 @@ def _operations(settings, selected, alpha, factors, window, active):
             if g == selected or (g.opacity and (g.enabled or i >= 0 and g == owner.ramp)):
                 operations.append(dict(kind=int(g == selected),fill=g,box=box,mask=mask,domain=mask,owner=owner.name if i>=0 else ''))
                 found |= g == selected
-        layers = [g for g in owner.layers if g != tint and (g == selected or g.enabled and g.opacity and (g.paint != "IMAGE" or g.image))]
+        layers = [g for j,g in enumerate(owner.layers) if g != tint and
+                  (g == selected or g.enabled and g.opacity and
+                   (g.paint != "IMAGE" or g.image and _mapped_image(settings,i,j)))]
         if not layers or not owner.stack_opacity and selected is not None:
             continue
         mode = -1 if owner.stack_mode == "PASS" else FILL_MODES[owner.stack_mode]
@@ -246,6 +259,28 @@ def _tile_window(domain, shape):
     ys=np.flatnonzero(covered.any(axis=1))
     xs=np.flatnonzero(covered.any(axis=0))
     return slice(int(ys[0]),int(ys[-1])+1),slice(int(xs[0]),int(xs[-1])+1)
+
+
+def _fits_replay(work, atlas, shared=None):
+    """Charge each full precision atlas once across the four warm slots."""
+    if work > LIMIT:
+        return False
+    used = work + atlas
+    seen = set()
+    textures = {id(shared)} if shared is not None else set()
+    entries = [*_ready.values(), *_refresh.values()]
+    if _reuse is not None:
+        entries.append(_reuse)
+    for _,state in entries:
+        if id(state) in seen:
+            continue
+        seen.add(id(state))
+        used += state.get('workspace_bytes', 0)
+        texture = state.get('stationary_tex')
+        if texture is not None and id(texture) not in textures:
+            textures.add(id(texture))
+            used += texture.width * texture.height * 16
+    return used <= 4 * LIMIT
 
 
 def _pack_tiles(tiles, shape):
@@ -384,7 +419,7 @@ def begin(context, ui, g, path=None, *, adjustment=None, all_objects=False, targ
             or g is not None and g.paint == "GRADIENT" and g.kind not in {"LINEAR","RADIAL"}
             or not control and (g is None or g.paint != "GRADIENT")
             or settings.grain and scene.render.compositor_device != "GPU"
-            or settings.compare or settings.scene_gamma != 1 or ui.clip
+            or settings.compare or settings.scene_gamma != 1
             or ops.owners_of(scene) is None or scene.view_settings.view_transform != "Raw"
             or scene.view_settings.exposure != 0 or scene.view_settings.gamma != 1
             or scene.render.use_border and scene.render.use_crop_to_border
@@ -453,6 +488,15 @@ def begin(context, ui, g, path=None, *, adjustment=None, all_objects=False, targ
         _reuse=None
     if ready_only or grade.busy() or not viewer.has_data or tuple(viewer.size)!=size:
         return
+    if use_ready and g is not None and control and str(path[-1]).startswith('layer:'):
+        # A newly selected layer may not have its own slot yet. Borrow the
+        # current parent before attempting a second full atlas on press.
+        from . import raw_preview
+        promoted=_layer_from_parent(scene,key,g,raw_preview.key(scene))
+        if promoted is not None:
+            promoted.update(current=None,prepared=True)
+            ui.drag_preview=promoted
+            return
     prefix = ops.display_prefix
     raw_input=adjustment is not None
     if not raw_input and prefix is not None and prefix[0] == ops._prefix_signature(scene):
@@ -526,7 +570,9 @@ def begin(context, ui, g, path=None, *, adjustment=None, all_objects=False, targ
     if packed is None:
         return
     atlas_size,locations=packed
-    if active.size*68+atlas_size[0]*atlas_size[1]*16 > LIMIT:
+    workspace=active.size*68
+    atlas_bytes=atlas_size[0]*atlas_size[1]*16
+    if not _fits_replay(workspace,atlas_bytes):
         return
     tile_map={i:(slot,window,locations[slot]) for slot,(i,window) in enumerate(tiles)}
     half = scene.render.compositor_precision == "AUTO" and scene.render.compositor_device == "GPU"
@@ -575,7 +621,7 @@ def begin(context, ui, g, path=None, *, adjustment=None, all_objects=False, targ
             metadata[5,i,:2] = tile_shape[1],tile_shape[0]
             metadata[5,i,3] = op.get('uniform_fill',False)
             if fill.paint == 'IMAGE':
-                sample = dict(size=size,offset=(x.start+tx.start,rows.start+active.shape[0]-ty.stop),
+                sample = dict(size=size,box=op['box'],offset=(x.start+tx.start,rows.start+active.shape[0]-ty.stop),
                               weight=active[ty,tx],half_coords=half,
                               uv=uv_preview.transform(fill),amount=fill.opacity/100,
                               mask=np.ascontiguousarray(tile_mask[::-1]) if tile_mask is not None else None)
@@ -634,7 +680,8 @@ def begin(context, ui, g, path=None, *, adjustment=None, all_objects=False, targ
         if pack is None:
             return
         (rw,rh),positions=pack
-        if active.size*84+atlas_size[0]*atlas_size[1]*16+rw*rh*4 > LIMIT:
+        workspace=active.size*84+rw*rh*4
+        if not _fits_replay(workspace,atlas_bytes):
             return
         raw_masks=[]
         raw_atlas=np.zeros((rh,rw),np.float32)
@@ -657,6 +704,7 @@ def begin(context, ui, g, path=None, *, adjustment=None, all_objects=False, targ
         state['bloom']=state['bloom_old']=raw_preview.bloom_values(settings)
         state['raw_old']=state['raw_values']=raw_preview.parameters(scene,state)
         state['curve_old']=state['curve_values']=raw_preview.curve_table(scene,state)
+    state['workspace_bytes']=workspace
     state['edit_key']=key[0]
     ui.drag_preview = state
 
@@ -1296,9 +1344,6 @@ def _warm_target(settings,ui):
                 return tuple(path),g,None,False,()
     if ui.tab=='picture':
         return ('picture',),None,'warm',False,()
-    if not settings.items or settings.index>=len(settings.items):
-        return None
-    item=settings.items[settings.index]
     if ui.tab=='layers':
         target=_layer_warm_target(settings)
         if target is not None:return target
@@ -1332,6 +1377,12 @@ def _global_layer_warm_target(settings):
 def _rebase(scene,state,g,adjustment):
     if state.get('shown')!=(state['current'],state['ramp'],state.get('uv'),state.get('raw_revision',0)):
         return False
+    if 'uv' in state:
+        # Keep a stable texture during the gesture. Re-evaluate the size
+        # band once the new placement scale has been committed.
+        if g is None or not g.image or not all(g.image.size):return False
+        target=uv_preview._preview_size(tuple(g.image.size),state['size'],state['box'],g.image_scale)
+        if target!=(state.get('fill_proxy') or tuple(g.image.size)):return False
     viewer=ops.viewer_image()
     if viewer is None or not viewer.has_data:
         return False
@@ -1436,14 +1487,14 @@ def _local_from_global(scene,key,adjustment,colorspace):
     full=entry[1]
     settings=scene.crypto_color
     owner=settings.items[path[1]]
-    if (not owner.enabled or settings.glare or settings.compare or not full.get('fixed')
-            or full['fixed']!=_static_inputs(scene,colorspace,_signature(scene))):
+    if (not owner.enabled or settings.glare or settings.compare or not _same_parent(scene,full,colorspace)):
         return
     factors=ops.display_prefix[2] if ops.display_prefix is not None else {}
     coverage=_coverage(owner,ops.preview_masks[None],factors)
     if coverage is None:return
     active,(ys,xs)=coverage
     if not active.any():return
+    if not _fits_replay(active.size*84,0,full['stationary_tex']):return
     rows=slice(full['size'][1]-ys.stop,full['size'][1]-ys.start)
     x,y=xs.start,rows.start
     # Atlas origins stay absolute. Shader lookup subtracts the tile's
@@ -1456,7 +1507,7 @@ def _local_from_global(scene,key,adjustment,colorspace):
         'version','scene','revision','half_coords','size','grain','grain_dimensions','bounded',
         'raw_input','colorspace','post_indices','stack_indices','mode_slots','bloom','bloom_old',
         'curve_old','curve_values','stationary_tex','raw_masks_tex','curve_old_tex','ramp','original_ramp')}
-    state.update(control=True,path=path,edit_key=key[0],adjustment=adjustment,feather_tiles={},
+    state.update(workspace_bytes=active.size*84,control=True,path=path,edit_key=key[0],adjustment=adjustment,feather_tiles={},
                  raw_revision=0,shape=0,origin=(0.,0.,0.,0.),box=tuple(owner.bbox),offset=(x,y),
                  mask_active=active,mask_window=(ys,xs),raw_masks=masks,metadata=metadata)
     state['raw_old']=state['raw_values']=raw_preview.parameters(scene,state)
@@ -1475,6 +1526,16 @@ def _allocate_replay(state):
     return state
 
 
+def _same_parent(scene,parent,colorspace):
+    # These callers already checked the exact compositor generation. Dirty
+    # images invalidate all slots via _image_update, but must never qualify
+    # for cross-generation parameter refresh through 'fixed'.
+    signature=_signature(scene)
+    if parent.get('fixed'):
+        return parent['fixed']==_static_inputs(scene,colorspace,signature)
+    return parent.get('snapshot')==(colorspace,signature)
+
+
 def _layer_from_parent(scene,key,g,colorspace):
     """Promote a stationary fill without rebuilding the matching parent replay."""
     path=key[0][2]
@@ -1486,11 +1547,13 @@ def _layer_from_parent(scene,key,g,colorspace):
     local=entry[1]
     settings=scene.crypto_color
     owner=settings if full else settings.items[path[1]]
-    if (not local.get('fixed') or local.get('feather_tiles') or settings.glare
+    if (local.get('feather_tiles') or settings.glare
             or (not full and (not owner.enabled or owner.stack_mode!='PASS')) or not owner.stack_opacity
             or not g.enabled or not g.opacity or g.mode not in FILL_MODES
-            or settings.compare or local['fixed']!=_static_inputs(scene,colorspace,_signature(scene))):
+            or settings.compare or not _same_parent(scene,local,colorspace)):
         return
+    workspace=local['mask_active'].size*84
+    if not _fits_replay(workspace,0,local['stationary_tex']):return
     prefix=ops.display_prefix
     display=prefix[1] if prefix is not None and prefix[0]==ops._prefix_signature(scene) else _clean_base(settings)
     i=local['mode_slots'].get(g.as_pointer())
@@ -1507,7 +1570,7 @@ def _layer_from_parent(scene,key,g,colorspace):
         'mask_active','bloom','bloom_old','raw_old','raw_values','curve_old','curve_values',
         'base_tex','under_tex','weight_tex','stationary_tex','raw_masks_tex','raw_old_tex','curve_old_tex')}
     ramp=_ramp(g)
-    state.update(control=True,path=path,edit_key=key[0],adjustment=None,feather_tiles={},raw_revision=0,
+    state.update(workspace_bytes=workspace,control=True,path=path,edit_key=key[0],adjustment=None,feather_tiles={},raw_revision=0,
                  mode_slots={k:v for k,v in local['mode_slots'].items() if v!=i},
                  shape=int(g.kind=='RADIAL'),origin=_line(g,state['box'],state['size']),
                  ramp=ramp,original_ramp=ramp,metadata=metadata)
@@ -1677,14 +1740,14 @@ def _refresh_picked_fill(scene,colorspace,cache):
     return bool(bases)
 
 
-def warmup(context,ui,cache,*,global_only=False):
+def warmup(context,ui,cache,*,global_only=False,blend_path=None):
     global _reuse
     scene=context.scene
     if ops.raw_preview_source is None:
         if _ready or _refresh or _reuse is not None or _viewer_cache is not None:
             clear_cache()
         return
-    if grade.busy() or ops.rendering() or ui.press or getattr(ui,'drag_preview',None) or ui.clip:
+    if grade.busy() or ops.rendering() or ui.press or getattr(ui,'drag_preview',None):
         return
     if context.space_data.image!=ops.viewer_image():
         return
@@ -1715,9 +1778,17 @@ def warmup(context,ui,cache,*,global_only=False):
     # different kind of control cannot evict another tab's prepared state.
     global_target=(('picture',),None,'warm',False,())
     targets=[global_target]
-    if not global_only:
+    if blend_path:
+        # A mode menu needs a replay with the entire stack baked in. Do
+        # not prepare unrelated drag targets while the menu is opening.
+        if blend_path[0]=='mask' and blend_path[1]==scene.crypto_color.index:
+            targets.insert(0,_object_warm_target(scene.crypto_color))
+    elif not global_only:
         settings=scene.crypto_color
-        targets.extend((_warm_target(settings,ui),_object_warm_target(settings),_layer_warm_target(settings),
+        preferred=_warm_target(settings,ui)
+        if preferred and preferred[0][0]=='mask' and len(preferred[0])>2:
+            targets.append(_object_warm_target(settings))
+        targets.extend((preferred,_object_warm_target(settings),_layer_warm_target(settings),
                         _global_layer_warm_target(settings)))
     slots=set()
     for candidate in targets:
@@ -1754,6 +1825,14 @@ def warmup(context,ui,cache,*,global_only=False):
     if state is None:
         # Do not keep discarded GPU resources alive through the replacement upload.
         retired=previous=None
+        if slot=='global' and _reuse is not None:
+            # A released layer may still own the previous full atlas. A new
+            # parent will supply that layer again. Never let a superseded
+            # large replay block the first warm attempt of this generation.
+            old=_reuse[1].get('stationary_tex')
+            if old is not None and (old.width*old.height*16 > LIMIT or _reuse[0]!=_signature(scene)):
+                _reuse=None
+            old=None
         dummy=SimpleNamespace(edit=path,wipe=None,clip=False,drag_preview=None)
         begin(context,dummy,g,path,adjustment=adjustment,all_objects=all_objects,targets=targets,use_ready=False)
         state=dummy.drag_preview
@@ -1767,7 +1846,9 @@ def warmup(context,ui,cache,*,global_only=False):
             gpu.state.blend_set('ALPHA')
         state['current']=None
         if state.get('raw_input'):
-            state['fixed']=_static_inputs(scene,colorspace,_signature(scene))
+            signature=_signature(scene)
+            state['fixed']=_static_inputs(scene,colorspace,signature)
+            state['snapshot']=(colorspace,signature) if not state['fixed'] else None
         _ready[slot]=(key,state)
     return True
 
@@ -1922,6 +2003,7 @@ def _bind_glow(shader,state,cache,values):
 def _render(state,cache,*,warm=False):
     global draws
     uv='uv' in state
+    if uv:uv_preview.prepare_proxy(state)
     raw=state.get('raw_input',False)
     program=('drag_raw',uv,state['colorspace']) if raw else 'drag_uv' if uv else 'drag_roi'
     if 'drag_display' not in cache:

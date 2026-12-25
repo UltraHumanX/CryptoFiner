@@ -14,7 +14,7 @@ import zipfile
 RUNTIME = frozenset("""
 __init__.py bloom_preview.py clipboard_image.py colorspace.py crypto.py
 drag_preview.py exr.py foundations.py grade.py gradient_mask.py icons.py managed_files.py
-motion.py native.py ops.py panel.py photoshop.py presets.py props.py
+motion.py native.py notices.py ops.py output.py panel.py photoshop.py presets.py props.py
 raw_preview.py tokens.py ui.py updates.py uv_preview.py
 blender_manifest.toml cf310.dll
 """.split())

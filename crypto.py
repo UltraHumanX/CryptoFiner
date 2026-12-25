@@ -135,7 +135,8 @@ def _counted(ids):
     return uniq, np.bincount(which, weights=runs).astype(np.int64)
 
 
-def decode(path, layer_suffix, fallback_names=(), min_pixels=16, view_layer="",check=lambda:None):
+def decode(path, layer_suffix, fallback_names=(), min_pixels=16, view_layer="",check=lambda:None,
+           *, on_passes=None):
     """Read the EXR once and return (layer_base, width, height, masks, combined).
     masks is a list of dicts {name, hash, pixels, mask(float32 ROI), window(rows,
     cols: the slices it touches)} sorted by area, combined the render as HxWx4.
@@ -145,6 +146,16 @@ def decode(path, layer_suffix, fallback_names=(), min_pixels=16, view_layer="",c
     check()
     header = exr.read_header(buf)
     layers = list_layers(header)
+    if on_passes is not None:
+        # Report actual channel coverage without retaining the EXR buffer or
+        # manifest. A valid pass may have no masks above the area threshold.
+        names = {channel[0] for channel in header["channels"]}
+        available = {base for base, pairs in layers.items() if pairs}
+        for suffix, components in ((".Combined.", "RGBA"), (".UV.", "UV")):
+            for name in names:
+                if name.endswith(suffix + components[0]) and all(name[:-1] + c in names for c in components):
+                    available.add(name[:-2])
+        on_passes(frozenset(available))
     base = _pick_layer(layers, layer_suffix, view_layer)
     if base is None or not layers[base]:
         raise MissingLayer(layer_suffix, sorted({b.rsplit(".", 1)[-1] for b in layers}))
