@@ -12,10 +12,10 @@ Adjust the color of a single object, replace a label using its UVs, or grade the
 
 ## Download
 
-| Platform | Stable 0.8.3 | Pre-release 0.8.2 |
+| Platform | Stable 0.8.4 | Pre-release 0.8.2 |
 | --- | --- | --- |
-| Windows x64 | [Download ZIP](https://github.com/UltraHumanX/CryptoFiner/releases/download/v0.8.3/CryptoFiner-0.8.3-Windows-x64.zip) | [Download ZIP](https://github.com/UltraHumanX/CryptoFiner/releases/download/v0.8.2/CryptoFiner-0.8.2-Windows-x64.zip) |
-| macOS Apple Silicon | [Download ZIP](https://github.com/UltraHumanX/CryptoFiner/releases/download/v0.8.3/CryptoFiner-0.8.3-macOS-arm64.zip) | [Download ZIP](https://github.com/UltraHumanX/CryptoFiner/releases/download/v0.8.2/CryptoFiner-0.8.2-macOS-arm64.zip) |
+| Windows x64 | [Download ZIP](https://github.com/UltraHumanX/CryptoFiner/releases/download/v0.8.4/CryptoFiner-0.8.4-Windows-x64.zip) | [Download ZIP](https://github.com/UltraHumanX/CryptoFiner/releases/download/v0.8.2/CryptoFiner-0.8.2-Windows-x64.zip) |
+| macOS Apple Silicon | [Download ZIP](https://github.com/UltraHumanX/CryptoFiner/releases/download/v0.8.4/CryptoFiner-0.8.4-macOS-arm64.zip) | [Download ZIP](https://github.com/UltraHumanX/CryptoFiner/releases/download/v0.8.2/CryptoFiner-0.8.2-macOS-arm64.zip) |
 
 Blender 5.3 or newer is required. Intel Macs are unsupported. Photoshop integration on macOS remains untested.
 
@@ -26,6 +26,8 @@ Blender 5.3 or newer is required. Intel Macs are unsupported. Photoshop integrat
 
 | Release | Asset | SHA-256 |
 | --- | --- | --- |
+| v0.8.4 | CryptoFiner-0.8.4-Windows-x64.zip | `a005747d1f4a7923c52b41241bf0021ce785125d7e2582a3225e692466ee4c6b` |
+| v0.8.4 | CryptoFiner-0.8.4-macOS-arm64.zip | `2e499cdd2d240db2e8f6830f82631e27825c7af5c77d4cb620b31721c8e6ca46` |
 | v0.8.3 | CryptoFiner-0.8.3-macOS-arm64.zip | `26fa06d90ed5fdfe415d0c57021ed8d97ce82c0b852bae1751da9b1241f665cc` |
 | v0.8.3 | CryptoFiner-0.8.3-Windows-x64.zip | `f33db0eb67fd8dfd8f2aa641afa773221e3d9454a86fa0d1ed555e9852a4eab6` |
 | v0.8.2 | CryptoFiner-0.8.2-macOS-arm64.zip | `811d733a96e9e1bcd1d09b26a7bb02b3473759e72aaa2ebcd6e6198507e44ce3` |
@@ -55,12 +57,12 @@ Blender 5.3 or newer is required. Intel Macs are unsupported. Photoshop integrat
 
 </details>
 
-This checkout contains 0.8.4 development source. The published stable version is 0.8.3. A native macOS build of 0.8.4 has not been verified.
+This checkout contains stable 0.8.4 source.
 
 ## Quick start
 
 1. **Install the extension.** Download the ZIP for your platform. In Blender, open **Edit → Preferences → Add-ons**, choose **Install from Disk** from the drop-down menu, and select the ZIP without extracting it. Keep only one copy of CryptoFiner enabled.
-2. **Prepare the render.** In the 3D Viewport, press <kbd>N</kbd> and open **CryptoFiner**. Choose **Enable Missing Passes** if prompted. For UV image fills, enable **All Cryptomatte + UV** before rendering.
+2. **Prepare the render.** In the 3D Viewport, press <kbd>N</kbd> and open **CryptoFiner**. Check the active view layer and choose **Enable Required Passes** if prompted. Image fills also need the UV pass.
 3. **Render and edit.** Press <kbd>F12</kbd> to render with the enabled passes, then choose **Open Editor** in the CryptoFiner panel.
 
 | Tab | What you can do |
@@ -72,6 +74,15 @@ This checkout contains 0.8.4 development source. The published stable version is
 **Tip** Use <kbd>←</kbd> and <kbd>→</kbd> on a focused slider. Hold <kbd>Shift</kbd> for smaller steps.
 
 ## Release highlights
+
+### [0.8.4](https://github.com/UltraHumanX/CryptoFiner/releases/tag/v0.8.4) · Adaptive Preview Resolution & Background Export
+
+**Adaptive preview resolution keeps layered edits responsive.** Place a high-resolution label on a small part of your render and CryptoFiner uses a smaller texture for the live preview. Scale the label up and the preview gains detail. **Final output always uses the original image at full resolution.**
+
+- **Place artwork directly on the render.** Move, rotate and scale an image fill with on-canvas handles, or use the Placement controls for precise adjustments.
+- **Choose what happens to the background.** Turn on **Include in Output** to include a solid color, gradient or image when you copy to the clipboard or save a PNG. Leave it off to keep the background in the preview only. EXR and Photoshop output are unchanged.
+- **See which passes you need.** The viewport now shows what’s missing on the active view layer. **Enable Required Passes** sets up Combined, the selected Cryptomatte type and UV when needed. You decide when to render.
+- **Find grading controls faster.** Offset now sits in **Light & Color**, and **Show Clipping** is next to **Preview**. A quiet notice explains temporary color shifts during rendering and clears when you finish or cancel.
 
 ### [0.8.2](https://github.com/UltraHumanX/CryptoFiner/releases/tag/v0.8.2) · Live preview performance
 

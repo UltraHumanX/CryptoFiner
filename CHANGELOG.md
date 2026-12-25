@@ -1,5 +1,18 @@
 # CryptoFiner Changes
 
+## 0.8.4 - Windows x64 and macOS on Apple Silicon (stable)
+
+[Release](https://github.com/UltraHumanX/CryptoFiner/releases/tag/v0.8.4) · [Windows x64](https://github.com/UltraHumanX/CryptoFiner/releases/download/v0.8.4/CryptoFiner-0.8.4-Windows-x64.zip) · [macOS Apple Silicon](https://github.com/UltraHumanX/CryptoFiner/releases/download/v0.8.4/CryptoFiner-0.8.4-macOS-arm64.zip) · [Source](https://github.com/UltraHumanX/CryptoFiner/tree/7beaed2ddd1da83d38d2612c99a42c36834b5044)
+
+### Adaptive Preview Resolution & Background Export
+
+**Adaptive preview resolution keeps layered edits responsive.** Place a high-resolution label on a small part of your render and CryptoFiner uses a smaller texture for the live preview. Scale the label up and the preview gains detail. **Final output always uses the original image at full resolution.**
+
+- **Place artwork directly on the render.** Move, rotate and scale an image fill with on-canvas handles, or use the Placement controls for precise adjustments.
+- **Choose what happens to the background.** Turn on **Include in Output** to include a solid color, gradient or image when you copy to the clipboard or save a PNG. Leave it off to keep the background in the preview only. EXR and Photoshop output are unchanged.
+- **See which passes you need.** The viewport now shows what’s missing on the active view layer. **Enable Required Passes** sets up Combined, the selected Cryptomatte type and UV when needed. You decide when to render.
+- **Find grading controls faster.** Offset now sits in **Light & Color**, and **Show Clipping** is next to **Preview**. A quiet notice explains temporary color shifts during rendering and clears when you finish or cancel.
+
 ## 0.8.3 - Windows x64 and macOS on Apple Silicon (stable)
 
 ### Faster GPU Previews on Windows & Mac
