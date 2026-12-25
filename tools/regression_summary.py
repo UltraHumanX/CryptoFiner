@@ -165,6 +165,9 @@ def summarize(folder):
     matched = 0
     for case in state["cases"]:
         labels = [key + "-" + case for key in names]
+        if case in state.get("controls", []) and labels[0] in errors:
+            lines.append(f"SKIP {case} pixel comparisons: GNU reference failed")
+            summary.setdefault("skipped_comparisons", []).append(case)
         if not all(k in state["passed"] for k in labels):
             continue
         if case in state.get("controls", []) and "gnu-repeat-" + case in state["passed"]:
@@ -178,6 +181,25 @@ def summarize(folder):
             errors[case] = f"Cannot read evidence: {exc}"
             continue
         for key, data in zip(names, (a, b)):
+            if "viewer_stats" in data:
+                v = data["viewer_stats"]
+                summary.setdefault("viewer_stats", {})[key + "-" + case] = v
+                lines.append(
+                    f"{key} {v['samples']} spp: {v['isolated_bright']} isolated bright pixels, {v['partial_bright']} on partial alpha"
+                )
+            if case == "pixels" and "readback" in data.get("timer", {}):
+                summary.setdefault("diagnostic_readback_ms", {})[key] = data["timer"]["readback"][
+                    "worst"
+                ]
+                lines.append(
+                    f"{key} diagnostic readback max gap {data['timer']['readback']['worst']} ms"
+                )
+            if case in ("uv", "layers"):
+                hover = [ms for row in data.get("layers", []) for ms in row.get("hover_ms", [])]
+                if hover:
+                    summary.setdefault("hover_max_ms", {})[key + "-" + case] = max(hover)
+                    if max(hover) > 180:
+                        warnings.append(f"{key} {case} blend hover {max(hover)} ms")
             if not data.get("ok") or data.get("error"):
                 errors[key + "-" + case] = "Invalid result"
             if case == "edges":
@@ -209,7 +231,7 @@ def summarize(folder):
         left, right = metrics(a), metrics(b)
         if left.keys() != right.keys():
             errors[case] = "Different layer or gesture cases"
-        if case in ("drag", "pixels") and len(left) != 4:
+        if case in ("drag", "pixels", "quality") and len(left) != 4:
             errors[case] = "Missing gestures"
         if case in ("uv", "layers") and len(left) != (2 if case == "uv" else 5):
             errors[case] = "Missing layer tests"
@@ -248,12 +270,12 @@ def summarize(folder):
         for key, data in zip(names, (a, b)):
             intervals = [v for row in metrics(data).values() for v in row["intervals_ms"]]
             if not intervals:
-                if case in ("drag", "pixels", "uv", "layers"):
+                if case in ("drag", "quality", "pixels", "uv", "layers"):
                     errors[key + "-" + case] = "Missing draw intervals"
                 continue
             values = sorted(intervals)
             count = sum(r["draws"] for r in metrics(data).values())
-            total = len(metrics(data)) * (120 if case in ("drag", "pixels") else 32)
+            total = len(metrics(data)) * (120 if case in ("drag", "pixels", "quality") else 32)
             item = {
                 "updates": count,
                 "requested": total,
@@ -286,14 +308,15 @@ def summarize(folder):
                 lines.append(
                     f"{case}: {x['updates']}/{x['requested']} -> {y['updates']}/{y['requested']}, p95 {x['p95_ms']} -> {y['p95_ms']} ms, max {x['worst_ms']} -> {y['worst_ms']} ms"
                 )
-        if case == "drag" and len(aggregates) == 2:
+        if case in ("drag", "quality") and len(aggregates) == 2:
             for key, data in zip(names, (a, b)):
                 summary["cases"][case][key]["timer"] = data["timer"]
                 summary["cases"][case][key]["settle_ms"] = [r["settled"] for r in data["gestures"]]
                 gaps = {k: v["worst"] for k, v in data["timer"].items() if v["over100"]}
                 if gaps:
                     warnings.append(
-                        f"{key} UI gaps >100ms: " + ", ".join(f"{p} {v}ms" for p, v in gaps.items())
+                        f"{key} {case} UI gaps >100ms: "
+                        + ", ".join(f"{p} {v}ms" for p, v in gaps.items())
                     )
     summary["matching_gpu_frames"] = matched
     summary["memory_mib"] = peaks

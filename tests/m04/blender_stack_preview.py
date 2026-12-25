@@ -166,12 +166,19 @@ def exercise():
         yield .35
         generation = f.grade._compositing["started"]
         images = []
+        hover_ms = []
         for mode in ("MULTIPLY","SCREEN"):
             option = next(k for k,*_ in ui.hits if k[0]=="option" and ui.sheet[2][k[1]][0]==mode)
-            f.g.test_select(None,f.ctx,f.hit(option))
-            f.area.tag_redraw()
-            yield .18
-            assert ui.blend_shown and ui.blend_shown[:2]==(key,mode)
+            begin = time.monotonic()
+            ui.keep_hover = time.perf_counter()+2
+            while not (ui.blend_shown and ui.blend_shown[:2]==(key,mode)):
+                assert time.monotonic()-begin < 1, (count,paint,mode,ui.hover,
+                    getattr(ui,"blend_failed",False),f.grade.busy(),list(d._ready))
+                if ui.hover != option:
+                    f.g.test_select(None,f.ctx,f.hit(option))
+                f.area.tag_redraw()
+                yield .01
+            hover_ms.append(round(1000*(time.monotonic()-begin),2))
             replay = ui.blend_shown[2]
             assert replay["stationary_tex"] is atlas
             images.append(np.array(replay["output"].read(),dtype=np.float32,copy=True))
@@ -218,7 +225,7 @@ def exercise():
             d.finish(scene,ui)
         del frames
         results.append(dict(count=count,paint=paint,ready_ms=ready_ms,press_ms=press_ms,
-                            pixels=hashes, intervals_ms=(np.diff(ticks)*1000).tolist(),
+                            pixels=hashes, hover_ms=hover_ms, intervals_ms=(np.diff(ticks)*1000).tolist(),
                             draws=len(ticks),p95_ms=round(float(np.percentile(np.diff(ticks)*1000,95)),2)))
         del atlas
         yield .15

@@ -23,6 +23,7 @@ FRAME_COUNTS = {"pixels": 32, "uv": 6, "layers": 10}
 CASES = {
     "edges": "m01/blender_factor.py",
     "drag": "",
+    "quality": "",
     "pixels": "",
     "uv": "m04/blender_stack_preview.py",
     "layers": "m04/blender_stack_preview.py",
@@ -228,14 +229,17 @@ def blender_case(args, work, out, env, monitor, key, case):
         return
     data = json.loads(dst.read_text("utf8"))
     if data.get("error") or not data.get("ok"):
-        raise RuntimeError(data.get("error", "No success flag").strip().splitlines()[-1])
+        raise RuntimeError(" ".join(data.get("error", "No success flag").strip().splitlines()[-3:]))
     if data["dll"] != digest(addon / "cf310.dll") or data["splash"]:
         raise RuntimeError("Unexpected DLL or splash")
     if not dst.with_suffix(".png").is_file():
         raise RuntimeError(data.get("capture_error", "Missing screenshot"))
     data.update(stats)
     if case in FRAME_COUNTS and key != "gnu":
-        data["delta"] = compare_frames(work, case, key)
+        if (out / ("gnu-" + case + ".error.txt")).exists():
+            data["comparison_skipped"] = "GNU reference failed"
+        else:
+            data["delta"] = compare_frames(work, case, key)
     save(dst, data)
     return data
 

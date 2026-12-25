@@ -68,7 +68,7 @@ f.result.update(
 )
 
 
-def replay_gradient(d, state, cache, index, sample):
+def replay_gradient(d, state, cache, index, sample, inputs):
     """Redraw in a separate framebuffer with the first GNU Viewer's exact pixels."""
     import gpu
 
@@ -92,8 +92,14 @@ def replay_gradient(d, state, cache, index, sample):
         trace["viewer_max"] = float(np.max(np.abs(base - reference)))
         trace["under"] = hashlib.sha256(under).hexdigest()
         trace["operations"] = hashlib.sha256(read(state["operations_tex"])).hexdigest()
-    else:
-        reference = np.load(path, allow_pickle=False)
+        fixed = np.load(under_path, allow_pickle=False)
+        assert fixed.shape == under.shape
+        inputs["base"] = d._texture(reference)
+        inputs["under"] = d._texture(fixed)
+        assert hashlib.sha256(read(inputs["under"])).digest() == hashlib.sha256(fixed).digest()
+        tex = state["output"]
+        inputs["output"] = gpu.types.GPUTexture((tex.width, tex.height), format="RGBA32F")
+        inputs["fb"] = gpu.types.GPUFrameBuffer(color_slots=(inputs["output"],))
     trace["controls"].append(
         hashlib.sha256(
             repr(
@@ -101,32 +107,54 @@ def replay_gradient(d, state, cache, index, sample):
             ).encode()
         ).hexdigest()
     )
-    base_tex = d._texture(reference)
     for mode in ("replay", "fixed_under"):
         clone = state.copy()
         for field in ("shown", "calibrated", "correction_tex", "raw_previous_tex"):
             clone.pop(field, None)
-        clone["base_tex"] = base_tex
+        clone["base_tex"] = inputs["base"]
         if mode == "fixed_under":
-            fixed = np.load(under_path, allow_pickle=False)
-            assert fixed.shape == (state["under_tex"].height, state["under_tex"].width, 4)
-            clone["under_tex"] = d._texture(fixed)
-            assert (
-                hashlib.sha256(read(clone["under_tex"])).digest() == hashlib.sha256(fixed).digest()
-            )
-        tex = state["output"]
-        clone["output"] = gpu.types.GPUTexture((tex.width, tex.height), format="RGBA32F")
-        clone["fb"] = gpu.types.GPUFrameBuffer(color_slots=(clone["output"],))
+            clone["under_tex"] = inputs["under"]
+        clone["output"], clone["fb"] = inputs["output"], inputs["fb"]
         d._render(clone, cache, warm=True)
         pixels = read(clone["output"])
         assert np.isfinite(pixels).all()
         trace[mode].append(hashlib.sha256(pixels).hexdigest())
 
 
+def measure_viewer():
+    """Local contrast outliers are diagnostic candidates, not a visual verdict."""
+    viewer = f.ops.viewer_image()
+    w, h = viewer.size
+    data = np.empty((h, w, 4), np.float32)
+    viewer.pixels.foreach_get(data.ravel())
+    assert np.isfinite(data).all() and (w, h) == (2000, 2000)
+    alpha = data[:, :, 3]
+    light = data[:, :, 0] * 0.2126 + data[:, :, 1] * 0.7152 + data[:, :, 2] * 0.0722
+    nearby = np.full((h - 2, w - 2), -np.inf, np.float32)
+    for y in range(3):
+        for x in range(3):
+            if (x, y) != (1, 1):
+                np.maximum(nearby, light[y : y + h - 2, x : x + w - 2], out=nearby)
+    peak = light[1:-1, 1:-1] - nearby
+    partial = (alpha > 0) & (alpha < 1)
+    f.result["viewer_stats"] = dict(
+        samples=f.scene.cycles.samples,
+        denoise=f.scene.cycles.use_denoising,
+        partial=int(partial.sum()),
+        isolated_bright=int((peak > 0.1).sum()),
+        partial_bright=int(((peak > 0.1) & partial[1:-1, 1:-1]).sum()),
+        max_peak=float(peak.max()),
+    )
+    f.ops._save_render(viewer, f.scene, str(output.with_suffix(".viewer.png")), "PNG16")
+
+
 def stress():
     bpy, sc, st, p, ctx, g = f.bpy, f.scene, f.settings, f.p, f.ctx, f.g
     ui = p.ui
     d = p.drag_preview
+    if case in ("drag", "quality"):
+        sc.cycles.samples = 32 if case == "quality" else 2
+        sc.cycles.use_adaptive_sampling = False
     ctx.view_layer.use_pass_uv = True
     ctx.view_layer.update_render_passes()
     bpy.ops.render.render()
@@ -136,6 +164,9 @@ def stress():
         assert time.monotonic() < limit
         yield 0.04
     f.area.spaces.active.image = f.ops.viewer_image()
+    if case in ("drag", "quality"):
+        yield 0.25
+        measure_viewer()
     phase = ["setup"]
     heartbeat = {}
     clock = [time.perf_counter()]
@@ -179,7 +210,7 @@ def stress():
     f.grade.request(sc)
     f.area.tag_redraw()
     yield 0.8
-    clean = case == "drag"
+    clean = case != "pixels"
 
     results = []
     f.result["gestures"] = results
@@ -203,6 +234,7 @@ def stress():
         ticks = []
         last = now()
         samples = []
+        inputs = {}
         for i in range(120 if clean else 128):
             x = pos[0] + round(86 * np.sin((i + 1) * 0.107))
             y = pos[1] + round(55 * np.sin((i + 1) * 0.073))
@@ -223,7 +255,9 @@ def stress():
                     result = original_draw(state, cache, *args, **kwargs)
                     if state is ui.drag_preview and not replayed:
                         try:
-                            replay_gradient(d, state, cache, len(results), i - 120)
+                            replay_gradient(d, state, cache, len(results), i - 120, inputs)
+                            if i == 127:
+                                inputs.clear()
                             replayed.append(True)
                         except Exception as exc:
                             replayed.append(repr(exc))
@@ -291,7 +325,7 @@ def stress():
     f.result["ok"] = True
 
 
-if case in ("drag", "pixels"):
+if case in ("drag", "pixels", "quality"):
     f.steps = stress()
 elif case != "tabs":
     runpy.run_path(str(tests / os.environ["CF_SCRIPT"]))
