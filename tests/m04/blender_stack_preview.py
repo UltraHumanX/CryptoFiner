@@ -193,21 +193,33 @@ def exercise():
         assert ui.drag_preview and ui.drag_preview["stationary_tex"] is atlas
         original = layer.opacity
         frames = []
-        ticks = []
+        intervals = []
+        requested = 0
         try:
-            for i in range(32):
-                last = d.draws
-                p._set_fill_value(st,path,layer,"opacity",20+(i*17)%65)
-                if paint=="IMAGE":
-                    p._set_fill_value(st,path,layer,"image_x",10*np.sin(i*.27))
-                f.area.tag_redraw()
-                yield .007
-                if d.draws != last:
-                    ticks.append(time.perf_counter())
-                assert ui.drag_preview and ui.drag_preview["stationary_tex"] is atlas
-            assert len(ticks)>5, len(ticks)
-            for opacity in (20,85):
-                p._set_fill_value(st,path,layer,"opacity",opacity)
+            x0, y0 = layer.image_x, layer.image_y
+            for index, opacity in enumerate((20,85,original)):
+                begin = layer.opacity
+                steps = (72, 84, 24)[index]
+                requested += steps
+                previous = time.perf_counter()
+                for i in range(1,steps+1):
+                    last = d.draws
+                    t = f.ease(i/steps)
+                    p._set_fill_value(st,path,layer,"opacity",begin+(opacity-begin)*t)
+                    if paint=="IMAGE":
+                        angle = np.pi*(index+t) if index<2 else 2*np.pi
+                        p._set_fill_value(st,path,layer,"image_x",x0+14*np.sin(angle))
+                        p._set_fill_value(st,path,layer,"image_y",y0+6*(1-np.cos(angle)))
+                    f.area.tag_redraw()
+                    yield 1/60
+                    if d.draws != last:
+                        now = time.perf_counter()
+                        intervals.append(1000*(now-previous))
+                        previous = now
+                    assert ui.drag_preview and ui.drag_preview["stationary_tex"] is atlas
+                if index == 2:
+                    break
+                assert len(intervals)>5, len(intervals)
                 f.area.tag_redraw()
                 yield .08
                 assert ui.drag_preview and ui.drag_preview["stationary_tex"] is atlas
@@ -225,8 +237,8 @@ def exercise():
             d.finish(scene,ui)
         del frames
         results.append(dict(count=count,paint=paint,ready_ms=ready_ms,press_ms=press_ms,
-                            pixels=hashes, hover_ms=hover_ms, intervals_ms=(np.diff(ticks)*1000).tolist(),
-                            draws=len(ticks),p95_ms=round(float(np.percentile(np.diff(ticks)*1000,95)),2)))
+                            pixels=hashes, hover_ms=hover_ms, intervals_ms=intervals, requested=requested,
+                            draws=len(intervals),p95_ms=round(float(np.percentile(intervals,95)),2)))
         del atlas
         yield .15
         while f.grade.busy():

@@ -88,14 +88,17 @@ def exercise():
     grab=sizes[-1][2]
     assert grab>hover+1,(grab,hover)
     x0,_,x1,_=p._frame_on_screen(ctx)
+    cursor=(x,y)
     for sign in (-1,1):
         edge=x0 if sign<0 else x1
-        g.modal(None,ctx,f.event(round(edge+sign*90),y+60),set())
+        dest=(round(edge+sign*90),y+60)
+        yield from f.glide(cursor,dest[0]-cursor[0],dest[1]-cursor[1],90 if sign>0 else 55)
+        cursor=dest
         yield .23
         assert p.ui.wipe==float(sign>0)
         assert abs(centers[-1]-(y+60))<1.
         assert sizes[-1][2]>grab+2 and p.ui.gesture.pull_x*sign>0
-    g.modal(None,ctx,f.event(x+36,y),set())
+    yield from f.glide(cursor,x+36-cursor[0],y-cursor[1],55)
     target=.5+36/(x1-x0)
     assert abs(p.ui.wipe-target)<1e-8
     g.exit(None,ctx,False)
@@ -106,7 +109,7 @@ def exercise():
     assert abs(centers[-1]-center)<.05
     x,y=f.hit(key)
     g.invoke(None,ctx,f.event(x,y))
-    g.modal(None,ctx,f.event(x-45,y),set())
+    yield from f.glide((x,y),-45,0,30)
     g.exit(None,ctx,True)
     assert abs(p.ui.wipe-target)<1e-8
     p._act(ctx,("compare_magnet",))
@@ -131,7 +134,7 @@ def exercise():
     assert abs(centers[-1]-point[1])<5
     before=(layer.image_x,layer.image_y)
     g.invoke(None,ctx,f.event(*point))
-    g.modal(None,ctx,f.event(x-60,y-70),set())
+    yield from f.glide(point,40,-160,72)
     yield .25
     assert p.ui.press==("uvdrag",)+path and (layer.image_x,layer.image_y)!=before
     assert abs(centers[-1]-(y-70))<5 and p.ui.wipe==target
@@ -156,21 +159,21 @@ def exercise():
             raise
         g.invoke(None,ctx,f.event(x,y))
         assert p.ui.press==k
-        g.modal(None,ctx,f.event(x+delta[0],y+delta[1]),set())
+        yield from f.glide((x,y),*delta,frames=32)
         g.exit(None,ctx,cancel)
     for delta in [(12,5),(-12,-5),(8,-6),(-8,6)]:
-        gesture("uvdrag",delta)
+        yield from gesture("uvdrag",delta)
         yield .2
         assert p.ui.uv_frame is frame and layer.image_rotation==angle and layer.image_scale==scale
-    gesture("uvscale",(18,13))
+    yield from gesture("uvscale",(18,13))
     yield .25
     assert layer.image_scale!=scale and layer.image_rotation==angle
     assert p.ui.uv_frame is frame
-    gesture("uvrotate",(31,-8))
+    yield from gesture("uvrotate",(31,-8))
     yield .25
     assert layer.image_rotation!=angle and p.ui.uv_frame is frame
     saved=(layer.image_x,layer.image_y,layer.image_scale,layer.image_rotation)
-    gesture("uvrotate",(-20,17),cancel=True)
+    yield from gesture("uvrotate",(-20,17),cancel=True)
     yield .3
     assert saved==(layer.image_x,layer.image_y,layer.image_scale,layer.image_rotation)
     f.result.update(uv_plane=True,uv_rotate=True,uv_scale=True,uv_cancel=True)

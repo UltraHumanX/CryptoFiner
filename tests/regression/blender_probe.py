@@ -1,4 +1,4 @@
-"""Blender entry point for the Windows regression runner. One fresh process per case."""
+"""Blender entry point for the regression runner. One fresh process per case."""
 
 import ctypes as ct
 import hashlib
@@ -19,16 +19,22 @@ tests = Path(__file__).resolve().parents[1]
 sys.path.insert(0, str(tests / "m02"))
 import blender_rapid_tabs as f
 
-dll = ct.create_unicode_buffer(32768)
-ct.windll.kernel32.GetModuleFileNameW(ct.c_void_p(f.p.native.lib._handle), dll, len(dll))
-assert Path(dll.value).samefile(root / "cf310.dll")
+mac = sys.platform == "darwin"
+if mac:
+    library = Path(f.p.native.lib._name)
+    assert library.samefile(root / "cf310.dylib")
+else:
+    dll = ct.create_unicode_buffer(32768)
+    ct.windll.kernel32.GetModuleFileNameW(ct.c_void_p(f.p.native.lib._handle), dll, len(dll))
+    library = Path(dll.value)
+    assert library.samefile(root / "cf310.dll")
 assert not bpy.context.preferences.view.show_splash
 prefs = bpy.context.preferences.addons["cycles"].preferences
-prefs.compute_device_type = "OPTIX"
+prefs.compute_device_type = "METAL" if mac else "OPTIX"
 prefs.refresh_devices()
 for device in prefs.devices:
-    device.use = device.type == "OPTIX" and "5080" in device.name
-assert any(device.use for device in prefs.devices), "OptiX RTX 5080 unavailable"
+    device.use = device.type == prefs.compute_device_type and (mac or "5080" in device.name)
+assert any(device.use for device in prefs.devices), f"{prefs.compute_device_type} unavailable"
 f.scene.cycles.device = "GPU"
 f.scene.cycles.seed = 42
 f.scene.cycles.use_animated_seed = False
@@ -44,7 +50,7 @@ if case in ("pixels", "uv", "layers"):
     def freeze_render(image, scene, path, kind, *args, **kwargs):
         result = save_render(image, scene, path, kind, *args, **kwargs)
         if kind == "EXR" and Path(path).name == "render.exr":
-            if os.environ["CF_VARIANT"] == "msvc-lto" and not shared.exists():
+            if os.environ["CF_VARIANT"] != "repeat" and not shared.exists():
                 shutil.copyfile(path, shared)
             else:
                 shutil.copyfile(shared, path)
@@ -61,7 +67,7 @@ if case in ("pixels", "uv", "layers"):
     f.ops._store_mask_map = capture_input
 f.result.update(
     renderer=f.scene.cycles.device,
-    dll=hashlib.sha256(Path(dll.value).read_bytes()).hexdigest(),
+    dll=hashlib.sha256(library.read_bytes()).hexdigest(),
     blender=bpy.app.version_string,
     devices=[d.name for d in prefs.devices if d.use],
     splash=False,
@@ -83,7 +89,7 @@ def replay_gradient(d, state, cache, index, sample, inputs):
         traces.append(trace)
         base = read(state["base_tex"])
         under = read(state["under_tex"])
-        if os.environ["CF_VARIANT"] == "msvc-lto":
+        if os.environ["CF_VARIANT"] != "repeat":
             np.save(path, base)
             np.save(under_path, under)
         reference = np.load(path, allow_pickle=False)
@@ -146,6 +152,37 @@ def measure_viewer():
         max_peak=float(peak.max()),
     )
     f.ops._save_render(viewer, f.scene, str(output.with_suffix(".viewer.png")), "PNG16")
+
+
+def controls(layer, path):
+    p, ui = f.p, f.p.ui
+
+    def slide(key, dx, dy):
+        limit = time.monotonic()+15
+        while f.grade.busy():
+            assert time.monotonic()<limit
+            yield .04
+        yield .45
+        pos = f.hit(key)
+        f.g.test_select(None, f.ctx, pos)
+        f.g.invoke(None, f.ctx, f.event(*pos))
+        assert ui.press == key, (ui.press, key)
+        try:
+            yield from f.glide(pos, dx, dy, 84)
+        finally:
+            f.g.exit(None, f.ctx, False)
+        yield .35
+
+    yield from slide(("side_drag",), -110, -45)
+    yield from slide(("side_drag",), 80, 35)
+    start = layer.pos_a
+    yield from slide(("gpoint", *path, "color_a"), 90, 0)
+    assert layer.pos_a != start
+    before = tuple(layer.color_a)
+    f.click(("stopcolor", *path, "color_a"))
+    yield from slide(("wheel_channel", 0), 95, 0)
+    assert tuple(layer.color_a) != before
+    yield from slide(("wheel_drag",), -70, -50)
 
 
 def stress():
@@ -248,6 +285,13 @@ def stress():
     f.grade.request(sc)
     f.area.tag_redraw()
     yield 0.8
+    if case == "motion":
+        try:
+            yield from controls(layer, path)
+            f.result["ok"] = True
+        finally:
+            bpy.app.timers.unregister(watch)
+        return
     clean = case != "pixels"
 
     results = []
@@ -274,8 +318,11 @@ def stress():
         samples = []
         inputs = {}
         for i in range(120 if clean else 128):
-            x = pos[0] + round(86 * np.sin((i + 1) * 0.107))
-            y = pos[1] + round(55 * np.sin((i + 1) * 0.073))
+            # Ease in and out, keeping eight independent readback positions.
+            t = (i+1)/120
+            phase_t = (0.6*t + 0.4*f.ease(t))*120 if i < 120 else i+1
+            x = pos[0] + round(86 * np.sin(phase_t * 0.055))
+            y = pos[1] + round(55 * np.sin(phase_t * 0.039))
             before = d.draws
             t = now()
             g.modal(None, ctx, f.event(x, y), set())
@@ -305,7 +352,7 @@ def stress():
 
                 d.draw = probe
             f.area.tag_redraw()
-            yield 0.007 if i < 120 else 0.06
+            yield 1/60 if i < 120 else 0.06
             if i >= 120:
                 d.draw = original_draw
                 assert replayed == [True], replayed
@@ -369,7 +416,7 @@ def stress():
     f.result["ok"] = True
 
 
-if case in ("drag", "pixels", "quality"):
+if case in ("drag", "pixels", "quality", "motion"):
     f.steps = stress()
 elif case != "tabs":
     runpy.run_path(str(tests / os.environ["CF_SCRIPT"]))

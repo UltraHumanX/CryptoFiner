@@ -11,13 +11,17 @@ from pathlib import Path
 import numpy as np
 
 D = Path(sys.argv[1])
-sys.path.insert(0, str(D / "msvc-lto" / "cfprobe"))
+root = D / ("metal-arm64" if sys.platform == "darwin" else "msvc-lto") / "cfprobe"
+sys.path.insert(0, str(root))
 import native
 
 lib = native.lib
-buf = ct.create_unicode_buffer(32768)
-ct.windll.kernel32.GetModuleFileNameW(ct.c_void_p(lib._handle), buf, len(buf))
-assert Path(buf.value).samefile(D / "msvc-lto/cfprobe/cf310.dll")
+if sys.platform == "darwin":
+    assert Path(lib._name).samefile(root / "cf310.dylib")
+else:
+    buf = ct.create_unicode_buffer(32768)
+    ct.windll.kernel32.GetModuleFileNameW(ct.c_void_p(lib._handle), buf, len(buf))
+    assert Path(buf.value).samefile(root / "cf310.dll")
 expected = json.loads(Path(__file__).with_name("reference.json").read_text())
 rng = np.random.default_rng(840)
 W = 2048

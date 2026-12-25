@@ -21,13 +21,14 @@ def metrics(data):
 
 
 def compare_control(folder, case, builds, summary, lines):
-    ref, row = [load(folder / f"{key}-{case}.json") for key in ("msvc-lto", "repeat")]
+    backend = next(iter(builds))
+    ref, row = [load(folder / f"{key}-{case}.json") for key in (backend, "repeat")]
     if not ref.get("input_sha256") or any(
         ref.get(field) != row.get(field)
         for field in ("input_sha256", "devices", "renderer", "blender")
     ):
         raise ValueError("Different source render or environment")
-    if row["dll"] != builds["msvc-lto"]["sha256"] or not row["ok"]:
+    if row["dll"] != builds[backend]["sha256"] or not row["ok"]:
         raise ValueError("Invalid repeat")
     if len(row["delta"]) != {"pixels": 32, "uv": 6, "layers": 10}[case]:
         raise ValueError("Missing frames")
@@ -72,14 +73,14 @@ def compare_control(folder, case, builds, summary, lines):
             trace["fixed_under_differences"] = differences(left, right, "fixed_under")
             trace["initial_fixed_vs_live"] = differences(left, ref["gestures"], "samples")
             lines.append(
-                f"{key} vs initial MSVC with shared Viewer and underlay: "
+                f"{key} vs initial run with shared Viewer and underlay: "
                 f"{trace['fixed_under_differences']}/32 different frames, "
-                f"initial MSVC self-check {trace['initial_fixed_vs_live']}/32"
+                f"initial run self-check {trace['initial_fixed_vs_live']}/32"
             )
             if trace["fixed_under_differences"] or trace["initial_fixed_vs_live"]:
                 summary["errors"][key + "-fixed-under"] = "Fixed underlay replay mismatch"
         lines.append(
-            f"{key} gradient vs initial MSVC: {trace['viewer_changed']} Viewer pixels differ, "
+            f"{key} gradient vs initial run: {trace['viewer_changed']} Viewer pixels differ, "
             f"{trace['controls_differences']}/32 controls differ, "
             f"{trace['replay_differences']}/32 frames differ with shared Viewer"
         )
@@ -104,12 +105,12 @@ def compare_control(folder, case, builds, summary, lines):
         )
         summary.setdefault("pixel_deltas_vs_initial", {})[label] = stats
         lines.append(
-            f"{label} vs initial MSVC: {mismatch}/{len(samples)} frames differ, "
+            f"{label} vs initial run: {mismatch}/{len(samples)} frames differ, "
             f"{changed}/{count} pixels ({stats['changed_pct']:.6g}%), "
             f"MAE {stats['mean_abs']:.6g}, max {stats['max_abs']:.6g}, alpha max {stats['alpha_max']:.6g}"
         )
         if mismatch:
-            summary["errors"][label] = "initial MSVC repeat is not bit-exact"
+            summary["errors"][label] = "initial run repeat is not bit-exact"
 
 
 def summarize(folder):
@@ -118,7 +119,7 @@ def summarize(folder):
     warnings = []
     builds = state["builds"]
     backend = state["backend"]
-    lines = [f"MSVC + LTO | DLL {builds[backend]['bytes']} bytes"]
+    lines = [f"{backend} | native library {builds[backend]['bytes']} bytes"]
     summary = dict(
         builds=builds,
         cases={},
@@ -166,6 +167,13 @@ def summarize(folder):
             errors[case] = f"Cannot read evidence: {exc}"
             continue
         for key, data in zip(names, results):
+            if data.get("motion"):
+                summary.setdefault("motion", {})[key + "-" + case] = data["motion"]
+                for move in data["motion"]:
+                    if move["over100"]:
+                        errors[key + "-" + case + "-motion"] = "Input gap over 100 ms"
+                    elif move["over33"]:
+                        warnings.append(f"{case} {move['control']} gap {move['worst_ms']} ms")
             if "viewer_stats" in data:
                 mask = data["mask_audit"]
                 summary.setdefault("mask_audit", {})[case] = mask
@@ -251,6 +259,8 @@ def summarize(folder):
                 "reset_ms",
                 "different_pixels",
             )
+            if backend == "metal-arm64":
+                fields = tuple(field for field in fields if field != "max_frame_gap_ms")
             if any(field not in row for field in fields for row in (a, b)):
                 errors[case] = "Missing response data"
                 continue
@@ -260,7 +270,7 @@ def summarize(folder):
             for key, row in zip(names, results):
                 if row["different_pixels"]:
                     errors[key + "-response"] = "Output differs from reference"
-                if row["max_frame_gap_ms"] > 100:
+                if row.get("max_frame_gap_ms", 0) > 100:
                     warnings.append(f"{key} response gap >100ms")
         for key, data in zip(names, results):
             intervals = [v for row in metrics(data).values() for v in row["intervals_ms"]]
@@ -270,7 +280,7 @@ def summarize(folder):
                 continue
             values = sorted(intervals)
             count = sum(r["draws"] for r in metrics(data).values())
-            total = len(metrics(data)) * (120 if case in ("drag", "pixels", "quality") else 32)
+            total = sum(r.get("requested", 120 if "key" in r else 32) for r in metrics(data).values())
             item = {
                 "updates": count,
                 "requested": total,

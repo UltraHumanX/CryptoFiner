@@ -1,4 +1,4 @@
-"""Test one MSVC LTO build in private Blender processes."""
+"""Test one Windows MSVC LTO or Apple Silicon build in private Blender processes."""
 
 import argparse
 import ctypes as ct
@@ -18,10 +18,13 @@ from build_windows import msvc_command
 
 ROOT = Path(__file__).resolve().parents[1]
 TEST = ROOT / "tests/regression"
-BACKEND = "msvc-lto"
+MAC = sys.platform == "darwin"
+BACKEND = "metal-arm64" if MAC else "msvc-lto"
+LIBRARY = "cf310.dylib" if MAC else "cf310.dll"
 FRAME_COUNTS = {"pixels": 32, "uv": 6, "layers": 10}
 CASES = {
     "edges": "m01/blender_factor.py",
+    "motion": "",
     "drag": "",
     "quality": "",
     "pixels": "",
@@ -89,7 +92,12 @@ def run(args, log, env=None, monitor=None, timeout=180):
             while process.poll() is None:
                 if time.monotonic() > limit:
                     raise TimeoutError(f"{log.stem} exceeded {timeout}s")
-                if monitor:
+                if monitor and MAC:
+                    rss = sp.run(["ps", "-o", "rss=", "-p", str(process.pid)],
+                                 capture_output=True, text=True).stdout.strip()
+                    if rss.isdigit():
+                        stats["peak_rss_mb"] = max(stats.get("peak_rss_mb", 0), int(rss)//1024)
+                elif monitor:
                     mem = Memory()
                     if ct.windll.psapi.GetProcessMemoryInfo(
                         ct.c_void_p(process._handle), ct.byref(mem), ct.sizeof(mem)
@@ -112,6 +120,22 @@ def run(args, log, env=None, monitor=None, timeout=180):
 
 
 def build(args, work, out):
+    if MAC:
+        import tomllib
+        import zipfile
+        from catalog import MAC_RUNTIME, asset_name
+
+        root = work / BACKEND / "cfprobe"
+        root.mkdir(parents=True)
+        run([sys.executable, "-B", ROOT / "tools/package_macos.py"], out / "metal-build.log")
+        version = tomllib.loads((ROOT / "blender_manifest.toml").read_text())["version"]
+        with zipfile.ZipFile(ROOT / "dist" / asset_name(version, "macos-arm64")) as archive:
+            if set(archive.namelist()) != MAC_RUNTIME:
+                raise ValueError("Unexpected macOS runtime files")
+            archive.extractall(root)
+        lib = root / LIBRARY
+        return {BACKEND: {"bytes": lib.stat().st_size, "sha256": digest(lib),
+                          "files": {n: digest(root / n) for n in sorted(MAC_RUNTIME)}}}
     rust = args.rust / "bin/rustc.exe"
     tool = args.msvc
     root = work / BACKEND / "cfprobe"
@@ -202,7 +226,7 @@ def blender_case(args, work, out, env, monitor, key, case):
     data = json.loads(dst.read_text("utf8"))
     if data.get("error") or not data.get("ok"):
         raise RuntimeError(" ".join(data.get("error", "No success flag").strip().splitlines()[-3:]))
-    if data["dll"] != digest(addon / "cf310.dll") or data["splash"]:
+    if data["dll"] != digest(addon / LIBRARY) or data["splash"]:
         raise RuntimeError("Unexpected DLL or splash")
     if not dst.with_suffix(".png").is_file():
         raise RuntimeError(data.get("capture_error", "Missing screenshot"))
@@ -236,22 +260,24 @@ def main():
     parser.add_argument(
         "--blender",
         type=Path,
-        default=Path("C:/Program Files/Blender Foundation/Blender 5.3/blender.exe"),
+        default=Path("/Applications/Blender.app/Contents/MacOS/Blender" if MAC else
+                     "C:/Program Files/Blender Foundation/Blender 5.3/blender.exe"),
     )
     parser.add_argument(
-        "--msvc", type=Path, required=True, help="Portable bin, lib and sysroot directory"
+        "--msvc", type=Path, required=not MAC, help="Portable bin, lib and sysroot directory"
     )
-    parser.add_argument("--rust", type=Path, required=True, help="Rust toolchain directory")
+    parser.add_argument("--rust", type=Path, required=not MAC, help="Rust toolchain directory")
     parser.add_argument("--out", type=Path, default=ROOT / "dist/regression")
     parser.add_argument("--timeout", type=int, default=180)
     parser.add_argument("--cases", nargs="+", choices=list(CASES), default=list(CASES))
     args = parser.parse_args()
     if len(set(args.cases)) != len(args.cases) or args.timeout <= 0:
         parser.error("Cases must be unique and timeout positive")
-    if sys.platform != "win32" or not __debug__:
-        parser.error("Use Windows x64 Python with assertions enabled")
-    args.rust = args.rust.resolve()
-    args.msvc = args.msvc.resolve()
+    if sys.platform not in ("win32", "darwin") or not __debug__:
+        parser.error("Use Windows x64 or Apple Silicon Python with assertions enabled")
+    if not MAC:
+        args.rust = args.rust.resolve()
+        args.msvc = args.msvc.resolve()
     args.scene = args.scene.resolve(strict=True)
     args.out.mkdir(parents=True, exist_ok=True)
     out = Path(tempfile.mkdtemp(prefix=time.strftime("%Y%m%d-%H%M%S-"), dir=args.out.resolve()))
@@ -275,7 +301,7 @@ def execute(args, out):
         "core_sha256": digest(ROOT / "core.rs"),
         "backend": BACKEND,
         "skipped": [],
-        "git": sp.check_output(["git", "rev-parse", "HEAD"], cwd=ROOT, text=True).strip(),
+        "git": (ROOT / "revision.txt").read_text().strip() if MAC and (ROOT / "revision.txt").exists() else sp.check_output(["git", "rev-parse", "HEAD"], cwd=ROOT, text=True).strip(),
         "scene": digest(args.scene),
         "errors": {},
         "passed": [],
@@ -311,6 +337,7 @@ def execute(args, out):
             path.mkdir()
             env[k] = str(path)
         env["PYTHONNOUSERSITE"] = "1"
+        env["TMPDIR"] = env["TEMP"]
         state["builds"] = build(args, work, out)
         save(out / "progress.json", state)
         key = BACKEND
@@ -321,7 +348,7 @@ def execute(args, out):
                     sys.executable,
                     "-B",
                     "tests/m01/test_native.py",
-                    work / key / "cfprobe/cf310.dll",
+                    work / key / "cfprobe" / LIBRARY,
                     "--deferred",
                 ],
                 out / (key + "-native.log"),
@@ -351,7 +378,7 @@ def execute(args, out):
             out / "profile.log",
             env,
         )
-        monitor = (gpu_reader(),)
+        monitor = (None if MAC else gpu_reader(),)
         for case in args.cases:
             check(
                 BACKEND + "-" + case,
