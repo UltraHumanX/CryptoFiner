@@ -34,6 +34,41 @@ def compare_control(folder, case, builds, summary, lines):
     if rows[1]["delta"].keys() != rows[2]["delta"].keys():
         raise ValueError("Different frame sets")
     for key, row in zip(("gnu-repeat", "msvc-lto"), rows[1:]):
+        if case == "pixels" and "gradient_trace" in ref:
+            left, right = ref["gradient_trace"], row["gradient_trace"]
+            if (
+                len(left) != 4
+                or len(right) != 4
+                or any(len(t[field]) != 8 for t in left + right for field in ("replay", "controls"))
+            ):
+                raise ValueError("Incomplete gradient replay")
+            trace = {
+                "gnu_replay_vs_live": sum(
+                    x != y
+                    for t, g in zip(left, ref["gestures"])
+                    for x, y in zip(t["replay"], g["samples"])
+                ),
+                "viewer_changed": sum(t["viewer_changed"] for t in right),
+                "viewer_max": max(t["viewer_max"] for t in right),
+                "under_differences": sum(a["under"] != b["under"] for a, b in zip(left, right)),
+                "operation_differences": sum(
+                    a["operations"] != b["operations"] for a, b in zip(left, right)
+                ),
+            }
+            for field in ("controls", "replay"):
+                trace[field + "_differences"] = sum(
+                    x != y for a, b in zip(left, right) for x, y in zip(a[field], b[field])
+                )
+            summary.setdefault("gradient_trace", {})[key] = trace
+            lines.append(
+                f"{key} gradient vs GNU: {trace['viewer_changed']} Viewer pixels differ, "
+                f"{trace['controls_differences']}/32 controls differ, "
+                f"{trace['replay_differences']}/32 frames differ with shared Viewer"
+            )
+            if trace["replay_differences"] or trace["controls_differences"]:
+                summary["errors"][key + "-replay"] = (
+                    "Gradient controls or fixed-input replay differ"
+                )
         for export in [False, True] if case == "uv" else [False]:
             label = key + "-" + ("export" if export else case)
             samples = [v for k, v in row["delta"].items() if k.startswith("export-") == export]
@@ -92,7 +127,7 @@ def summarize(folder):
     if "bench" in state["passed"]:
         try:
             bench = load(folder / "bench.json")
-            if len(bench["ms"]) != 9 or set(bench["digests"]) != set(bench["ms"]):
+            if len(bench["ms"]) not in (9, 11) or set(bench["digests"]) != set(bench["ms"]):
                 raise ValueError("Incomplete native checks")
             times = {
                 k: [statistics.median(row[n]) for n in names] for k, row in bench["ms"].items()

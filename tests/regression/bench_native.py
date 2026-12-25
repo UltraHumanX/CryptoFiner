@@ -89,6 +89,10 @@ def same():
 
 
 args = (p(ids), p(mask), N, W, p(keys), p(ptrs), p(box), 9)
+noise = rng.integers(0, 10, N, np.uint32)
+empty = np.zeros(N, f)
+noisy_args = (p(noise), p(mask), *args[2:])
+empty_args = (p(noise), p(empty), *args[2:])
 tests = [
     ("undo", quantinit, lambda l: l.undo(p(byte), p(dst), 4 * N), [dst]),
     ("quant8", quantinit, lambda l: l.quant(p(rgba), p(dst), 4 * N, 8), [dst]),
@@ -104,6 +108,8 @@ tests = [
     ("roi_bounds", clear, lambda l: l.roi(*args, 0, 0), [box]),
     ("roi_fill", roiinit, lambda l: l.roi(*args, 0, 1), [planes]),
     ("scatter", clear, lambda l: l.scatter(*args), [planes, box]),
+    ("scatter_noise", clear, lambda l: l.scatter(*noisy_args), [planes, box]),
+    ("scatter_empty", clear, lambda l: l.scatter(*empty_args), [planes, box]),
 ]
 result = {"ms": {}, "cpu_ui": {}, "digests": {}}
 for label, init, call, arrays in tests:

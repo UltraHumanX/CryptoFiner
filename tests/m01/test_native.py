@@ -77,6 +77,39 @@ pointers[1] = pointers[0]
 lib.scatter(*args)
 assert not planes.any()
 
+
+def scatter_reference():
+    # Duplicate keys use the last plane. Runs cross rows and have holes on both edges.
+    rng = np.random.default_rng(841)
+    keys = np.array([7, 3, 7, 0xFFFFFFFF], np.uint32)
+    for w in (1, 7, 31, 64, 257):
+        n = w * 13
+        ids = rng.choice(np.array([0, 3, 7, 8, 0xFFFFFFFF], np.uint32), n)
+        ids[w-1:4*w] = 7
+        cov = rng.random(n, dtype=np.float32)
+        cov[::5] = np.resize(np.array([0, -1, np.inf, -np.inf, np.nan], np.float32), len(cov[::5]))
+        cov[w-1] = 0
+        planes = rng.random((len(keys), n), dtype=np.float32)
+        boxes = np.tile(np.array([13, 0, w, 0], np.uintp), (len(keys), 1))
+        pointers = np.array([ptr(p) for p in planes], np.uintp)
+        expected, bounds = planes.copy(), boxes.copy()
+        slots = {key: i for i, key in enumerate(keys)}
+        for _ in range(2):
+            for pos, (key, value) in enumerate(zip(ids, cov)):
+                if key not in slots or not np.isfinite(value) or value <= 0:
+                    continue
+                i = slots[key]
+                expected[i, pos] += value
+                y, x = divmod(pos, w)
+                a, b, l, r = bounds[i]
+                bounds[i] = min(a, y), max(b, y+1), min(l, x), max(r, x+1)
+            lib.scatter(ptr(ids), ptr(cov), n, w, ptr(keys), ptr(pointers), ptr(boxes), len(keys))
+            assert planes.tobytes() == expected.tobytes()
+            assert boxes.tobytes() == bounds.tobytes()
+
+
+scatter_reference()
+
 raw = np.ones((2,4),np.float32)
 raw[:,:3] = np.finfo(np.float32).max
 display = np.ones_like(raw)

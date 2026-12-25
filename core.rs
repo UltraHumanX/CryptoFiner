@@ -120,7 +120,7 @@ pub unsafe extern "C" fn owner(p: *const f32, b: *mut f32, q: *mut u8, n: usize,
     .unwrap_or(())
 }
 use std::collections::HashMap;
-// Each rank is traversed once. Keep the last lookup for long solid spans.
+// Group equal IDs within a row. Only covered pixels extend the half-open box.
 #[no_mangle]
 pub unsafe extern "C" fn scatter(
     ids: *const u32,
@@ -161,24 +161,42 @@ pub unsafe extern "C" fn scatter(
             .collect();
         let out = read(planes, k);
         let bounds = write(boxes, k);
-        let mut last = 0;
-        let mut slot = None;
-        for (p, (&id, &v)) in read(ids, n).iter().zip(read(cov, n)).enumerate() {
-            if v <= 0. || !v.is_finite() || id == 0 {
-                continue;
-            }
-            if id != last {
-                last = id;
-                slot = index.get(&id).copied()
-            }
-            if let Some(i) = slot {
-                *out[i].add(p) += v;
+        let rows = read(ids, n)
+            .chunks_exact(width)
+            .zip(read(cov, n).chunks_exact(width));
+        for (y, (row, coverage)) in rows.enumerate() {
+            let start = y * width;
+            let mut x = 0;
+            while x < width {
+                let v = coverage[x];
+                if v <= 0. || !v.is_finite() || row[x] == 0 {
+                    x += 1;
+                    continue;
+                }
+                let id = row[x];
+                let left = x;
+                x += 1;
+                while x < width && row[x] == id {
+                    x += 1;
+                }
+                let Some(&i) = index.get(&id) else {
+                    continue;
+                };
+                let dst = out[i].add(start);
+                *dst.add(left) += v;
+                let mut end = left + 1;
+                for (j, &v) in coverage[left + 1..x].iter().enumerate() {
+                    if v > 0. && v.is_finite() {
+                        let col = left + 1 + j;
+                        *dst.add(col) += v;
+                        end = col + 1;
+                    }
+                }
                 let b = &mut bounds[i];
-                let (y, x) = (p / width, p % width);
                 b[0] = b[0].min(y);
                 b[1] = b[1].max(y + 1);
-                b[2] = b[2].min(x);
-                b[3] = b[3].max(x + 1);
+                b[2] = b[2].min(left);
+                b[3] = b[3].max(end);
             }
         }
     })

@@ -68,6 +68,49 @@ f.result.update(
 )
 
 
+def replay_gradient(d, state, cache, index, sample):
+    """Redraw in a separate framebuffer with the first GNU Viewer's exact pixels."""
+    import gpu
+
+    def read(tex):
+        return np.array(tex.read(), dtype=np.float32, copy=True).reshape(tex.height, tex.width, 4)
+
+    traces = f.result.setdefault("gradient_trace", [])
+    trace = traces[index] if sample else {"controls": [], "replay": []}
+    path = scene.parent / f"viewer-{index}.npy"
+    if sample == 0:
+        traces.append(trace)
+        base = read(state["base_tex"])
+        if os.environ["CF_VARIANT"] == "gnu":
+            np.save(path, base)
+        reference = np.load(path, allow_pickle=False)
+        assert base.shape == reference.shape
+        trace["viewer_changed"] = int(np.count_nonzero(np.any(base != reference, axis=2)))
+        trace["viewer_max"] = float(np.max(np.abs(base - reference)))
+        trace["under"] = hashlib.sha256(read(state["under_tex"])).hexdigest()
+        trace["operations"] = hashlib.sha256(read(state["operations_tex"])).hexdigest()
+    else:
+        reference = np.load(path, allow_pickle=False)
+    trace["controls"].append(
+        hashlib.sha256(
+            repr(
+                (state["current"], state["origin"], state["ramp"], state["original_ramp"])
+            ).encode()
+        ).hexdigest()
+    )
+    clone = state.copy()
+    for field in ("shown", "calibrated", "correction_tex", "raw_previous_tex"):
+        clone.pop(field, None)
+    clone["base_tex"] = d._texture(reference)
+    tex = state["output"]
+    clone["output"] = gpu.types.GPUTexture((tex.width, tex.height), format="RGBA32F")
+    clone["fb"] = gpu.types.GPUFrameBuffer(color_slots=(clone["output"],))
+    d._render(clone, cache, warm=True)
+    pixels = read(clone["output"])
+    assert np.isfinite(pixels).all()
+    trace["replay"].append(hashlib.sha256(pixels).hexdigest())
+
+
 def stress():
     bpy, sc, st, p, ctx, g = f.bpy, f.scene, f.settings, f.p, f.ctx, f.g
     ui = p.ui
@@ -157,8 +200,31 @@ def stress():
             calls.append((now() - t) * 1000)
             if i == 120:
                 phase[0] = "readback"
+            if i >= 120:
+                # The draw callback owns the GPU context. Leave the live state untouched.
+                original_draw = d.draw
+                replayed = []
+
+                def probe(state, cache, *args, **kwargs):
+                    import gpu
+
+                    result = original_draw(state, cache, *args, **kwargs)
+                    if state is ui.drag_preview and not replayed:
+                        try:
+                            replay_gradient(d, state, cache, len(results), i - 120)
+                            replayed.append(True)
+                        except Exception as exc:
+                            replayed.append(repr(exc))
+                        finally:
+                            gpu.state.blend_set("ALPHA")
+                    return result
+
+                d.draw = probe
             f.area.tag_redraw()
             yield 0.007 if i < 120 else 0.06
+            if i >= 120:
+                d.draw = original_draw
+                assert replayed == [True], replayed
             if d.draws != before and i < 120:
                 ticks.append((now() - last) * 1000)
                 last = now()
