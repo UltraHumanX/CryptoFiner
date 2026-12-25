@@ -125,6 +125,34 @@ class PassStatus(unittest.TestCase):
             setattr(obj, attr, old)
         self.assertIs(current(self.scene), session)
 
+    def test_decoded_passes_survive_render_result_buffer_eviction(self):
+        self.settings.light_pass = True
+        self.settings.items = [NS(name="card")]
+        self.env["bpy"].context = self.context
+        self.env["_can_read"] = lambda scene: True
+        self.image.has_data = False
+        origin = self.env["_pass_source"](self.scene)
+        session = NS(origin=origin, layer=self.settings.layer, names=("card",), view_layer="Beauty")
+        self.env["lighting"] = session
+        current = self.env["lighting_for"]
+        self.assertIsNone(current(self.scene))
+        self.env["_pass_data"] = (origin, {"Beauty.Diffuse Color"})
+        self.assertIs(current(self.scene), session)
+        self.env["lighting"] = None
+        self.env["_retained_lighting"] = session
+        self.assertIs(current(self.scene), session)
+        self.scene.frame_current += 1
+        self.assertIsNone(current(self.scene))
+        self.scene.frame_current -= 1
+        self.image.render_slots.active_index += 1
+        self.assertIsNone(current(self.scene))
+        self.image.render_slots.active_index -= 1
+        self.image.session_uid += 1
+        self.assertIsNone(current(self.scene))
+        self.image.session_uid -= 1
+        self.env["_can_read"] = lambda scene: False
+        self.assertIsNone(current(self.scene))
+
     def test_transmission_flags_are_separate_and_toggles_preserve_valid_data(self):
         configure = self.env["configure_lighting"]
         base = self.env["_LIGHT_FLAGS"]

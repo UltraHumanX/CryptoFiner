@@ -126,7 +126,26 @@ class CCB_Gradient(bpy.types.PropertyGroup):
     fade: FloatProperty(default=0.0, min=0.0, max=100.0)  # in old files only, becomes alpha_b on opening
 
 
+def _selection_update(self, context):
+    if not muted:
+        grade.request(self.id_data, ("light",))
+
+
+class CCB_SelectionColor(bpy.types.PropertyGroup):
+    source_color: FloatVectorProperty(name="Diffuse Color", size=3, min=0.)
+    replacement: FloatVectorProperty(name="Replace Color", subtype="COLOR_GAMMA", size=3,
+                                     min=0., max=1., update=_selection_update)
+    strength: FloatProperty(name="Amount", default=100., min=0., max=100., update=_selection_update)
+    tolerance: FloatProperty(name="Tolerance", default=11., min=0., max=100., update=_selection_update)
+    softness: FloatProperty(name="Feather", default=10., min=0., max=100., update=_selection_update)
+    hue_shift: FloatProperty(name="Hue", min=-180., max=180., update=_selection_update)
+    chroma: FloatProperty(name="Saturation", min=-100., max=100., update=_selection_update)
+    lightness: FloatProperty(name="Lightness", min=-100., max=100., update=_selection_update)
+
+
 class CCB_Mask(bpy.types.PropertyGroup):
+    selections: CollectionProperty(type=CCB_SelectionColor)
+    selection_index: IntProperty(default=0, min=0, max=7)
     level_black: FloatProperty(name="Black Point", min=0.0, max=100.0, update=_grade_update)
     level_white: FloatProperty(name="White Point", default=100.0, min=0.0, max=100.0, update=_grade_update)
     level_middle: FloatProperty(name="Midtones", default=1.0, min=0.1, max=5.0, update=_grade_update,
@@ -335,7 +354,7 @@ class CCB_Settings(bpy.types.PropertyGroup):
                            description="Value for $author, defaults to the OS user")
 
 
-classes = (CCB_Stop, CCB_Gradient, CCB_Mask, CCB_Rule, CCB_Settings)
+classes = (CCB_Stop, CCB_Gradient, CCB_SelectionColor, CCB_Mask, CCB_Rule, CCB_Settings)
 
 
 def register():

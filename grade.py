@@ -744,12 +744,13 @@ _LIGHT = PREFIX + "Light Pass "
 def light_edits(settings):
     if not getattr(settings, "light_pass", False) or settings.compare:
         return ()
+    from . import selection_colors
     edits = []
     transmission = None
     for i, item in enumerate(settings.items):
-        if not item.enabled or not item.light_enabled:
+        if not item.enabled:
             continue
-        for key in LIGHT_PASSES:
+        for key in LIGHT_PASSES if item.light_enabled else ():
             gain = getattr(item, "light_" + key) / 100.
             tint = tuple(getattr(item, "light_color_" + key))
             if gain != 1. or tint != (1., 1., 1.):
@@ -761,7 +762,79 @@ def light_edits(settings):
                     if not transmission:
                         continue
                 edits.append((i, key, tuple(gain * _linear(v) - 1. for v in tint)))
+        payload = selection_colors.edit(item)
+        if payload:
+            edits.append((i, "selection", payload))
     return tuple(edits)
+
+
+def _selection_inputs(nodes, label, payload):
+    direct, indirect, rules = payload
+    _put(nodes[label + "direct"].inputs[1], direct)
+    _put(nodes[label + "indirect"].inputs[1], indirect)
+    for j, (source, target, tolerance, soft, amount) in enumerate(rules):
+        prefix = label + str(j) + " "
+        _put(nodes[prefix + "distance"].inputs[1], tuple(math.sqrt(c) for c in source))
+        _put(nodes[prefix + "range"].inputs[0], tolerance + soft)
+        _put(nodes[prefix + "falloff"].inputs[1], soft)
+        _put(nodes[prefix + "amount"].inputs[1], amount)
+        peak = max(.001, *source)
+        _put(nodes[prefix + "delta"].inputs[0], tuple((b - a) / peak for a, b in zip(source, target)))
+
+
+def _selection_term(render, terms, label, count, make, connect):
+    """Match the original albedo for every rule. Only the delta accumulates."""
+    def op(name, operation, *inputs, scalar=False):
+        node = make(name, "ShaderNodeMath" if scalar else "ShaderNodeVectorMath", operation)
+        for socket, value in zip(node.inputs, inputs):
+            if isinstance(value, tuple):
+                _put(socket, value)
+            else:
+                connect(value, socket)
+        return node
+
+    if "selection" not in terms:
+        prefix = _LIGHT + "selection "
+        color = render.outputs[LIGHT_PASSES["diffuse_direct"][1]]
+        positive = op(prefix + "positive", "MAXIMUM", color, (0.,) * 3).outputs[0]
+        root = op(prefix + "root", "POWER", positive, (.5,) * 3).outputs[0]
+        negative = op(prefix + "negative", "MULTIPLY", color, (-1.,) * 3).outputs[0]
+        split = make(prefix + "channels", "ShaderNodeSeparateXYZ")
+        connect(positive, split.inputs[0])
+        x, y, z = split.outputs
+        xy = op(prefix + "xy", "MAXIMUM", x, y, scalar=True).outputs[0]
+        peak = op(prefix + "peak", "MAXIMUM", xy, z, scalar=True).outputs[0]
+        terms["selection"] = root, negative, peak
+    root, negative, peak = terms["selection"]
+    previous = None
+    for j in range(count):
+        prefix = label + str(j) + " "
+        distance = op(prefix + "distance", "DISTANCE", root).outputs["Value"]
+        span = op(prefix + "range", "SUBTRACT", scalar=True)
+        connect(distance, span.inputs[1])
+        falloff = op(prefix + "falloff", "DIVIDE", span.outputs[0], scalar=True)
+        if not falloff.use_clamp:
+            falloff.use_clamp = True
+        amount = op(prefix + "amount", "MULTIPLY", falloff.outputs[0], scalar=True)
+        delta = op(prefix + "delta", "SCALE")
+        connect(peak, delta.inputs["Scale"])
+        bounded = op(prefix + "bound", "MAXIMUM", negative, delta.outputs[0])
+        mix = make(prefix + "mix", "ShaderNodeMix")
+        if mix.data_type != "VECTOR":
+            mix.data_type = "VECTOR"
+        connect(amount.outputs[0], mix.inputs[0])
+        if previous is not None:
+            connect(previous, mix.inputs[4])
+        else:
+            _put(mix.inputs[4], (0.,) * 3)
+        connect(bounded.outputs[0], mix.inputs[5])
+        previous = mix.outputs[1]
+    light = []
+    for kind in ("direct", "indirect"):
+        radiance = render.outputs[LIGHT_PASSES["diffuse_" + kind][0]]
+        light.append(op(label + kind, "MULTIPLY", radiance).outputs[0])
+    total = op(label + "sum", "ADD", *light)
+    return op(label + "weight", "MULTIPLY", previous, total.outputs[0]).outputs[0]
 
 
 def _sync_lighting(tree, nodes, render, settings):
@@ -776,12 +849,18 @@ def _sync_lighting(tree, nodes, render, settings):
         from . import ops
         if ops.lighting_for(scene) is None or any(
                 name and (name not in render.outputs or not render.outputs[name].enabled)
-                for _, key, _ in edits for name in LIGHT_PASSES[key]):
+                for _, key, _ in edits
+                for part in (("diffuse_direct", "diffuse_indirect") if key == "selection" else (key,))
+                for name in LIGHT_PASSES[part]):
             edits = ()
-    topology = repr([(i, key) for i, key, _ in edits]) if edits else ""
+    topology = repr([(i, key, len(delta[2])) if key == "selection" else (i, key)
+                     for i, key, delta in edits]) if edits else ""
     if old == topology:
         for i, key, delta in edits:
-            _put(nodes[_LIGHT + f"{i} {key} weight"].inputs[1], delta)
+            if key == "selection":
+                _selection_inputs(nodes, _LIGHT + f"{i} {key} ", delta)
+            else:
+                _put(nodes[_LIGHT + f"{i} {key} weight"].inputs[1], delta)
         return
     frame = nodes[FRAME]
     # Keep unaffected per-mask blocks when a pass enters or leaves the sum.
@@ -791,14 +870,19 @@ def _sync_lighting(tree, nodes, render, settings):
     spare = {name: node for name, node in nodes.items()
              if name.startswith(_LIGHT) and node.parent == frame}
 
-    def vector(name, operation):
+    def make(name, kind, operation=None):
         node = spare.pop(name, None)
         if node is None:
-            node = tree.nodes.new("ShaderNodeVectorMath")
+            node = tree.nodes.new(kind)
             node.name = name
             node.parent = frame
-            node.operation = operation
+            if operation:
+                node.operation = operation
+            nodes[name] = node
         return node
+
+    def vector(name, operation):
+        return make(name, "ShaderNodeVectorMath", operation)
 
     # Socket.links walks the entire compositor. Each destination is visited
     # once, so a single snapshot suffices even as new sockets are added.
@@ -812,7 +896,10 @@ def _sync_lighting(tree, nodes, render, settings):
     terms = {}
     for i, key, delta in edits:
         label = _LIGHT + f"{i} {key} "
-        if key not in terms:
+        if key == "selection":
+            weighted = _selection_term(render, terms, label, len(delta[2]), make, connect)
+            _selection_inputs(nodes, label, delta)
+        elif key not in terms:
             name, tint = LIGHT_PASSES[key]
             term = render.outputs[name]
             if tint:
@@ -821,13 +908,15 @@ def _sync_lighting(tree, nodes, render, settings):
                 connect(render.outputs[tint], product.inputs[1])
                 term = product.outputs[0]
             terms[key] = term
+        if key != "selection":
+            weight = vector(label + "weight", "MULTIPLY")
+            connect(terms[key], weight.inputs[0])
+            if tuple(weight.inputs[1].default_value) != delta:
+                weight.inputs[1].default_value = delta
+            weighted = weight.outputs[0]
         # The Cryptomatte coverage is already divided by Combined alpha.
-        weight = vector(label + "weight", "MULTIPLY")
-        connect(terms[key], weight.inputs[0])
-        if tuple(weight.inputs[1].default_value) != delta:
-            weight.inputs[1].default_value = delta
         scaled = vector(label + "scale", "SCALE")
-        connect(weight.outputs[0], scaled.inputs[0])
+        connect(weighted, scaled.inputs[0])
         connect(nodes[PREFIX + f"Factor {i}"].outputs[0], scaled.inputs["Scale"])
         add = spare.pop(label + "add", None)
         if add is None:

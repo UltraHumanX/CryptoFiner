@@ -1,44 +1,104 @@
 """Cycles light deltas in Blender's draw context, before the display transform."""
 
 from collections import OrderedDict
+import math
 import weakref
 
 import gpu
 from gpu_extras.batch import batch_for_shader
 
+from .selection_colors import LIMIT as _MAX_RULES
+
 
 _INPUT_BYTES = 256 << 20
 _TARGET_BYTES = 288 << 20
+SELECTION_PLANES = ("Diffuse Color", "Diffuse Direct", "Diffuse Indirect")
 
 
-def _program(cache):
-    if "light_program" not in cache:
+def _program(cache, selection=False):
+    key = "selection_program" if selection else "light_program"
+    if key not in cache:
         info = gpu.types.GPUShaderCreateInfo()
         info.vertex_in(0, "VEC2", "pos")
         info.fragment_out(0, "VEC4", "frag")
         info.sampler(0, "FLOAT_2D", "previousImage")
-        info.sampler(1, "FLOAT_2D", "contributionMap")
         info.sampler(2, "FLOAT_2D", "coverageMap")
         info.push_constant("IVEC2", "cropOrigin")
-        info.push_constant("VEC3", "gainDelta")
+        if selection:
+            info.sampler(1, "FLOAT_2D", "albedoMap")
+            info.sampler(3, "FLOAT_2D", "directMap")
+            info.sampler(4, "FLOAT_2D", "indirectMap")
+            info.push_constant("VEC3", "directGain")
+            info.push_constant("VEC3", "indirectGain")
+            info.push_constant("INT", "ruleCount")
+            info.typedef_source("struct SelectionRules { vec4 data[%d]; };" % (3*_MAX_RULES))
+            info.uniform_buf(0, "SelectionRules", "rules")
+            contribution = """
+                float peak(vec3 c){ return max(c.r,max(c.g,c.b)); }
+                vec3 contribution(ivec2 p){
+                    vec3 a=texelFetch(albedoMap,p,0).rgb;
+                    vec3 root=sqrt(max(a,vec3(0.)));
+                    float scale=max(peak(a),0.);
+                    vec3 delta=vec3(0.);
+                    for(int i=0;i<ruleCount;i++){
+                        vec4 center=rules.data[3*i];
+                        vec4 shift=rules.data[3*i+1];
+                        float amount=rules.data[3*i+2].x;
+                        float d=distance(root,center.rgb);
+                        float w=clamp((center.w-d)/shift.w,0.,1.)*amount;
+                        delta=mix(delta,max(-a,shift.rgb*scale),w);
+                    }
+                    return delta*(texelFetch(directMap,p,0).rgb*directGain
+                                 +texelFetch(indirectMap,p,0).rgb*indirectGain);
+                }"""
+        else:
+            info.sampler(1, "FLOAT_2D", "contributionMap")
+            info.push_constant("VEC3", "gainDelta")
+            contribution = """
+                vec3 contribution(ivec2 p){
+                    return texelFetch(contributionMap,p,0).rgb*gainDelta;
+                }"""
         info.vertex_source("void main(){ gl_Position=vec4(pos*2.-1.,0.,1.); }")
-        info.fragment_source("""
+        info.fragment_source(contribution + """
             void main(){
                 ivec2 pixel=ivec2(gl_FragCoord.xy);
                 frag=texelFetch(previousImage,pixel,0);
                 ivec2 p=pixel-cropOrigin;
                 if(any(lessThan(p,ivec2(0))) || any(greaterThanEqual(p,textureSize(coverageMap,0)))) return;
                 float coverage=texelFetch(coverageMap,p,0).r;
-                if(coverage>0.){
-                    vec3 weighted=texelFetch(contributionMap,p,0).rgb*gainDelta;
-                    frag.rgb+=weighted*coverage;
-                }
+                if(coverage>0.) frag.rgb+=contribution(p)*coverage;
             }""")
         shader = gpu.shader.create_from_info(info)
         quad = batch_for_shader(shader, "TRIS", {"pos": ((0, 0), (1, 0), (1, 1),
                                                         (0, 0), (1, 1), (0, 1))})
-        cache["light_program"] = shader, quad
-    return cache["light_program"]
+        cache[key] = shader, quad
+    return cache[key]
+
+
+def _bind_selection(cache, shader, inputs, box, payload):
+    direct, indirect, rules = payload
+    if len(rules) > _MAX_RULES:
+        raise ValueError("Too many selection rules")
+    # Three std140 vec4s per rule, independent of render and mask dimensions.
+    values = []
+    for source, target, tolerance, softness, amount in rules:
+        peak = max(.001, *source)
+        values.extend(math.sqrt(c) for c in source)
+        values.append(tolerance + softness)
+        values.extend((b-a)/peak for a, b in zip(source, target))
+        values.extend((softness, amount, 0., 0., 0.))
+    values.extend([0.] * (12*_MAX_RULES-len(values)))
+    data = gpu.types.Buffer("FLOAT", len(values), values)
+    if "selection_buffer" in cache:
+        cache["selection_buffer"].update(data)
+    else:
+        cache["selection_buffer"] = gpu.types.GPUUniformBuf(data)
+    shader.uniform_block("rules", cache["selection_buffer"])
+    shader.uniform_int("ruleCount", len(rules))
+    shader.uniform_float("directGain", direct)
+    shader.uniform_float("indirectGain", indirect)
+    for sampler, name in zip(("albedoMap", "directMap", "indirectMap"), SELECTION_PLANES):
+        shader.uniform_sampler(sampler, inputs[name, box][1])
 
 
 def _resources(state, cache, session):
@@ -82,7 +142,8 @@ def _inputs(pool, session, requests):
     for index, key, box in requests:
         x0, y0, x1, y1 = box
         pixels = (x1-x0)*(y1-y0)
-        sizes[key, box] = 16*pixels
+        for plane in SELECTION_PLANES if key == "selection" else (key,):
+            sizes[plane, box] = 16*pixels
         sizes[index, box] = 4*pixels
     if sum(sizes.values()) > _INPUT_BYTES:
         raise MemoryError("Light preview input budget exceeded")
@@ -102,7 +163,8 @@ def _inputs(pool, session, requests):
         from .drag_preview import _texture
         identity, (x0, y0, x1, y1) = tag
         if isinstance(identity, str):
-            texture = _texture(session.mixer.contribution(identity, (slice(y0, y1), slice(x0, x1))))
+            pack = session.mixer.diffuse if identity in SELECTION_PLANES else session.mixer.contribution
+            texture = _texture(pack(identity, (slice(y0, y1), slice(x0, x1))))
         else:
             mask, (ys, xs) = session.masks[identity]
             bottom = session.mixer.base.shape[0] - ys.stop
@@ -129,7 +191,7 @@ def warm(state, cache, session, index, key):
     box = _crop(state, session, index)
     if box is None:
         return
-    _program(cache)
+    _program(cache, key in SELECTION_PLANES or key == "selection")
     _targets(work, 1)
     _inputs(pool, session, [(index, key, box)])
 
@@ -160,7 +222,6 @@ def mix(state, cache, session, edits):
     if start == len(visible):
         return source
     inputs = _inputs(pool, session, [(i, k, box) for i, k, _, box in visible[start:]])
-    shader, quad = _program(cache)
     x, y = work["origin"]
     viewport = gpu.state.viewport_get()
     work["edits"] = work["visible"] = ()
@@ -168,15 +229,19 @@ def mix(state, cache, session, edits):
         gpu.state.blend_set("NONE")
         for n in range(start, len(visible)):
             index, key, delta, box = visible[n]
+            shader, quad = _program(cache, key == "selection")
             target, fb = targets[n % 2]
             with fb.bind():
                 gpu.state.viewport_set(0, 0, base.width, base.height)
                 shader.bind()
                 shader.uniform_sampler("previousImage", source)
-                shader.uniform_sampler("contributionMap", inputs[key, box][1])
                 shader.uniform_sampler("coverageMap", inputs[index, box][1])
                 shader.uniform_int("cropOrigin", (box[0]-x, box[1]-y))
-                shader.uniform_float("gainDelta", delta)
+                if key == "selection":
+                    _bind_selection(cache, shader, inputs, box, delta)
+                else:
+                    shader.uniform_sampler("contributionMap", inputs[key, box][1])
+                    shader.uniform_float("gainDelta", delta)
                 quad.draw(shader)
             source = target
     finally:

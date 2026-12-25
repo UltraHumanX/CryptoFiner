@@ -4,6 +4,7 @@ import json
 from pathlib import Path
 import sys
 import tempfile
+from types import SimpleNamespace
 from unittest.mock import patch
 
 import bpy
@@ -110,9 +111,71 @@ def check_light_splice():
         assert tree.nodes[label + "add"].get("kept")
         assert weight.inputs[0].links[0].from_node == tree.nodes[label + "color"]
         assert grade._mix_sockets(tree.nodes[label + "add"])[0].links[0].from_socket == grade._source(tree, render)
+        rule = SimpleNamespace(source_color=tuple(colors[0]), replacement=(.9, .8, .2),
+                               tolerance=5, softness=10, strength=100,
+                               hue_shift=0, chroma=0, lightness=0)
+        obj = SimpleNamespace(enabled=True, light_enabled=False, selections=[rule])
+        masks = SimpleNamespace(light_pass=True, compare=False, items=[obj, obj])
+        both = grade.light_edits(masks)
+        assert [(i, key) for i, key, _ in both] == [(0, "selection"), (1, "selection")]
+        masks.compare = True
+        assert not grade.light_edits(masks)
+        with patch.dict(grade.LIGHT_PASSES, diffuse_indirect=("Image", "Image")):
+            apply(*both, second)
+            root = tree.nodes[grade._LIGHT + "selection root"]
+            root["shared"] = True
+            apply(both[1], second)
+            assert tree.nodes[grade._LIGHT + "selection root"].get("shared")
+            assert tree.nodes[label + "add"].get("kept")
+            assert grade._LIGHT + "0 selection add" not in tree.nodes
         apply()
         assert not any(n.name.startswith(grade._LIGHT) for n in tree.nodes)
         assert tree.nodes[grade.PREFIX + "Straight"].inputs[0].links[0].from_socket == grade._source(tree, render)
+
+
+def check_selection_colors(tmp, base):
+    # Substitute the known emission patches for all three diffuse inputs.
+    # A half-strength second rule must blend from the first rule's delta.
+    tree = grade.tree_of(scene)
+    render, _ = grade._base_nodes(tree)
+    label = grade._LIGHT + "0 selection "
+    direct, indirect = (.5, .25, 1.), (.25, .75, .5)
+    a = colors[0]
+    source = (.36, .20, .15)
+    first = (source, (.18, .38, .06), .05, .1, .8)
+    second = (tuple(a), (.5, .1, .3), .05, .1, .5)
+
+    def apply(*rules):
+        edits = ((0, "selection", (direct, indirect, rules)),) if rules else ()
+        with patch.object(grade, "light_edits", return_value=edits):
+            grade._sync_lighting(tree, {n.name: n for n in tree.nodes}, render, settings)
+
+    with patch.object(addon.ops, "lighting_for", return_value=object()), \
+            patch.dict(grade.LIGHT_PASSES, diffuse_direct=("Image", "Image"),
+                       diffuse_indirect=("Image", "Image")):
+        apply(first)
+        tree.nodes[label + "0 mix"]["kept"] = True
+        apply(first, second)
+        assert tree.nodes[label + "0 mix"].get("kept")
+        expected = colors.copy()
+        # sqrt(.36)-sqrt(.25) = .1, halfway through the feather.
+        delta1 = (np.array(first[1]) - source) * (.25 / .36) * .4
+        expected[0] += .5 * (delta1 + second[1] - a) * a * np.add(direct, indirect)
+        measured = pixels(tmp, "selection")
+        np.testing.assert_allclose(centers(measured), expected, atol=4e-5)
+        np.testing.assert_array_equal(measured[:, :, 3], base[:, :, 3])
+        writes = grade._writes
+        apply(first, second)
+        assert grade._writes == writes
+        apply(first, (*second[:-1], 0.))
+        assert grade._writes == writes + 1
+        expected[0] = a + delta1 * a * np.add(direct, indirect)
+        np.testing.assert_allclose(centers(pixels(tmp, "selection_update")), expected, atol=4e-5)
+        apply(first)
+        assert label + "1 mix" not in tree.nodes
+        apply()
+        assert not any(n.name.startswith(grade._LIGHT) for n in tree.nodes)
+        np.testing.assert_array_equal(pixels(tmp, "selection_reset"), base)
 
 
 check_light_splice()
@@ -120,6 +183,7 @@ with tempfile.TemporaryDirectory() as tmp:
     base = pixels(tmp, 'base')
     np.testing.assert_allclose(centers(base), colors, atol=3e-5)
     print('BASE', centers(base), flush=True)
+    check_selection_colors(tmp, base)
     # Append two batches to an empty and then populated stack. Compare each
     # incremental graph to a complete rebuild without losing the user nodes.
     for owner in (settings, item):

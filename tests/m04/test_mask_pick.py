@@ -17,7 +17,7 @@ class MaskPick(unittest.TestCase):
         self.env = dict(np=np, math=math, preview_masks={}, mask_map_version=0,
                         _source_key=lambda scene: scene.name, _can_read=lambda scene: True)
         for file, names in (("ops.py", {"_owner_map", "_store_mask_map", "owners_of"}),
-                            ("panel.py", {"_mask_at", "_mask_texture", "_select_mask", "_wheel_active",
+                            ("panel.py", {"_mask_at", "_mask_texture", "_select_mask", "_wheel_active", "_close_selection_wheel",
                                           "_retire_sheet", "_clear_sheet_hits"})):
             tree = ast.parse((ROOT / file).read_text(encoding="utf-8"))
             tree.body = [node for node in tree.body
@@ -43,7 +43,11 @@ class MaskPick(unittest.TestCase):
         self.assertEqual(ui.advanced_position, (123, 350))
         self.assertEqual([it.light_glossy_direct for it in items], [120., 400.])
         ui.advanced = None
+        ui.sheet = (("colorwheel", "selection_color", "CryptoObject", "card"),)
+        ui.selection_mask = ("selection", "CryptoObject", "card", 0, (1., 0., 0.))
         select(settings, 1, resume=True)
+        self.assertIsNone(ui.sheet)
+        self.assertIsNone(ui.selection_mask)
         self.assertIsNone(ui.advanced)
 
     def test_texture_keeps_adjacent_ids_above_float_precision(self):

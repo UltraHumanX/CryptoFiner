@@ -186,6 +186,17 @@ def _validate(values, look):
             if not isinstance(value, list):
                 raise ValueError("Expected a list of layers")
             gradients.extend(value)
+        elif not look and key == "selection_index":
+            _validate_field(owner, key, value)
+        elif not look and key == "selections":
+            from . import selection_colors
+            if not isinstance(value, list) or len(value) > selection_colors.LIMIT:
+                raise ValueError("Invalid selection colors")
+            for rule in value:
+                if not isinstance(rule, dict) or set(rule) != set(selection_colors.FIELDS):
+                    raise ValueError("Incomplete selection color")
+                for field, part in rule.items():
+                    _validate_field(props.CCB_SelectionColor, field, part)
         elif key in ("grad1", "grad2") or (not look and key == "ramp"):
             gradients.append(value)
         elif key in (LOOK_VALUES if look else ops.MASK_VALUES) or key in (

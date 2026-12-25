@@ -45,6 +45,8 @@ def observe_manual(view):
     preview = f.p.drag_preview
     active = None
     last = clock()
+    last_source = None
+    next_check = last
 
     def measure(module, name):
         original = getattr(module, name)
@@ -80,8 +82,19 @@ def observe_manual(view):
         active = None
 
     def tick():
-        nonlocal last
+        nonlocal last, last_source, next_check
         now = clock()
+        if now >= next_check:
+            next_check = now + .2
+            scene = bpy.context.scene
+            image = bpy.data.images.get("Render Result")
+            source = (f.ops._pass_source(scene), bool(image and image.has_data),
+                      None if f.ops.lighting_for(scene) else f.ops.lighting_unavailable(scene))
+            if last_source != source:
+                last_source = source
+                with f.output.with_suffix(".source.jsonl").open("a", encoding="utf8") as file:
+                    file.write(json.dumps(dict(time=now, source=source[0], buffer=source[1],
+                                               issue=source[2], control=str(view.press)))+"\n")
         gap = round(1000*(now-last), 2)
         last = now
         if active and view.press and ("release" in active or active["control"] != str(view.press)):
@@ -103,11 +116,179 @@ def observe_manual(view):
     bpy.app.timers.register(tick, first_interval=.008)
 
 
+def selection_check(session, index):
+    p, ui, scene, settings = f.p, f.p.ui, f.scene, f.settings
+    available = [i for i, palette in enumerate(session.mixer.palettes) if palette
+                 and settings.items[i].enabled and any(session.influence[i].get(k)
+                 for k in ("diffuse_direct", "diffuse_indirect"))]
+    assert available, "No diffuse swatches"
+    chosen = max(available, key=lambda i: settings.items[i].pixels*len(session.mixer.palettes[i]))
+    item = settings.items[chosen]
+    target = settings.layer, item.name
+    report = f.result["selection"] = dict(target=item.name, colors=len(session.mixer.palettes[chosen]))
+    p._select_mask(settings, chosen)
+    ui.open["mask_tune"] = False
+    ui.scroll = 0.
+    f.area.tag_redraw()
+    yield .45
+    f.click(("section", "mask_selection"))
+    yield .55
+    base = viewer()
+    source = session.mixer.palettes[chosen][0]
+    f.click(("selection_pick", *target))
+    yield .15
+    assert ui.pick and "sample" in ui.pick
+    mask, (ys, xs) = session.masks[chosen]
+    x0,y0,x1,y1=p._frame_on_screen(f.ctx)
+    h,w=session.mixer.base.shape[:2]
+    sample = None
+    for row,col in np.argwhere(mask[::15,::15]>.99):
+        x=round(x0+(xs.start+col*15+.5)*(x1-x0)/w)
+        y=round(y1-(ys.start+row*15+.5)*(y1-y0)/h)
+        if p._in_panel(x,y) or not (0<x<f.region.width and 0<y<f.region.height):continue
+        point=p._pick_pixel(f.ctx,x,y)
+        if point is None:continue
+        sample=session.mixer.sample(session.masks[chosen],*point)
+        if sample:break
+    assert sample
+    ui.pick["at"]=(x,y)
+    f.area.tag_redraw()
+    yield .2
+    f.g.invoke(None,f.ctx,f.event(x,y))
+    f.g.exit(None,f.ctx,False)
+    yield .55
+    assert tuple(item.selections[0].source_color)==sample and not f.grade.light_edits(settings)
+    f.click(("selection_remove", *target, 0, sample))
+    yield from settle()
+    report["pick_exact"] = True
+    f.click(("selection_swatch", *target, source))
+    yield .75
+    assert len(item.selections) == 1 and not f.grade.light_edits(settings)
+    assert np.array_equal(base, viewer())
+    path = (*target, 0, source)
+    f.click(("selection_show", *path))
+    yield .25
+    assert "selection_mask_shader" in p._gpu
+    assert np.array_equal(base, viewer()), "Mask leaked into the Viewer"
+    f.click(("selection_show", *path))
+    yield .2
+    f.click(("selection_color", *path))
+    yield .45
+    assert p._wheel_active(ui)
+    p._wheel_write(settings, ui.sheet[3], (.08, .9, .53))
+    yield from settle()
+    f.click(("dismiss",))
+    yield .5
+    assert f.grade.light_edits(settings)[-1][1] == "selection"
+    recolored = viewer()
+    mask, (ys, xs) = session.masks[chosen]
+    outside = np.ones(session.mixer.base.shape[:2], dtype=bool)
+    outside[ys, xs] = mask == 0
+    outside = outside[::-1].reshape(-1)
+    assert np.array_equal(base[:,3], recolored[:,3])
+    assert np.array_equal(base[outside], recolored[outside])
+    report["changed"] = int(np.count_nonzero(np.any(recolored!=base, axis=1)))
+    assert report["changed"] > 0
+    bpy.ops.screen.screenshot(filepath=str(f.output.with_suffix(".selection.png")))
+    preview = p.drag_preview
+    q = f.hit(("slider", "selection", *path, "hue_shift"))
+    generation = f.grade._compositing["started"]
+    before = preview.draws
+    f.g.invoke(None, f.ctx, f.event(*q))
+    state = ui.drag_preview
+    assert state and state.get("adjustment") == "light"
+    yield from f.glide(q, 45, 0, 60)
+    report["draws"] = preview.draws-before
+    assert report["draws"] >= 20
+    assert f.grade._compositing["started"] == generation
+    assert state["light_uploaded"] == f.grade.light_edits(settings)
+    # Fetch the last preview only outside the timed interval in a draw context.
+    captured, raw = [], []
+    def capture():
+        if not captured:
+            captured.append(np.array(state["output"].read(), dtype=np.float32, copy=True).reshape(-1,4))
+            raw.append(np.array(state["under_tex"].read(), dtype=np.float32, copy=True))
+    editor = bpy.types.SpaceImageEditor
+    handle = editor.draw_handler_add(capture, (), "WINDOW", "POST_PIXEL")
+    try:
+        f.area.tag_redraw()
+        yield .2
+    finally:
+        editor.draw_handler_remove(handle, "WINDOW")
+    assert captured
+    last = time.perf_counter()
+    f.g.exit(None, f.ctx, False)
+    release = [1000*(time.perf_counter()-last)]
+    deadline = last+.65
+    while time.perf_counter()<deadline:
+        yield .008
+        now = time.perf_counter()
+        release.append(1000*(now-last))
+        last = now
+    report["release_ms"] = round(release[0],2)
+    report["after_max_ms"] = round(max(release),2)
+    yield from settle()
+    shifted = viewer()
+    difference = np.abs(shifted-captured[0])
+    report["preview"] = dict(max_abs=float(difference.max()), mean=float(difference.mean()),
+                             over_8bit=int(np.count_nonzero(difference.max(axis=1)>1/255)))
+    assert np.isfinite(difference).all() and np.any(captured[0] != base)
+    report["precision"] = scene.render.compositor_precision
+    report["device"] = scene.render.compositor_device
+    # Compare against a separate float64 calculation before display conversion.
+    # Avoid loading full-frame copies of every radiance pass at once.
+    direct, indirect, (rule,) = state["light_uploaded"][-1][2]
+    source_rgb, dest, tol, feather, strength = rule
+    original = session.mixer.base
+    live = raw[0].reshape(original.shape)
+    np.testing.assert_array_equal(live[..., 3], original[..., 3])
+    np.testing.assert_array_equal(live.reshape(-1,4)[outside], original.reshape(-1,4)[outside])
+    report["raw_max"] = 0.
+    for row in range(0,len(mask),64):
+        end = min(row+64,len(mask))
+        window = slice(h-ys.start-end,h-ys.start-row),xs
+        a = session.mixer.diffuse("Diffuse Color",window)[...,:3].astype(np.float64)
+        distance = np.linalg.norm(np.sqrt(np.maximum(a,0.))-np.sqrt(source_rgb),axis=-1)
+        weight = np.clip((tol+feather-distance)/feather,0.,1.)*strength*mask[row:end][::-1]
+        peak = np.maximum(0.,a.max(axis=-1,keepdims=True))/max(.001,*source_rgb)
+        shift = np.maximum(-a,(np.array(dest)-source_rgb)*peak)
+        light = (session.mixer.diffuse("Diffuse Direct",window)[...,:3]*direct+
+                 session.mixer.diffuse("Diffuse Indirect",window)[...,:3]*indirect)
+        expected = original[window][...,:3]+weight[...,None]*shift*light
+        measured = live[window][...,:3]
+        report["raw_max"] = max(report["raw_max"],float(np.max(np.abs(expected-measured))))
+        np.testing.assert_allclose(measured,expected,rtol=3e-6,atol=2e-6)
+    del raw, live, captured, difference
+    assert np.any(shifted != recolored) and np.array_equal(base[outside], shifted[outside])
+    assert np.array_equal(base[:,3], shifted[:,3])
+    assert not any(it.selections for it in settings.items if it.name!=item.name)
+    # Exercise Blender's Render Result cache loss on the private scene only.
+    image=bpy.data.images["Render Result"]
+    image.buffers_free()
+    f.area.tag_redraw()
+    yield .4
+    report["buffer_resident"] = image.has_data
+    assert f.ops.lighting_for(scene) is session
+    f.hit(("slider", "light", *target, "light_diffuse_direct"))
+    f.hit(("slider", "selection", *path, "hue_shift"))
+    f.click(("selection_remove", *path))
+    yield from settle()
+    assert not item.selections and np.array_equal(base, viewer())
+    report["reset_exact"] = True
+    ui.open["mask_selection"] = False
+    ui.scroll = 0.
+    p._select_mask(settings, index)
+    f.area.tag_redraw()
+    yield .6
+
+
 def exercise():
     p, ui, scene, settings = f.p, f.p.ui, f.scene, f.settings
     interactive = os.environ.get("CF_TEST_INTERACTIVE") == "1"
     scene.render.engine = "CYCLES"
-    scene.cycles.samples = 512 if interactive else (32 if stress else 2)
+    scene.cycles.samples = 512
+    if os.environ.get("CF_SELECTION_PRECISION") == "FULL":
+        scene.render.compositor_precision = "FULL"
     scene.cycles.use_adaptive_sampling = False
     scene.cycles.use_denoising = False
     layer = f.ctx.view_layer
@@ -129,7 +310,7 @@ def exercise():
     bpy.ops.image.view_all(fit_view=True)
     ui.folded = False
     if interactive:
-        ui.open.update(mask_tune=False, mask_levels=True)
+        ui.open.update(mask_tune=False, mask_selection=True, mask_levels=False)
     f.area.tag_redraw()
     yield .45
     if ui.tab != "mask":
@@ -174,6 +355,7 @@ def exercise():
         yield None
         return
 
+    yield from selection_check(session, index)
     base = viewer()
     chosen = max(keys, key=lambda k: influence[item.name][k])
     prop = "light_" + chosen

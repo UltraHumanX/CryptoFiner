@@ -1974,7 +1974,7 @@ def warmup(context,ui,cache,*,global_only=False,blend_path=None):
             targets.append(_object_warm_target(settings))
         targets.extend((preferred,_object_warm_target(settings),_layer_warm_target(settings),
                         _global_layer_warm_target(settings)))
-    if getattr(ui,"advanced",None) and "global" in _ready:
+    if "global" in _ready and (getattr(ui,"advanced",None) or ui.tab=='mask'):
         entry,full=_ready["global"]
         if entry==_ready_key(scene,*global_target) and _warm_lighting(scene,ui,cache,full):
             return True
@@ -2202,18 +2202,30 @@ def _bind_glow(shader,state,cache,values):
 
 def _warm_lighting(scene,ui,cache,state):
     """Prepare at most one source plane on an idle frame, prioritising hover."""
-    session=ops.lighting_for(scene)
-    if not session or ui.advanced[0]!=session.layer or ui.advanced[1] not in session.names:return
-    from . import light_preview
-    index=session.names.index(ui.advanced[1])
     hover=ui.hover or ()
+    target=getattr(ui,"advanced",None)
+    selection=(ui.tab=='mask' and ui.open.get('mask_selection') or
+               hover and (hover[0] in {'selection_swatch','selection_color','selection_pick'}
+                          or hover[1:2]==('selection',)))
+    if selection:
+        settings=scene.crypto_color
+        if not 0<=settings.index<len(settings.items):return
+        target=(settings.layer,settings.items[settings.index].name)
+    if not target:return
+    session=ops.lighting_for(scene)
+    if not session or target[0]!=session.layer or target[1] not in session.names:return
+    from . import light_preview
+    index=session.names.index(target[1])
     preferred=(hover[-1].removeprefix('light_') if hover and hover[0] in {'slider','light_color'}
                and isinstance(hover[-1],str) else None)
     if state.get('light_target')!=(state['version'],index):
         state['light_target']=(state['version'],index)
         state['light_warmed']=set()
-    keys=[key for key in grade.LIGHT_PASSES if session.influence[index].get(key,0.)>0.]
-    keys.sort(key=lambda key:(key!=preferred,-session.influence[index][key]))
+    keys=[]
+    if target==getattr(ui,"advanced",None):
+        keys=[key for key in grade.LIGHT_PASSES if session.influence[index].get(key,0.)>0.]
+        keys.sort(key=lambda key:(key!=preferred,-session.influence[index][key]))
+    if selection:keys[:0]=light_preview.SELECTION_PLANES
     state.setdefault('light_base_tex',state['under_tex'])
     for key in keys:
         if key in state['light_warmed']:continue

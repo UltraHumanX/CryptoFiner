@@ -233,6 +233,19 @@ def summarize(folder):
                                  f"p95 {motion['p95_ms']:.2f} ms, worst {motion['worst_ms']:.2f} ms")
                 lines.append(f"Advanced Edit on {data.get('target')}, changed {data.get('changed')} pixels, "
                              f"max outside mask {data.get('outside_max')}")
+                selection = data.get("selection")
+                if selection:
+                    summary["advanced"]["selection"] = selection
+                    lines.append(f"Selection Colors on {selection.get('target')}, "
+                                 f"{selection.get('colors')} colors, {selection.get('draws')} draws, "
+                                 f"after release {selection.get('after_max_ms')} ms, "
+                                 f"raw max {selection.get('raw_max')}")
+                    difference = selection.get("preview", {}).get("over_8bit")
+                    if difference:
+                        warnings.append(f"Selection preview differs from commit by more than 1/255 "
+                                        f"on {difference} pixels")
+                    if selection.get("after_max_ms", 0) > 100:
+                        warnings.append("Selection release exceeded 100 ms")
             if case == "shadow":
                 if not data.get("shadow_catcher"):
                     errors[key + "-shadow"] = "Missing Shadow Catcher evidence"

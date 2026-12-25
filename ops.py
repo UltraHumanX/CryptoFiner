@@ -454,9 +454,10 @@ def pass_status(context):
     if source_layer != layer:
         return "UNKNOWN", "Editor uses " + source_layer.name
     image = bpy.data.images.get("Render Result")
-    if _render_failed or image is None or not image.has_data:
-        return "UNKNOWN", "Configured · No render data"
     source = _pass_source(scene)
+    if (_render_failed or image is None or
+            (not image.has_data and (_pass_data is None or _pass_data[0] != source))):
+        return "UNKNOWN", "Configured · No render data"
     if _render_config is not None:
         origin, configured = _render_config
         if origin != source:
@@ -771,7 +772,12 @@ def stack_values(owner):
 
 
 def _mask_values(item):
+    from . import selection_colors
     values = _values(item, MASK_VALUES)
+    values["selections"] = [dict(_values(rule, selection_colors.FIELDS[2:]),
+                                 source_color=tuple(rule.source_color), replacement=tuple(rule.replacement))
+                            for rule in item.selections]
+    values["selection_index"] = item.selection_index
     values.update(stack_values(item))
     for name in ("ramp", "grad1", "grad2"):
         values[name] = gradient_values(getattr(item, name))
@@ -812,7 +818,15 @@ def _set_gradient(gradient, values):
 
 
 def _set_mask_values(item, values):
+    from . import selection_colors
     for key, value in values.items():
+        if key == "selections":
+            item.selections.clear()
+            for data in value[:selection_colors.LIMIT]:
+                rule = item.selections.add()
+                for field in selection_colors.FIELDS:
+                    setattr(rule, field, data[field])
+            continue
         if key == "layers":
             item.layers.clear()
             for data in value:
@@ -1030,14 +1044,48 @@ def configure_lighting(context):
 
 def lighting_for(scene):
     """Return only the current render's session, including after undo/slot changes."""
-    return _matching_lighting(scene, lighting)
+    global lighting
+    current = _matching_lighting(scene, lighting or _retained_lighting)
+    if current is not None and lighting is None:
+        # RNA undo can re-enable passes without firing configure_lighting.
+        # The draw pass also consumes this validated pointer.
+        lighting = current
+    return current
+
+
+def lighting_unavailable(scene):
+    """Report which source changed without trying to read an EXR from draw."""
+    session = lighting or _retained_lighting
+    if rendering() or reading:
+        return "Reading render passes…"
+    if _render_failed:
+        return "Render cancelled. Render again."
+    if session is not None:
+        origin = session.origin
+        source = _pass_source(scene)
+        if origin[:2] == source[:2]:
+            if origin[2] != source[2]:
+                return f"Return to rendered frame {origin[2]}"
+            if origin[4] != source[4] and origin[4] is not None:
+                return f"Return to render slot {origin[4]+1}"
+            if origin[3] != source[3]:
+                return "Render Result changed. Render again."
+            if session.layer != scene.crypto_color.layer:
+                return f"Select {session.layer} masks"
+            if session.view_layer != grade.view_layer(scene, bpy.context.view_layer).name:
+                return "Switch to " + session.view_layer
+    return "Render again with Light Passes enabled"
 
 
 def _matching_lighting(scene, session):
     if (session is None or not _wants_lighting(scene) or not _can_read(scene)
             or (_render_config is not None and _render_config[0] != session.origin)
             or session.layer != scene.crypto_color.layer or session.origin != _pass_source(scene)
-            or not bpy.data.images["Render Result"].has_data
+            # Blender can evict the Render Result display buffer between
+            # gestures. The verified EXR planes survive for this exact source.
+            or session.origin[3] is None
+            or ((_pass_data is None or _pass_data[0] != session.origin)
+                and not bpy.data.images["Render Result"].has_data)
             or session.view_layer != grade.view_layer(scene, bpy.context.view_layer).name
             or len(session.names) != len(scene.crypto_color.items)
             or any(item.name != name for item, name in zip(scene.crypto_color.items, session.names))):
@@ -1062,6 +1110,7 @@ def _decode_render(args, origin, with_lighting, passes, check=lambda: None):
     shadow = snapshot.passes.get("Shadow Catcher")
     del snapshot
     weights = []
+    palettes = []
     for mask in masks:
         check()
         factor = gradient_mask.factor(mask["mask"], mask["window"], combined[..., 3], 0.)
@@ -1069,6 +1118,8 @@ def _decode_render(args, origin, with_lighting, passes, check=lambda: None):
             raise ValueError("Invalid light pass coverage")
         factor[0].setflags(write=False)
         weights.append(factor)
+        palettes.append(mixer.palette(factor))
+    mixer.palettes = tuple(palettes)
     names = tuple(mask["name"] for mask in masks)
     influence = mixer.influence(weights, check=check)
     return decoded, LightingSession(origin, args[1], args[-1], mixer, names, weights, influence,

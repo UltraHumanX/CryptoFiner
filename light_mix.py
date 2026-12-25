@@ -39,6 +39,11 @@ class Mixer:
             self.base[..., c] = plane[::-1]
         self.base.setflags(write=False)
         self._rows = max(1, _TILE_PIXELS // shape[1])
+        # Selection needs the original illumination even in channels where
+        # albedo was zero. Keep views of the decoded planes, never divide by RGB.
+        self._diffuse = {name: snapshot.passes[name] for name in
+                         ("Diffuse Color", "Diffuse Direct", "Diffuse Indirect")}
+        self.palettes = ()
         self._planes = {}
         self.active = set()
         for key, (name, color) in _SOURCES.items():
@@ -57,6 +62,27 @@ class Mixer:
                         self.active.add(key)
                         self._planes[key, c] = (plane[::-1], None if tint is None else tint[::-1])
                         break
+
+    def palette(self, mask):
+        from . import selection_colors
+        return selection_colors.palette(self._diffuse["Diffuse Color"], mask)
+
+    def diffuse(self, name, window):
+        """Unmultiplied bottom-up float crop for a selection shader."""
+        result = np.zeros_like(self.base[window], order="C")
+        for c, plane in enumerate(self._diffuse[name]):
+            result[..., c] = plane[::-1][window]
+        return result
+
+    def sample(self, mask, x, y):
+        """Read a single original albedo texel in bottom-up Viewer coordinates."""
+        weight, (ys, xs) = mask
+        row = self.base.shape[0] - 1 - y
+        if not (ys.start <= row < ys.stop and xs.start <= x < xs.stop
+                and weight[row-ys.start, x-xs.start] >= .5):
+            return None
+        rgb = tuple(max(0., float(plane[row, x])) for plane in self._diffuse["Diffuse Color"])
+        return rgb if max(rgb) > .001 else None
 
     def contribution(self, key, window):
         """Pack one bottom-up scene-linear crop for an immutable RGBA32F upload.

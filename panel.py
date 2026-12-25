@@ -30,7 +30,7 @@ from .foundations import (
 from bpy.app.handlers import persistent
 from gpu_extras.batch import batch_for_shader
 
-from . import grade, ops, props, drag_preview
+from . import grade, ops, props, drag_preview, selection_colors
 from .ops import PASS_PROPS
 
 
@@ -212,7 +212,7 @@ class State:
     image_move = None
     tab = "picture"  # or "mask"
     open = {"light": True, "tones": False, "color": False, "levels": False, "gradients": False, "effects": False,
-            "settings": False,"legacy":False, "mask_tune": True, "mask_levels": False, "mask_gradients": False}
+            "settings": False,"legacy":False, "mask_tune": True, "mask_levels": False, "mask_selection": False, "mask_gradients": False}
     wipe_zone = None
     wipe = None  # where the line of Before / After is, 0 to 1 across the frame; None when it is off
     wipe_pixels = None  # the picture without corrections, bottom row first
@@ -990,6 +990,12 @@ def _find(x, y):
 def _owner(settings, path):
     """Hits keep a path, not the property group: the collection may be rebuilt."""
     owner = settings
+    if path[0]=="selection":
+        if settings.layer!=path[1] or not 0<=settings.index<len(settings.items):return None
+        item=settings.items[settings.index]
+        if item.name!=path[2] or not 0<=path[3]<len(item.selections):return None
+        rule=item.selections[path[3]]
+        return rule if tuple(rule.source_color)==path[4] else None
     if path[0]=="light":
         return settings.items.get(path[2]) if settings.layer == path[1] else None
     if path[0]=="bg":
@@ -2483,6 +2489,167 @@ def _gradients(c, settings, key, base):
                 _gradient(c,settings,base,"grad%d"%n,n)
 
 
+_SELECTION_SLIDERS = (
+    ("hue_shift","Hue",-180.,180.,"%+.1f°"),
+    ("chroma","Saturation",-100.,100.,"%+.1f"),
+    ("lightness","Lightness",-100.,100.,"%+.1f"),
+    ("tolerance","Tolerance",0.,100.,"%.1f"),
+    ("softness","Feather",0.,100.,"%.1f"),
+    ("strength","Amount",0.,100.,"%.1f%%"),
+)
+
+
+def _selection_palette(item, colors):
+    # Keep the original palette order while replacing a color. Manual samples
+    # and saved colors from an earlier render always have a reachable swatch.
+    saved = [tuple(rule.source_color) for rule in item.selections]
+    extra = [rgb for rgb in saved if rgb not in colors]
+    chosen = set(saved)
+    budget = selection_colors.LIMIT-len(saved)
+    result = []
+    for rgb in colors:
+        if rgb not in chosen:
+            if budget <= 0:continue
+            budget -= 1
+        result.append(rgb)
+    return result+extra
+
+
+def _selection_controls(c,settings):
+    index=settings.index
+    item=settings.items[index]
+    target=(settings.layer,item.name)
+    for _ in _section(c,"mask_selection","Selection Colors",reset=bool(len(item.selections))):
+        u=c.u
+        session=ops.lighting_for(settings.id_data)
+        if session is None:
+            _gap(c,32)
+            message=("Render with Cycles Light Passes" if not settings.light_pass
+                     else ops.lighting_unavailable(settings.id_data))
+            c.text(c.x0,c.y+11*u,message,MUTED,design.TYPE_VALUE)
+            continue
+        colors=session.mixer.palettes[index]
+        diffuse=session.influence[index]
+        if not any(diffuse.get(k,0.)>0. for k in ("diffuse_direct","diffuse_indirect")):
+            _gap(c,32)
+            c.text(c.x0,c.y+11*u,"No diffuse light on this object",MUTED,design.TYPE_VALUE)
+            continue
+        swatches=_selection_palette(item,colors)
+        n=min(item.selection_index,len(item.selections)-1)
+        rule=item.selections[n] if n>=0 else None
+        source=tuple(rule.source_color) if rule else None
+        _gap(c,24)
+        if not c.dry:
+            step=(c.x1-c.x0-32*u)/selection_colors.LIMIT
+            for j,rgb in enumerate(swatches):
+                key=("selection_swatch",*target,rgb)
+                x=c.x0+j*step
+                cx=x+step*.5
+                radius=10*u
+                if source==rgb:
+                    c.shape(cx-14*u,c.y-2*u,28*u,28*u,PANEL,14*u,edge=TEXT,edge_w=1.5)
+                _elastic(c,key,cx-radius,c.y+2*u,2*radius,2*radius,(*selection_colors.display(rgb),1.),
+                         radius,edge=(*TEXT[:3],.65 if c.hovered(key) else .25),edge_w=1)
+                c.hit(key,x,c.y-4*u,step,32*u)
+            _pipette(c,c.x1,c.y,("selection_pick",*target))
+        if rule is None:
+            _gap(c,40)
+            c.text(c.x0,c.y+12*u,"Choose a swatch or sample the object",MUTED,design.TYPE_VALUE)
+            continue
+        path=("selection",*target,n,source)
+        _gap(c,46)
+        key=("selection_color",*target,n,source)
+        color=tuple(rule.replacement)
+        if not c.dry:
+            c.text(c.x0,c.y+10*u,"Replace Color",TEXT,design.TYPE_BODY)
+            w=134*u
+            x=c.x1-w
+            _elastic(c,key,x,c.y,w,32*u,_hover(c,key,PILL,ROW),16*u)
+            c.shape(x+9*u,c.y+6*u,20*u,20*u,(*color,1.),10*u,edge=EDGE,edge_w=1)
+            c.text(x+38*u,c.y+10*u,_hex(color),TEXT,design.TYPE_VALUE)
+            c.hit(key,x,c.y,w,32*u)
+        _gap(c,6)
+        for spec in _SELECTION_SLIDERS:_slider(c,path,spec)
+        _gap(c,design.BUTTON_HEIGHT+10)
+        half=(c.x1-c.x0-8*u)/2
+        showing=getattr(ui,"selection_mask",None)==path
+        _button(c,c.x0,half,c.y,"Hide Mask" if showing else "Show Mask",
+                ("selection_show",*path[1:]),showing)
+        _button(c,c.x0+half+8*u,half,c.y,"Remove",("selection_remove",*path[1:]))
+        _gap(c,15)
+
+
+def _close_selection_wheel():
+    if _wheel_active(ui) and ui.sheet[0][1:2]==("selection_color",):
+        _retire_sheet()
+
+
+def _commit_selection(scene):
+    ui.selection_mask=None
+    grade.request(scene,("light",))
+    _undo_step()
+    _redraw()
+
+
+def _select_source(item,source):
+    _close_selection_wheel()
+    ui.selection_mask=None
+    for i,rule in enumerate(item.selections):
+        if tuple(rule.source_color)==source:
+            item.selection_index=i
+            _redraw()
+            return
+    if len(item.selections)>=selection_colors.LIMIT:
+        _say("Remove a color to add another")
+        return
+    muted=props.muted
+    props.muted=True
+    try:
+        rule=item.selections.add()
+        rule.source_color=source
+        rule.replacement=selection_colors.display(rule.source_color)
+        item.selection_index=len(item.selections)-1
+    finally:
+        props.muted=muted
+    ui.reveal="mask_selection"
+    _undo_step()
+    _redraw()
+
+
+def _selection_action(context,settings,item,key):
+    kind=key[0]
+    scene=context.scene
+    session=ops.lighting_for(scene)
+    if session is None:return
+    if kind=="selection_swatch":
+        _select_source(item,key[3])
+        return
+    if kind=="selection_pick":
+        if ui.pick is not None:
+            _stop_pick()
+            return
+        _close_selection_wheel()
+        ui.selection_mask=None
+        for axis in ("pick_x","pick_y"):ui.anim.reset_track(axis)
+        ui.pick=dict(target=key,pixels=session.mixer.base,at=None,window=context.window,
+                     sample=(session.mixer,session.masks[settings.index]),premul=False)
+        context.window.cursor_modal_set("EYEDROPPER")
+        return
+    path=("selection",*key[1:])
+    if _owner(settings,path) is None:return
+    if kind=="selection_color":
+        ui.selection_mask=None
+        _wheel_open(settings,key,(path,"replacement"))
+    elif kind=="selection_show":
+        ui.selection_mask=None if getattr(ui,"selection_mask",None)==path else path
+        _redraw()
+    elif kind=="selection_remove":
+        _close_selection_wheel()
+        item.selections.remove(path[3])
+        item.selection_index=max(0,min(path[3],len(item.selections)-1))
+        _commit_selection(scene)
+
+
 def _mask_detail(c, settings):
     if not 0<=settings.index<len(settings.items):
         return
@@ -2501,6 +2668,7 @@ def _mask_detail(c, settings):
     path=("mask",index)
     _slider(c,path,("feather","Edge Feather",0.,12.,"%.1f px"))
     _gap(c,19)
+    _selection_controls(c,settings)
     _sliders(c,"mask_tune","Light & Color",path,LOCAL)
     _gap(c,10)
     # A curve belongs to the selected object even when other rows are marked.
@@ -3975,7 +4143,7 @@ def _move_uv(context,settings,key,x,y):
 def _begin_fill_control(context, settings, key):
     if not key:
         return
-    if len(key)>1 and key[1]=="light" and key[0] in {"slider","sv"}:
+    if len(key)>1 and key[1] in {"light","selection"} and key[0] in {"slider","sv","number"}:
         if ops.lighting_for(context.scene) is None:return
         try:
             drag_preview.begin(context,ui,None,("picture",),adjustment="light")
@@ -4030,7 +4198,7 @@ def _set_fill_value(settings,path,owner,prop,value):
                                   "color","color_a","color_b","image_x","image_y","image_scale",
                                   "image_rotation","scale","angle","offset"})
     preview = (state and state.get("control") and "released" not in state and
-               (state["path"]==path or path[0]=="light" and state.get("adjustment")=="light"))
+               (state["path"]==path or path[0] in {"light","selection"} and state.get("adjustment")=="light"))
     if not preview and not stack_control:
         setattr(owner,prop,value)
         return
@@ -4293,6 +4461,10 @@ def _pick_coords(context,x,y):
 def _pick_pixel(context,x,y):
     px,py=_pick_coords(context,x,y)
     pixels=ui.pick["pixels"]
+    if "sample" in ui.pick:
+        mixer,mask=ui.pick["sample"]
+        if mixer.sample(mask,px,py) is not None:return px,py
+        return None
     if 0<=px<pixels.shape[1] and 0<=py<pixels.shape[0] and pixels[py,px,3]>.5/65535:
         return px,py
 
@@ -4305,6 +4477,10 @@ def _picked(context,x,y):
 
 
 def _pick_rgb(pick,px,py):
+    if "sample" in pick:
+        mixer,mask=pick["sample"]
+        source=mixer.sample(mask,px,py)
+        return selection_colors.display(source) if source is not None else None
     pixel=pick["pixels"][py,px]
     if not pick["premul"]:return tuple(map(float,pixel[:3]))
     alpha=float(pixel[3])
@@ -4361,7 +4537,14 @@ def _loupe(c,px,py,x,y,step):
         rows=np.arange(py-4,py+5)
         cols=np.arange(px-4,px+5)
         h,w=pixels.shape[:2]
-        tile=pixels[np.ix_(rows.clip(0,h-1),cols.clip(0,w-1))]
+        if "sample" in pick:
+            tile=np.zeros((9,9,4),np.float32)
+            for iy,row in enumerate(rows):
+                for ix,col in enumerate(cols):
+                    rgb=_pick_rgb(pick,int(col),int(row))
+                    if rgb is not None:tile[iy,ix]=(*rgb,1.)
+        else:
+            tile=pixels[np.ix_(rows.clip(0,h-1),cols.clip(0,w-1))]
         if pick["premul"]:
             alpha=tile[:,:,3:]
             np.divide(tile[:,:,:3],alpha,out=tile[:,:,:3],where=alpha>0.)
@@ -4401,7 +4584,8 @@ def _draw_pick(c, context):
     c.shape(x,y,width,height,PANEL,height/2)
     _loupe(c,px,py,x+8*u,y+8*u,6.5*u)
     if rgb is None:
-        c.text(x+70*u,y+29*u,"Transparent" if inside else "Outside image",MUTED,design.TYPE_VALUE)
+        empty="Pick on this object" if "sample" in ui.pick else "Transparent"
+        c.text(x+70*u,y+29*u,empty if inside else "Outside image",MUTED,design.TYPE_VALUE)
         return
     values="RGB "+" ".join(str(round(float(ch)*255)) for ch in rgb)
     c.shape(x+70*u,y+35*u,17*u,17*u,(*rgb,1.),8.5*u)
@@ -4456,6 +4640,17 @@ def _take_pick(context, x, y):
     if rgb is None:
         return False
     target=ui.pick["target"]
+    if target[0]=="selection_pick":
+        settings=context.scene.crypto_color
+        session=ops.lighting_for(context.scene)
+        mixer,mask=ui.pick["sample"]
+        source=mixer.sample(mask,*_pick_coords(context,x,y))
+        _stop_pick()
+        if (session and session.mixer is mixer and source is not None
+                and 0<=settings.index<len(settings.items)
+                and target[1:]==(settings.layer,settings.items[settings.index].name)):
+            _select_source(settings.items[settings.index],source)
+        return True
     edit=ui.sheet[3]["target"] if target[0]=="colorwheel" and _wheel_active(ui) else target
     settings=context.scene.crypto_color
     if edit:
@@ -4552,6 +4747,8 @@ def _reset_mask(scene, item):
             state.image_move=state.edit=None
             state.stop="color_a"
             state.scroll=0
+        item.selections.clear()
+        item.selection_index=0
         item.property_unset("feather")
         for field in (*grade.LIGHT_FIELDS,"curves","level_black","level_white","level_middle"):
             item.property_unset(field)
@@ -4569,6 +4766,8 @@ def _select_mask(settings, index, resume=False):
     ui.image_move=None
     _close_inspector()
     chosen=settings.items[index]
+    ui.selection_mask=None
+    _close_selection_wheel()
     if ui.advanced and ui.advanced!=(settings.layer,chosen.name):
         # Both canvas picks and row clicks arrive here. Keep window position
         # and visibility, but never direct a colour edit to the previous mask.
@@ -4729,6 +4928,9 @@ def _dismiss_empty_tool(context,x,y):
 
 def _set_section_open(section,opened):
     ui.open[section]=opened
+    if section=="mask_selection" and not opened:
+        ui.selection_mask=None
+        _close_selection_wheel()
     _ease((ui.region,"reveal",section),float(opened))
     ui.reveal=section if opened else None
 
@@ -5085,7 +5287,7 @@ def _draw_advanced(c,settings,px,top):
     elif not settings.light_pass:
         message="Enable Light Passes before rendering."
     elif session is None or item.name not in session.names:
-        message="No matching passes. Check the render."
+        message=ops.lighting_unavailable(settings.id_data)
     else:
         influence=session.influence[session.names.index(item.name)]
         rows=[(k,label) for k,label in _LIGHT_LABELS if influence.get(k,0.)>0.]
@@ -5129,7 +5331,7 @@ def _draw_advanced(c,settings,px,top):
     if message:
         if setup:_switch(c,"Light Passes",("light_setup",),settings.light_pass)
         _gap(c,design.SLIDER_STEP)
-        c.text(c.x0,c.y+design.CONTROL_BASELINE*u,message,MUTED,design.TYPE_VALUE)
+        c.text(c.x0,c.y+design.CONTROL_BASELINE*u,c.fit(message,c.x1-c.x0,design.TYPE_VALUE),MUTED,design.TYPE_VALUE)
         return
     for k,label in rows:
         c.x0+=tint_step*u
@@ -6523,6 +6725,66 @@ def _draw_panel(context):
     gpu.state.blend_set("NONE")
 
 
+def _show_selection_mask(c,context,settings):
+    """Transient mask inspection. Never write the mask into a Viewer or export."""
+    path=getattr(ui,"selection_mask",None)
+    if not path or settings.compare:return
+    rule=_owner(settings,path)
+    session=ops.lighting_for(context.scene)
+    if (ui.tab!="mask" or rule is None or session is None or ui.folded
+            or context.space_data.image!=ops.viewer_image()):
+        ui.selection_mask=None
+        return
+    coverage,(ys,xs)=session.masks[settings.index]
+    h,w=session.mixer.base.shape[:2]
+    tag=(ops.mask_map_version,settings.index,path[2],id(session))
+    cached=_gpu.get("selection_coverage")
+    if cached is None or cached[0]!=tag:
+        window=slice(h-ys.stop,h-ys.start),xs
+        data=session.mixer.diffuse("Diffuse Color",window)
+        data[...,3]=coverage[::-1]
+        cached=_gpu["selection_coverage"]=(tag,drag_preview._texture(data))
+    if "selection_mask_shader" not in _gpu:
+        info=gpu.types.GPUShaderCreateInfo()
+        info.push_constant("VEC2","canvas")
+        info.push_constant("VEC4","rect")
+        info.push_constant("VEC4","windowRect")
+        info.push_constant("VEC3","swatch")
+        info.push_constant("VEC2","limits")
+        info.sampler(0,"FLOAT_2D","albedo")
+        info.vertex_in(0,"VEC2","pos")
+        info.fragment_out(0,"VEC4","frag")
+        info.vertex_source("""
+            void main(){gl_Position=vec4((rect.xy+pos*rect.zw)/canvas*2.-1.,0.,1.);}
+        """)
+        info.fragment_source("""
+            void main(){
+                vec2 uv=(gl_FragCoord.xy-rect.xy)/rect.zw;
+                vec2 p=uv*windowRect.xy-windowRect.zw;
+                float maskValue=0.;
+                if(all(greaterThanEqual(p,vec2(0.))) && all(lessThan(p,vec2(textureSize(albedo,0))))){
+                    vec4 a=texelFetch(albedo,ivec2(p),0);
+                    float d=distance(sqrt(max(a.rgb,vec3(0.))),sqrt(swatch));
+                    maskValue=a.a*clamp((limits.x+limits.y-d)/limits.y,0.,1.);
+                }
+                frag=vec4(vec3(maskValue),1.);
+            }
+        """)
+        shader=gpu.shader.create_from_info(info)
+        batch=batch_for_shader(shader,"TRIS",{"pos":((0,0),(1,0),(1,1),(0,0),(1,1),(0,1))})
+        _gpu["selection_mask_shader"]=shader,batch
+    shader,batch=_gpu["selection_mask_shader"]
+    x,y,x1,y1=_frame_on_screen(context)
+    shader.bind()
+    shader.uniform_float("canvas",(c.width,c.height))
+    shader.uniform_float("rect",(x,y,x1-x,y1-y))
+    shader.uniform_float("windowRect",(w,h,xs.start,h-ys.stop))
+    shader.uniform_float("swatch",tuple(rule.source_color))
+    shader.uniform_float("limits",selection_colors.bounds(rule))
+    shader.uniform_sampler("albedo",cached[1])
+    batch.draw(shader)
+
+
 def _canvas_overlays(c,context,settings):
     u=c.u
     drawn = None
@@ -6568,6 +6830,7 @@ def _canvas_overlays(c,context,settings):
             c.text(tx,33*u,label,TEXT,design.TYPE_CAPTION,center=True)
     else:
         _draw_mask(c, context, settings)
+    _show_selection_mask(c,context,settings)
     if _bg_editable(settings):
         ui.edit=("bg",)
     elif ui.edit==("bg",):
@@ -7091,6 +7354,10 @@ def _act(context, key):
     item = None
     if settings.index < len(settings.items):
         item = settings.items[settings.index]
+    if kind.startswith("selection_"):
+        if item is not None and key[1:3]==(settings.layer,item.name):
+            _selection_action(context,settings,item,key)
+        return
     if kind=="advanced":
         if item is not None and key[1:]==(settings.layer,item.name):
             if not ui.advanced:ui.anim.visibility("advanced",True,motion.INSPECTOR,restart=True)
@@ -7391,6 +7658,13 @@ def _act(context, key):
             for name in ("bg_buffer","bg_stamp","bg_front","bg_plan"):_gpu.pop(name,None)
             _undo_step()
             _redraw()
+            return
+        if section=="mask_selection":
+            if item is not None:
+                _close_selection_wheel()
+                item.selections.clear()
+                item.selection_index=0
+                _commit_selection(scene)
             return
         if section=="mask_levels":
             if item is not None:
@@ -7933,7 +8207,7 @@ class CCB_GT_panel(bpy.types.Gizmo):
             ui.press = None
             context.area.tag_redraw()
             return {"RUNNING_MODAL"}
-        if ui.pick is not None and (_find(x,y)[0] or ("",))[0] not in {"pipette","wheel_pick"}:
+        if ui.pick is not None and (_find(x,y)[0] or ("",))[0] not in {"pipette","wheel_pick","selection_pick"}:
             _stop_pick()
         if _wheel_active(ui) and ui.sheet[3]["options"] and _find(x,y)[0] not in {
                 ("fold",),("wheel_mode",),("wheel_type","RGB"),("wheel_type","HSV"),("wheel_type","HSL")}:
