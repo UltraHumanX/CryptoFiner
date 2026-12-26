@@ -232,19 +232,9 @@ def match_rules(settings, items=None):
             rule = pick_rule(settings, it, render_range, rule_range)
             if not rule:last_unmatched.add(it.name)
             if rule:
+                migrate_fill(it)
                 it.color = rule.target
-                if grade.is_on(settings.id_data):
-                    if it.layers and it.layers[0].tint_source:
-                        tint=it.layers[0]
-                        tint.paint="SOLID"
-                        tint.color_a=it.color
-                        tint.opacity=100
-                        tint.enabled=True
-                    else:
-                        it.fill=100
-                        migrate_fill(it)
-                else:
-                    it.fill = 100.0
+                it.fill = 100.0
                 changed += 1
     grade.sync(settings.id_data)
     return changed
@@ -747,7 +737,7 @@ MASK_VALUES = ("feather", "fill_type", "color", "enabled", "fill", "mix_mode", "
                "level_middle", "curves", *grade.LIGHT_FIELDS)
 
 
-GRADIENT_VALUES = ("tint_source","pos_a","pos_b","image_x","image_y","image_scale","image_rotation","paint", "label", "enabled", "color_a", "color_b", "alpha_a", "alpha_b", "kind", "mode", "opacity", "angle",
+GRADIENT_VALUES = ("pos_a","pos_b","image_x","image_y","image_scale","image_rotation","paint", "label", "enabled", "color_a", "color_b", "alpha_a", "alpha_b", "kind", "mode", "opacity", "angle",
                    "scale", "offset")
 
 
@@ -799,8 +789,18 @@ def _gradient_image(name, path):
     return None
 
 
+def _retire_tint(values):
+    """Old scene layers and preset dictionaries use the same stored keys."""
+    if "tint_source" not in values:
+        return
+    if values["tint_source"] and values.get("label") == "Material tint":
+        values["label"] = ""
+    del values["tint_source"]
+
+
 def _set_gradient(gradient, values):
     values = dict(values)
+    _retire_tint(values)
     name, path = values.pop("image_name", ""), values.pop("image_path", "")
     gradient.image = _gradient_image(name, path)
     values.setdefault("pos_a",0.0)
@@ -837,22 +837,14 @@ def _set_mask_values(item, values):
 
 
 def migrate_fill(item):
-    """Keep earlier material tints below display-space layers."""
-    if item.fill_type!="GRADIENT" and item.fill<=0:
+    """Move a legacy gradient into the stack without disturbing rule colors."""
+    if item.fill_type != "GRADIENT":
         return False
     with props.mute_updates():
         g=item.layers.add()
-        if item.fill_type=="GRADIENT":
-            _set_gradient(g,gradient_values(item.ramp))
-            g.paint="GRADIENT"
-            g.label="Gradient"
-        else:
-            g.paint="SOLID"
-            g.label="Material tint"
-            g.tint_source=True
-            g.mode="NORMAL" if item.mix_mode=="RAW" else "COLOR"
-            g.color_a=item.color
-            g.opacity=item.fill
+        _set_gradient(g,gradient_values(item.ramp))
+        g.paint="GRADIENT"
+        g.label="Gradient"
         g.enabled=True
         item.layers.move(len(item.layers)-1,0)
         if len(item.layers)>1:item.layer_index+=1
@@ -1657,7 +1649,6 @@ class CCB_OT_reset(bpy.types.Operator):
             for it in settings.items:
                 it.color = it.source
                 it.fill = 0.0
-                if it.layers and it.layers[0].tint_source:it.layers[0].enabled=False
         grade.sync(context.scene)
         if settings.live:
             _call(bpy.ops.crypto_color.update_photoshop, self)
@@ -1928,10 +1919,9 @@ def _prefix_signature(scene):
     for item in settings.items:
         if not item.enabled:
             continue
-        tint = grade._material_tint(item)
         raw = item.mix_mode == 'RAW'
-        amount = (tint.opacity*item.stack_opacity/100 if tint.enabled else 0.) if tint else (0. if item.fill_type == 'GRADIENT' else item.fill)
-        color = (amount,item.hue,item.saturation,tuple(tint.color_a if tint else item.color)) if raw and (amount or item.hue or item.saturation != 1) else ()
+        amount = 0.0 if item.fill_type == "GRADIENT" else item.fill
+        color = (amount,item.hue,item.saturation,tuple(item.color)) if raw and (amount or item.hue or item.saturation != 1) else ()
         values = (item.temperature,item.tint,item.exposure,item.contrast,item.highlights,item.shadows)
         tone=(item.level_black,item.level_white,item.level_middle,item.curves)
         if color or any(values) or tone!=(0.,100.,1.,""):
@@ -2103,13 +2093,20 @@ classes = (CCB_OT_enable_passes, CCB_OT_setup_aces,
            CCB_OT_reset, CCB_OT_rule_add, CCB_OT_rule_remove, CCB_OT_open_folder)
 
 
-def _move_fades():
-    "Legacy fade controls end opacity."
+def _migrate_saved_fills():
+    """Upgrade editable scene fills once on file load or add-on activation."""
     with props.mute_updates():
         for scene in bpy.data.scenes:
+            if not scene.is_editable:
+                continue
             settings = scene.crypto_color
             for owner in (settings, *settings.items, *settings.stash):
+                for layer in owner.layers:
+                    _retire_tint(layer)
+                if owner != settings and owner.is_property_set("ramp"):
+                    _retire_tint(owner.ramp)
                 for gradient in (owner.grad1, owner.grad2):
+                    _retire_tint(gradient)
                     if gradient.fade > 0.0:
                         gradient.alpha_b, gradient.fade = 100.0 - gradient.fade, 0.0
 
@@ -2199,7 +2196,7 @@ def _failed_masks(filepath, *_):
 def _on_load(*_):
     """A file saved with an active grade, opened without its UI, gets default 3D views."""
     _psd_builds.clear()
-    _move_fades()
+    _migrate_saved_fills()
     _temporary_render.clear()
     _reset_render()
     scene = bpy.context.scene
@@ -2229,13 +2226,13 @@ def register():
     bpy.app.handlers.save_pre.append(_save_masks)
     bpy.app.handlers.save_post.append(_saved_masks)
     bpy.app.handlers.save_post_fail.append(_failed_masks)
-    bpy.app.timers.register(_move_fades, first_interval=0.1)  # installed over an open file
+    bpy.app.timers.register(_migrate_saved_fills, first_interval=0.1)  # installed over an open file
 
 
 def unregister():
     _psd_builds.clear()
-    if bpy.app.timers.is_registered(_move_fades):
-        bpy.app.timers.unregister(_move_fades)
+    if bpy.app.timers.is_registered(_migrate_saved_fills):
+        bpy.app.timers.unregister(_migrate_saved_fills)
     bpy.app.handlers.load_post.remove(_on_load)
     bpy.app.handlers.save_pre.remove(_save_masks)
     bpy.app.handlers.save_post.remove(_saved_masks)

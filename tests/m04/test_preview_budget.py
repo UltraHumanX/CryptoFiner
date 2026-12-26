@@ -258,7 +258,7 @@ class RawMaskTiles(unittest.TestCase):
         screen = (slice(3, 25), slice(0, 27))
         active = np.ones((22, 27), np.float32)
         coverage = Mock(return_value=(source, area))
-        env = dict(np=np, _coverage=coverage, grade=SimpleNamespace(_material_tint=lambda _:None))
+        env = dict(np=np, _coverage=coverage)
         exec(compile(ast.Module(body=functions, type_ignores=[]), "<display tiles>", "exec"), env)
         off = SimpleNamespace(opacity=0)
         layer = SimpleNamespace(enabled=True, paint="SOLID", opacity=80)

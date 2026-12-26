@@ -176,14 +176,13 @@ def _white_balance(temperature,tint,colorspace):
 def _raw_gain(item,settings,colorspace):
     if item.mix_mode!='RAW':
         return (1.,1.,1.)
-    tint=grade._material_tint(item)
-    amount=(tint.opacity*item.stack_opacity/100 if tint.enabled else 0.) if tint else (0. if item.fill_type=='GRADIENT' else item.fill)
+    amount = 0.0 if item.fill_type == "GRADIENT" else item.fill
     typical=np.asarray(item.typical,np.float32)*2.**settings.scene_exposure
     if not (amount or item.hue or item.saturation!=1) or typical.max()<=0:
         return (1.,1.,1.)
     view,inv,*_=processors(*colorspace)
     shown=np.asarray(view.getDefaultCPUProcessor().applyRGB(typical.tolist()),np.float32)
-    target=shown+(np.asarray(tint.color_a if tint else item.color)-shown)*amount/100
+    target=shown+(np.asarray(item.color)-shown)*amount/100
     target=_hsv(target,item.hue,item.saturation)
     light=np.asarray(inv.getDefaultCPUProcessor().applyRGB(list(target)),np.float32)
     peak=max(float(light.max()),1e-8)

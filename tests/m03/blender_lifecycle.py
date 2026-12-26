@@ -9,7 +9,7 @@ root = Path(sys.argv[-1]).resolve()
 sys.path.insert(0, str(root.parent))
 addon = importlib.import_module(root.name)
 timers = bpy.app.timers
-migrate = addon.ops._move_fades
+migrate = addon.ops._migrate_saved_fills
 
 for immediate in (True, False, True):
     addon.register()

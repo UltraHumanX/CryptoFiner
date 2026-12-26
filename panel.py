@@ -1301,7 +1301,7 @@ def _ease(key,target,duration=None,*,scale=1.):
     return ui.anim.ease(key,target,duration,scale=scale)
 
 
-SWITCH_KEYS={"light_setup","light_transmission","bg_enable","bg_output","glare","clip","gon","tint","compare_magnet"}
+SWITCH_KEYS={"light_setup","light_transmission","bg_enable","bg_output","glare","clip","gon","compare_magnet"}
 WINDOW_DRAGS={"wheel_drag","side_drag","main_drag","advanced_drag"}
 DRAG_KEYS={*WINDOW_DRAGS,"wheel","wheel_channel","slider","amount","selectlayer","number","slider_number","level","curve_field","graph","gpoint","tab","uvscale","uvdrag","uvrotate",*HANDLES,*SWITCH_KEYS}
 
@@ -2126,8 +2126,6 @@ def _gradient(c, settings, base, which, number):
     if gradient.paint=="SOLID":
         _color_row(c,("solidpick",)+path,gradient.color_a)
         _swatches(c,settings,path)
-        if extra and gradient.tint_source and which=="layer:0" and base[0]=="mask" and gradient.mode==("NORMAL" if c.owner(base).mix_mode=="RAW" else "COLOR"):
-            _switch(c,"Preserve lighting",("tint",)+path,gradient.tint_source)
         return
     _gap(c,0)
     _choice(c,path,"kind","Gradient")
@@ -4405,10 +4403,7 @@ def _begin_fill_control(context, settings, key):
         return
     g = _owner(settings,path)
     if g:
-        if path[0]=='mask' and grade._material_tint(settings.items[path[1]])==g:
-            _begin_adjustment(context, path, "material_tint", "material")
-        else:
-            _begin_drag_preview(context,settings,g,path)
+        _begin_drag_preview(context,settings,g,path)
 
 
 def _set_fill_value(settings,path,owner,prop,value):
@@ -7094,7 +7089,6 @@ def _retire_sheet():
 
 
 def _dispatch(context,index):
-    from . import presets
     key,title,items,selected,anchor=ui.sheet
     value=items[index][0]
     if key[0]=="image" and value is not None:
@@ -8324,10 +8318,6 @@ def _act(context, key):
         if owner:
             prop=owner.bl_rna.properties[key[1]]
             _menu(key,prop.name,_choices(prop),getattr(owner,key[1]))
-    elif kind=="tint":
-        g=_owner(settings,key[1:])
-        g.tint_source=not g.tint_source
-        _undo_step()
     elif kind=="solidpick":
         _wheel_open(settings,key,(key[1:],"color_a"))
     elif kind=="image":
@@ -9872,7 +9862,7 @@ class CCB_OT_load_image(bpy.types.Operator):
             g.image=candidate
             ui.upload_error=None
             _inspect(context.scene.crypto_color,getattr(self,"target_path",ui.target[0]))
-        except (RuntimeError,ValueError,OSError) as err:
+        except (RuntimeError,ValueError,OSError):
             ui.upload_error=getattr(self,"target_path",ui.target[0])
             _redraw()
             return {"CANCELLED"}

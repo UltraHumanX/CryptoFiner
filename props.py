@@ -151,7 +151,6 @@ class CCB_Gradient(bpy.types.PropertyGroup):
     stops: CollectionProperty(type=CCB_Stop)
     kind: EnumProperty(name="Gradient", default="LINEAR", update=_grade_update, items=SAVED_SHAPES, options={"HIDDEN"})
     mode: EnumProperty(name="Blend mode", default="NORMAL", update=_grade_update, items=MODES)
-    tint_source: BoolProperty(name="Preserve lighting",default=False,update=_grade_update)
     paint: EnumProperty(name="Fill", default="GRADIENT", update=_grade_update,
         items=[("SOLID","Solid",""),("GRADIENT","Gradient",""),("IMAGE","Image","Use the active render UV map")])
     image: bpy.props.PointerProperty(type=bpy.types.Image, name="Image", update=_grade_update)

@@ -260,7 +260,7 @@ def _clean_base(settings):
         return None
     for item in settings.items:
         if item.enabled and (item.temperature or item.tint or item.exposure or
-                item.mix_mode == "RAW" and (grade._material_tint(item) or item.fill or item.hue or item.saturation != 1)):
+                item.mix_mode == "RAW" and (item.fill or item.hue or item.saturation != 1)):
             return None
     return src[1]
 
@@ -294,13 +294,10 @@ def _operations(settings, selected, alpha, factors, window, active, raw_tiles=No
             if raw_tiles is not None:
                 raw_tiles[owner.name] = tile
         box = (0.,0.,1.,1.) if i < 0 else tuple(owner.bbox)
-        tint = grade._material_tint(owner) if i >= 0 else None
-        if selected is not None and tint == selected:
-            return None  # scene-linear material tint is upstream of the display cache
         if i >= 0 and owner.mix_mode != "RAW":
-            amount = (tint.opacity*owner.stack_opacity/100 if tint.enabled else 0.) if tint else (0. if owner.fill_type == "GRADIENT" else owner.fill)
+            amount = 0.0 if owner.fill_type == "GRADIENT" else owner.fill
             if selected is None or amount or owner.hue or owner.saturation != 1:
-                operations.append(dict(kind=4,mask=mask,domain=domain,amount=amount/100,brand=tuple(tint.color_a if tint else owner.color),
+                operations.append(dict(kind=4,mask=mask,domain=domain,amount=amount/100,brand=tuple(owner.color),
                                        hue=owner.hue,saturation=owner.saturation,neutral=tuple(owner.neutral),keep=owner.keep_light/100,owner=owner.name))
         legacy = [owner.grad1, owner.grad2]
         if i >= 0 and owner.fill_type == "GRADIENT":
@@ -309,9 +306,9 @@ def _operations(settings, selected, alpha, factors, window, active, raw_tiles=No
             if g == selected or (g.opacity and (g.enabled or i >= 0 and g == owner.ramp)):
                 operations.append(dict(kind=int(g == selected),fill=g,box=box,mask=mask,domain=domain,owner=owner.name if i>=0 else ''))
                 found |= g == selected
-        layers = [g for j,g in enumerate(owner.layers) if g != tint and
-                  (g == selected or g.enabled and g.opacity and
-                   (g.paint != "IMAGE" or g.image and _mapped_image(settings,i,j)))]
+        layers = [g for j,g in enumerate(owner.layers)
+                  if g == selected or g.enabled and g.opacity and
+                  (g.paint != "IMAGE" or g.image and _mapped_image(settings,i,j))]
         if not layers or not owner.stack_opacity and selected is not None:
             continue
         mode = -1 if owner.stack_mode == "PASS" else FILL_MODES[owner.stack_mode]
@@ -417,7 +414,6 @@ def _handoff(scene,key,g,adjustment,control):
     edit=key[0]
     prior=previous['edit_key']
     if (prior[:2]!=edit[:2] or prior[3]=='feather' or edit[3]=='feather'
-            or previous.get('adjustment')=='material_tint' or adjustment=='material_tint'
             or previous.get('curve_override') is not None or 'uv' in previous):
         return
     entering=edit[3]=='fill'
@@ -439,7 +435,7 @@ def _handoff(scene,key,g,adjustment,control):
     if not 0<=index<len(owner.layers):return
     fill=owner.layers[index]
     if ((entering and fill!=g) or fill.paint not in {'SOLID','GRADIENT'} or not fill.enabled
-            or not owner.stack_opacity or grade._material_tint(owner)==fill):
+            or not owner.stack_opacity):
         return
     full=previous
     if not previous.get('live_fill') and not is_global_adjustment(previous):
@@ -599,13 +595,13 @@ def begin(context, ui, g, path=None, *, adjustment=None, all_objects=False, targ
                 previous.update(control=control,adjustment=adjustment,carry=True,prepared=True)
                 ui.drag_preview=previous
                 return
-        if (_reuse is not None and key[0][3]=="adjustment" and len(path)<=2 and adjustment!="material_tint"
+        if (_reuse is not None and key[0][3]=="adjustment" and len(path)<=2
                 and (grade.busy() or ready_now is None or ready_now[0]!=key)):
             signature,previous=_reuse
             full=previous if is_global_adjustment(previous) else None
             ready_global=_ready.get('global')
             if (full is None and ready_global is not None and previous['edit_key'][3]=='adjustment'
-                    and len(previous['edit_key'][2])==2 and previous.get('adjustment')!='material_tint'
+                    and len(previous['edit_key'][2])==2
                     and ready_global[0][1]==previous['revision']):
                 full=ready_global[1]
             if (full is not None and full['edit_key'][:2]==key[0][:2]
@@ -906,10 +902,9 @@ def adjust(scene,ui,*,curve=None):
     for item in scene.crypto_color.items:
         i=state['post_indices'].get(item.name)
         if i is not None:
-            tint=grade._material_tint(item)
-            amount=(tint.opacity*item.stack_opacity/100 if tint.enabled else 0.) if tint else (0. if item.fill_type=='GRADIENT' else item.fill)
+            amount = 0.0 if item.fill_type == "GRADIENT" else item.fill
             state['metadata'][0,i,3]=amount/100.
-            state['metadata'][1,i]=(*tuple(tint.color_a if tint else item.color),item.hue)
+            state['metadata'][1,i]=(*item.color,item.hue)
             state['metadata'][2,i]=(*item.neutral,item.saturation)
             state['metadata'][3,i,0]=item.keep_light/100
         end=state['stack_indices'].get(item.name)
@@ -970,7 +965,7 @@ def finish(scene, ui, *, request=True):
             if state["control"] or state["original_ramp"] != state["ramp"]:
                 # Commit the same single stack as the non-preview slider.
                 # A handle shared with another edit falls back to full sync
-                # in grade.request, as do tint and topology changes there.
+                # in grade.request, as do topology changes.
                 path=state["path"]
                 if (is_fill_preview(state) and not state["edit_key"][4]
                         and str(path[-1]).startswith("layer:")):
@@ -1542,8 +1537,6 @@ def _warm_target(settings,ui):
             index=int(path[-1][6:])
             if index<len(owner.layers):
                 g=owner.layers[index]
-                if path[0]=='mask' and grade._material_tint(owner)==g:
-                    return tuple(path),None,'material_tint',False,()
                 return tuple(path),g,None,False,()
     if ui.tab=='picture':
         return ('picture',),None,'warm',False,()
@@ -1567,8 +1560,7 @@ def _layer_warm_target(settings):
     if not item.layers:return None
     index=min(item.layer_index,len(item.layers)-1)
     path=('mask',settings.index,f'layer:{index}')
-    g=item.layers[index]
-    return (path,None,'material_tint',False,()) if grade._material_tint(item)==g else (path,g,None,False,())
+    return path,item.layers[index],None,False,()
 
 
 def _global_layer_warm_target(settings):
@@ -1711,7 +1703,7 @@ def _retain_siblings(scene,colorspace):
         return
     signature,edited=_reuse
     if (edited['edit_key'][3]!='adjustment' or edited['edit_key'][:2]!=generation
-            or edited.get('adjustment')=='material_tint' or not edited.get('fixed')):return
+            or not edited.get('fixed')):return
     if not any(k[1:]!=revision for k,_ in _ready.values()):return
     if signature!=_signature(scene):return
     fixed=_static_inputs(scene,colorspace,signature)
@@ -1765,7 +1757,7 @@ def _local_from_global(scene,key,adjustment,colorspace):
     from . import raw_preview
     path=key[0][2]
     entry=_ready.get('global')
-    if (key[0][4] or len(path)!=2 or adjustment=='material_tint' or not entry
+    if (key[0][4] or len(path)!=2 or not entry
             or entry[0]!=_ready_key(scene,('picture',),None,'warm',False,())):
         return
     full=entry[1]
@@ -1883,7 +1875,6 @@ def before_delete(scene,owner,index):
     global _deleted_fill
     _deleted_fill=None
     if grade.busy() or owner.stack_mode!='PASS' or not _ready:return
-    if not index and hasattr(owner,'mix_mode') and grade._material_tint(owner):return
     revision=grade._compositing['started'],grade._compositing['finished']
     if not any(k[1:]==revision for k,_ in _ready.values()):return
     pointers=[g.as_pointer() for g in owner.layers]
@@ -1893,7 +1884,7 @@ def before_delete(scene,owner,index):
 
 def after_delete(scene,owner,previous):
     global _deleted_fill
-    if not previous or (hasattr(owner,'mix_mode') and grade._material_tint(owner)):return
+    if not previous:return
     revision,pointer,remaining,before,image=previous
     remap=dict(zip(remaining,(g.as_pointer() for g in owner.layers)))
     _deleted_fill=revision,pointer,remap,before,_signature(scene),image
@@ -1952,7 +1943,6 @@ def mark_picked_fill(scene,path,fill):
     _picked_fill=None
     if not _ready or grade.busy() or not fill or not fill.enabled or not fill.opacity:return
     if fill.paint not in {'SOLID','GRADIENT'} or not str(path[-1]).startswith('layer:'):return
-    if path[0]=='mask' and grade._material_tint(scene.crypto_color.items[path[1]])==fill:return
     key=_ready_key(scene,path,fill,None,False,())
     if not any(k[1:]==key[1:] and k[0][:2]==key[0][:2] for k,_ in _ready.values()):return
     _picked_fill=key,fill.as_pointer(),_signature(scene)
@@ -2508,12 +2498,6 @@ def mode_replay(scene,path,fill,value):
     """Borrow a finished replay. A hover never builds a cache or writes RNA."""
     if value not in FILL_MODES or not fill or not fill.enabled or not fill.opacity:
         return
-    # Preserve-lighting tint is evaluated before the cached display stack.
-    # A display-only replay would misrepresent a switch back to that mode.
-    if path[0]=='mask' and path[-1]=='layer:0' and fill.tint_source and fill.paint=='SOLID':
-        owner=scene.crypto_color.items[path[1]]
-        if owner.stack_mode=='PASS' and value==('NORMAL' if owner.mix_mode=='RAW' else 'COLOR'):
-            return
     pointer=fill.as_pointer()
     generation=(scene.session_uid,ops.mask_map_version)
     revision=(grade._compositing['started'],grade._compositing['finished'])

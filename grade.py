@@ -1507,13 +1507,6 @@ def _stack(tree,render,owner,key,src,factor=None):
     return out
 
 
-def _material_tint(owner):
-    if not owner.layers or owner.stack_mode!="PASS" or not hasattr(owner,"mix_mode"):
-        return None
-    g=owner.layers[0]
-    return g if g.tint_source and g.paint=="SOLID" and g.mode==("NORMAL" if owner.mix_mode=="RAW" else "COLOR") else None
-
-
 def _sync_stack(nodes,owner,key,box,size,active=True):
     if not owner.layers:
         return
@@ -1564,7 +1557,7 @@ def _sync_layers(nodes,owner,key,box,size,active):
             if uv_links.get(socket) != coords:
                 mapping.id_data.links.new(coords.outputs[0], socket)
                 _writes += 1
-        _sync_gradient(node,g,box,size,active and usable and not (i==0 and _material_tint(owner)),isolated=owner.stack_mode!="PASS")
+        _sync_gradient(node,g,box,size,active and usable,isolated=owner.stack_mode!="PASS")
         any_on |= not node.mute
     mix=nodes[PREFIX+"Stack "+key]
     weight=nodes.get(PREFIX+"Weight "+key)
@@ -2058,9 +2051,7 @@ def sync(scene, removed=(), *, moved=None):
         ramp = item.fill_type == "GRADIENT"
         _sync_gradient(nodes[PREFIX + "Fill %d" % i], item.ramp, item.bbox, size,
                        active=item.enabled and ramp, fill=True)
-        tint=_material_tint(item)
         amount = 0.0 if ramp else item.fill
-        if tint:amount=tint.opacity*item.stack_opacity/100 if tint.enabled else 0.0
         idle = not item.enabled or (amount == 0 and item.hue == 0 and item.saturation == 1)
         in_raw = item.mix_mode == "RAW"
         gain = 2.0 ** settings.scene_exposure  # the picture has it already at this point
@@ -2072,7 +2063,7 @@ def sync(scene, removed=(), *, moved=None):
         for node in (raw, post):
             _put(node.inputs["Hue"], 0.5 + item.hue)
             _put(node.inputs["Saturation"], item.saturation)
-            _put(node.inputs["Brand"], (*(tint.color_a if tint else item.color), 1.0))
+            _put(node.inputs["Brand"], (*item.color, 1.0))
             _put(node.inputs["Amount"], amount / 100.0)
         _put(post.inputs["Keep"], item.keep_light / 100.0)
         _put(post.inputs["Neutral"], (*item.neutral, 1.0))
@@ -2131,7 +2122,7 @@ def _free():
 
 def _apply_fill_edit(scene, path):
     """Sync one existing stack for continuous fill controls, including UV.
-    Structural changes and lighting tint remain on the complete sync path.
+    Structural changes remain on the complete sync path.
     """
     tree = tree_of(scene)
     settings = scene.crypto_color
@@ -2139,8 +2130,6 @@ def _apply_fill_edit(scene, path):
     if tree is None or (local and not 0 <= path[1] < len(settings.items)):
         return sync(scene)
     owner = settings.items[path[1]] if local else settings
-    if local and _material_tint(owner):
-        return sync(scene)
     render, output = _base_nodes(tree)
     if render is None or output is None or tree.get("cf_stack") != _stack_key(settings, render):
         return sync(scene)

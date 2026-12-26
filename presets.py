@@ -140,7 +140,10 @@ def _validate_gradient(data):
     if not isinstance(data, dict):
         raise ValueError("Expected a fill")
     for key, value in data.items():
-        if key in ops.GRADIENT_VALUES or key == "fade":
+        if key == "tint_source":
+            if type(value) is not bool:
+                raise ValueError("Invalid " + key)
+        elif key in ops.GRADIENT_VALUES or key == "fade":
             _validate_field(props.CCB_Gradient, key, value)
         elif key in ("image_path", "image_name"):
             if not isinstance(value, str) or "\0" in value:
