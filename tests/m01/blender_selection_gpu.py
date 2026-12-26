@@ -20,12 +20,18 @@ def check():
     # Build top-down EXR inputs with varying coverage, illumination and alpha.
     y, x = np.indices((7, 9), dtype=np.float32)
     one = np.ones_like(x)
-    albedo = (x*.08, y*.04, 0.*one)
+    alpha = (x+y)/16
+    alpha[3, 5:8] = (0., 1.e-7, 1.)
+    straight = np.stack((x*.08, y*.04, 0.*one), axis=-1)
+    a = straight*alpha[..., None]
+    # Exercise invalid-alpha suppression even with nonzero residual albedo.
+    a[3, 5:7] = (.32, .12, 0.)
+    albedo = tuple(a.transpose(2, 0, 1))
     direct = (.5*one, x*.2, 1.5*one)
     indirect = (y*.1, .6*one, .3*one)
     passes = dict.fromkeys(light.REQUIRED, (one, one, one))
     passes.update(zip(preview.SELECTION_PLANES, (albedo, direct, indirect)))
-    mixer = light.Mixer(SimpleNamespace(combined=(x*.1, y*.1, one, (x+y)/16), passes=passes))
+    mixer = light.Mixer(SimpleNamespace(combined=(x*.1, y*.1, one, alpha), passes=passes))
     weight = ((x+2*y)%5)*.25
     bounds = slice(2, 6), slice(3, 8)
     session = SimpleNamespace(mixer=mixer, masks=[(weight[bounds], bounds)])
@@ -43,7 +49,6 @@ def check():
     gain = (.03, -.05, .12)
     coverage = np.zeros_like(x)
     coverage[bounds] = weight[bounds]
-    a = np.stack(albedo, axis=-1)
     lighting = np.stack(direct, axis=-1)*dg + np.stack(indirect, axis=-1)*ig
     with patch.object(drag, "_texture", side_effect=AssertionError("unexpected upload")):
         for rules in ((first,), (first, second), (second, first)*4, (second,)):
@@ -53,8 +58,9 @@ def check():
             pixels = np.array(result.read(), dtype=np.float32).reshape(base.shape)
             delta = np.zeros_like(a, dtype=np.float64)
             for s, t, tol, soft, amount in rules:
-                distance = np.linalg.norm(np.sqrt(a)-np.sqrt(s), axis=-1)
+                distance = np.linalg.norm(np.sqrt(straight)-np.sqrt(s), axis=-1)
                 w = np.clip((tol+soft-distance)/soft, 0, 1)[..., None]*amount
+                w[alpha <= 1.e-6] = 0.
                 scale = a.max(axis=-1, keepdims=True)/max(.001, *s)
                 delta += w*(np.maximum(-a, (np.array(t)-s)*scale)-delta)
             expected = base.copy()

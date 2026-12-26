@@ -84,8 +84,14 @@ with tempfile.TemporaryDirectory() as folder:
         # Check actual sampled opacity, including cases it had to reject.
         def fills():
             return [op for op in preview._operations(settings,g,alpha,{},win,coverage) if "fill" in op]
+        def expanded(op, shape):
+            # Independently reconstruct the logical frame from the atlas rectangle.
+            mask = np.zeros(shape, np.float32)
+            assert mask[op["domain"]].shape == op["mask"].shape
+            mask[op["domain"]] = op["mask"]
+            return mask
         def weight(op):
-            sample=preview._sample_ramp(op["fill"],op["box"],alpha.shape[::-1],win,False,op["mask"])
+            sample=preview._sample_ramp(op["fill"],op["box"],alpha.shape[::-1],win,False,expanded(op,coverage.shape))
             return sample[::-1,:,3]
         selected,=fills()
         assert selected["kind"]==1 and selected["fill"]==g
@@ -126,14 +132,14 @@ with tempfile.TemporaryDirectory() as folder:
             ops_list=preview._operations(settings,g,alpha,{},window,left)
             only,=[op for op in ops_list if "fill" in op]
             assert only["fill"]==g
-            np.testing.assert_array_equal(only["mask"],left)
+            np.testing.assert_array_equal(expanded(only,left.shape),left)
         with patch.dict(ops.preview_masks,{later.name:(left,window)}), \
              patch.object(preview,"_coverage",side_effect=[(left,window),(left,window)]):
             ops_list=preview._operations(settings,g,alpha,{},window,left)
             first_op,overlap=[op for op in ops_list if "fill" in op]
             assert first_op["fill"]==g and overlap["fill"]==later_layer
             assert overlap["fill"].mode=="SOFT_LIGHT"
-            np.testing.assert_array_equal(overlap["mask"],left)
+            np.testing.assert_array_equal(expanded(overlap,left.shape),left)
         settings.items.remove(1)
         item.layers.clear()
     finally:

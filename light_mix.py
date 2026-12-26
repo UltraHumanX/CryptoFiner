@@ -65,13 +65,15 @@ class Mixer:
 
     def palette(self, mask):
         from . import selection_colors
-        return selection_colors.palette(self._diffuse["Diffuse Color"], mask)
+        return selection_colors.palette(self._diffuse["Diffuse Color"], mask, self.base[::-1, :, 3])
 
     def diffuse(self, name, window):
-        """Unmultiplied bottom-up float crop for a selection shader."""
+        """Raw bottom-up pass. Diffuse Color carries film alpha for key matching."""
         result = np.zeros_like(self.base[window], order="C")
         for c, plane in enumerate(self._diffuse[name]):
             result[..., c] = plane[::-1][window]
+        if name == "Diffuse Color":
+            result[..., 3] = self.base[..., 3][window]
         return result
 
     def sample(self, mask, x, y):
@@ -81,7 +83,9 @@ class Mixer:
         if not (ys.start <= row < ys.stop and xs.start <= x < xs.stop
                 and weight[row-ys.start, x-xs.start] >= .5):
             return None
-        rgb = tuple(max(0., float(plane[row, x])) for plane in self._diffuse["Diffuse Color"])
+        from . import selection_colors
+        raw = np.array([plane[row, x] for plane in self._diffuse["Diffuse Color"]], np.float32)
+        rgb = tuple(map(float, np.maximum(selection_colors.straighten(raw, self.base[y, x, 3]), 0.)))
         return rgb if max(rgb) > .001 else None
 
     def contribution(self, key, window):

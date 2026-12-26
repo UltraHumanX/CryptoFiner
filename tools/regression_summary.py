@@ -1,6 +1,7 @@
 """Summarize a finished run offline. No Blender startup or GPU readback."""
 
 import json
+from html import escape
 import statistics
 import sys
 from pathlib import Path
@@ -8,6 +9,30 @@ from pathlib import Path
 
 def load(path):
     return json.loads(path.read_text(encoding="utf8"))
+
+
+def ux_gallery(folder, shots):
+    """Local contact sheet. Keep the original capture one click away."""
+    for name in shots:
+        if Path(name).name != name or not name.endswith(".png") or not (folder/name).is_file():
+            raise ValueError("Invalid UX capture")
+    cards = []
+    for name in shots:
+        label = escape(Path(name).stem.split(".")[-1].replace("-", " ").title())
+        url = escape(name)
+        cards.append(f'<a href="{url}"><img loading="lazy" alt="{label}" src="{url}">{label}</a>')
+    (folder/"ux.html").write_text("""<!doctype html>
+<html lang="en"><meta charset="utf-8"><meta name="viewport" content="width=device-width">
+<title>CryptoFiner · Interface review</title>
+<style>
+body{background:#121215;color:#f5f5f7;font:16px/1.5 system-ui;margin:4vw}
+h1{font-size:clamp(22px,3vw,42px);margin:0}p{color:#babac4;margin:4px 0 28px}
+main{display:grid;grid-template-columns:repeat(auto-fit,minmax(min(520px,100%),1fr));gap:22px}
+a{background:#222228;border-radius:12px;padding:12px;color:inherit;text-decoration:none}
+a:hover,a:focus-visible{outline:2px solid #a69bff}img{display:block;width:100%;margin-bottom:10px}
+</style><h1>CryptoFiner · Interface review</h1>
+""" + f"<p>{len(shots)} screenshots · {escape(folder.name)} · Select a frame for full resolution.</p>"
+        + "<main>"+"\n".join(cards)+"</main></html>", encoding="utf8")
 
 
 def metrics(data):
@@ -18,6 +43,37 @@ def metrics(data):
     for row in data.get("layers", []):
         rows[f"{row['paint']}-{row['count']}"] = row
     return rows
+
+
+def compare_fixed(case, ref, repeat, summary, lines):
+    """Keep the live verdict strict and report fixed-input repeatability alongside."""
+    field = "layer_controls" if case == "layers" else "export_control"
+    if field not in ref and field not in repeat:
+        return  # Offline reports from before controlled replays.
+    if case == "layers":
+        initial, repeated = ref[field], repeat[field]
+        live = ref["layers"]
+        if not len(initial)==len(repeated)==len(live)==5:
+            raise ValueError("Incomplete fixed layer checks")
+        for a,b,c in zip(initial,repeated,live):
+            if any((a[k],b[k])!=(c[k],c[k]) for k in ("paint","count")):
+                raise ValueError("Different layer controls")
+    else:
+        initial, repeated = [ref[field]], [repeat[field]]
+        live = [dict(pixels=ref["output_pixels"])]
+    if any(len(r["pixels"])!=2 for r in initial+repeated+live):
+        raise ValueError("Missing controlled frames")
+    def changes(rows):
+        return sum(x!=y for a,b in zip(initial,rows) for x,y in zip(a["pixels"],b["pixels"]))
+    data = dict(frames=2*len(initial), initial_mismatches=changes(live),
+                repeat_mismatches=changes(repeated),
+                viewer_changed=[r["viewer_changed"] for r in repeated],
+                under_changed=[r["under_changed"] for r in repeated] if case=="layers" else [])
+    summary.setdefault("fixed_controls", {})[case]=data
+    lines.append(f"{case} fixed inputs: {data['repeat_mismatches']}/{data['frames']} frames differ, "
+                 f"initial vs live {data['initial_mismatches']}/{data['frames']}")
+    if data["initial_mismatches"] or data["repeat_mismatches"]:
+        summary["errors"]["fixed-"+case]="Controlled replay mismatch"
 
 
 def compare_control(folder, case, builds, summary, lines):
@@ -33,6 +89,8 @@ def compare_control(folder, case, builds, summary, lines):
     if len(row["delta"]) != {"pixels": 32, "uv": 6, "layers": 10}[case]:
         raise ValueError("Missing frames")
     key = "repeat"
+    if case in {"layers","uv"}:
+        compare_fixed(case, ref, row, summary, lines)
     if case == "pixels" and "gradient_trace" in ref:
         left, right = ref["gradient_trace"], row["gradient_trace"]
         if (
@@ -218,6 +276,14 @@ def summarize(folder):
                         warnings.append(f"{key} {case} blend hover {max(hover)} ms")
             if not data.get("ok") or data.get("error"):
                 errors[key + "-" + case] = "Invalid result"
+            if case == "ux":
+                shots=[s["shot"] for s in data.get("ux",[])]
+                summary["ux"]=shots
+                if not shots or len(set(shots))!=len(shots):
+                    errors[key+"-ux"]="Missing UX screenshots"
+                else:
+                    ux_gallery(folder, shots)
+                    lines.append(f"Visual review: {len(shots)} screenshots in ux.html")
             if case == "advanced":
                 fields = ("target", "controls", "changed", "outside_max", "alpha_exact", "reset_exact",
                           "bypass_exact", "tint_changed", "wheel_draws", "light_motion", "predicted_vs_commit")
@@ -227,6 +293,36 @@ def summarize(folder):
                     errors[key + "-advanced"] = "Missing object lighting checks"
                 motion = data.get("light_motion", {})
                 summary["advanced"].update(pass_drags=data.get("pass_drags"), raw_max=data.get("raw_max"))
+                switches = data.get("switch_ms")
+                if switches:
+                    summary["advanced"]["switch_ms"] = switches
+                    lines.append(f"Light controls, bypass {switches['bypass']} ms, "
+                                 f"restore {switches['restore']} ms, reset {switches['reset']} ms")
+                    if max(switches.values())>100:
+                        errors[key+"-switch"] = "Light toggle or reset over 100 ms"
+                if data.get("stress") and not data.get("glass"):
+                    errors[key+"-glass"] = "Missing Transmission stress result"
+                elif data.get("glass_skipped"):
+                    warnings.append("Glass check skipped: "+data["glass_skipped"])
+                if data.get("glass"):
+                    glass = data["glass"]
+                    effects = data.get("effects", {})
+                    steps = effects.get("gestures", [])
+                    rapid = effects.get("rapid", [])
+                    summary["advanced"].update(glass=glass, effects=effects,
+                                               operation_ms=data.get("operation_ms", {}))
+                    if (not all(effects.get(k) for k in ("bloom", "clipping", "reset_exact")) or
+                            not steps or [s["key"] for s in steps]!=glass["passes"] or
+                            (data.get("stress") and len(rapid)!=2*len(steps))):
+                        errors[key+"-glass"] = "Missing Transmission, Bloom or clipping checks"
+                    else:
+                        peak = max(max(s.get("press_ms",0.),s["release_ms"],s["after_ms"])
+                                   for s in steps+rapid)
+                        lines.append(f"{glass['name']} with Bloom and Show Clipping, {len(steps)} passes, "
+                                     f"{len(rapid)} rapid edits, worst p95 {max(s['p95_ms'] for s in steps)} ms, "
+                                     f"peak between gestures {peak} ms")
+                        if peak>100:errors[key+"-glass"] = "Glass gesture gap over 100 ms"
+                        elif peak>33:warnings.append(f"Glass gesture gap {peak} ms")
                 if motion:
                     lines.append(f"Light preview {motion['draws']} draws / {motion['samples']} events, "
                                  f"{motion['distinct']} value changes, "
@@ -236,6 +332,10 @@ def summarize(folder):
                 selection = data.get("selection")
                 if selection:
                     summary["advanced"]["selection"] = selection
+                    if selection.get("edge_probe"):
+                        probe = selection["edge_probe"]
+                        lines.append(f"Selection edge pairs {probe['paired']}, raw misses {probe['raw_misses']}, "
+                                     f"alpha-normalized misses {probe['normalized_misses']}")
                     lines.append(f"Selection Colors on {selection.get('target')}, "
                                  f"{selection.get('colors')} colors, {selection.get('draws')} draws, "
                                  f"after release {selection.get('after_max_ms')} ms, "

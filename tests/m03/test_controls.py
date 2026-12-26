@@ -56,6 +56,7 @@ def panel_functions(source):
     _action_atom _text_button _circle_action _button_motion _elastic _hover _ease _gap _footer _tool_alpha _resolve_notices
     _act _retire_hits _inspector_progress _show_inspector _inspector_window _draw_advanced _advanced_origin
     _free_window _window_shift _wheel_slot _place_window _wheel_active
+    _section _reveal _sliders _selection_controls _selection_palette _selection_hint _mask_detail _mask_tab _marked
     _lift _pulse _checkbox _eye _indicator_pair _tool_header _field_shell _field
     _setting_field _setting_row _icon_label _input_box _draw_entry _grip_radii _flex _grip_box _scrub_capsule _progress
     _percent_label _number_hover _slider_grip _rail_grip _arrival _bubble
@@ -384,6 +385,92 @@ class ControlTests(unittest.TestCase):
             self.assertLess(max(map(math.dist,closing,closing[1:])),35)
         ui.advanced_position = (140.,580.)
         self.assertEqual(place(1080,.5,True),ui.advanced_position)
+
+    def test_object_sections_share_dividers_and_footer_clearance(self):
+        from unittest.mock import Mock, patch
+        ui = self.ui
+        ui.open, ui.no_active = {}, False
+        item = SimpleNamespace(marked=True, selections=[], name="Object")
+        settings = SimpleNamespace(index=0, items=[item], layer="layer", id_data=None)
+        item.id_data = SimpleNamespace(crypto_color=settings)
+        context = SimpleNamespace(scene=None, view_layer=None)
+        grade = Mock()
+        grade.curve_node.return_value = None
+        with patch.dict(self.env, grade=grade, PASS_PROPS={"layer":"enabled"},
+                        LOCAL=(), LEVEL_SLIDERS=(), _is_set=lambda *_:False,
+                        _slider=Mock(), _mask_list=Mock()):
+            for u in (.65, 1., 1.75):
+                c = Canvas(u,ui)
+                c.x0,c.x1 = 20*u,340*u
+                c.dry,c.sections,c.ranges = True,{},{}
+                c.owner = lambda path: item
+                for phase in (0.,.5,1.):
+                    c.calls.clear()
+                    c.y = 0.
+                    def measure(key,on):
+                        c.ranges[key] = [phase if key=="mask_tune" else 0.,0.]
+                    c.measure_reveal = measure
+                    self.p._mask_tab(c,settings,context)
+                    self.assertEqual(list(c.sections),["mask_selection","mask_tune","mask_levels"])
+                    dividers = [call[1] for call in c.calls if call[0]=="shape"]
+                    self.assertEqual(len(dividers),3)
+                    for i,(x,y,w,h,ink) in enumerate(dividers):
+                        self.assertEqual((x,w,h,ink),(c.x0,c.x1-c.x0,2*u,design.LINE))
+                        # The slider heading gives back 8 units as the body opens.
+                        extra = (design.HEADER_INSET-8)*phase if i<2 else 0.
+                        self.assertAlmostEqual(y-c.y,((3-i)*54+extra)*u)
+
+    def test_open_selection_palette_gutters_and_hit_rows(self):
+        from unittest.mock import Mock, patch
+        ui = self.ui
+        ui.pick = None
+        colors = [(j/8.,.5,.5) for j in range(8)]
+        rule = SimpleNamespace(source_color=colors[0], replacement=colors[1])
+        item = SimpleNamespace(selection_index=0, name="Test")
+        settings = SimpleNamespace(layer="layer", items=[item], index=0, id_data=None)
+        session = SimpleNamespace(mixer=SimpleNamespace(palettes=[colors]),
+                                  influence=[{"diffuse_direct":1.}])
+        palette = SimpleNamespace(LIMIT=8, display=lambda rgb:rgb)
+        with patch.dict(self.env, ops=SimpleNamespace(lighting_for=lambda _:session),
+                        selection_colors=palette, _icon=Mock(), _SELECTION_SLIDERS=()):
+            for u in (.65,1.,1.75):
+                for selections in ([],[rule]):
+                    item.selections = selections
+                    c = Canvas(u,ui)
+                    ui.hits = []
+                    c.x0,c.x1 = 20*u,340*u
+                    ui.open = {"mask_selection":True}
+                    c.ranges = {"mask_tune":[0.,0.]}
+                    c.measure_reveal = lambda key,on: c.ranges.update({key:[float(on),0.]})
+                    c.dry = True
+                    self.p._selection_controls(c,settings)
+                    measured = c.y
+                    c.dry,c.y = False,520.
+                    c.calls.clear()
+                    ui.hits.clear()
+                    self.p._selection_controls(c,settings)
+                    self.assertAlmostEqual(c.y,measured)
+                    list(self.p._section(c,"mask_tune","Light & Color"))
+                    hits = {key[0]: (x,y,w,h) for key,x,y,w,h in ui.hits}
+                    texts = {args[2]:args[1] for kind,args,*_ in c.calls if kind=="text"}
+                    lines = [args for kind,args,*_ in c.calls if kind=="shape" and args[4]==design.LINE]
+                    self.assertEqual(len(lines),2)
+                    for x,_,width,_,_ in lines:
+                        self.assertEqual((x,width),(c.x0,c.x1-c.x0))
+                    bottom = lines[1][1]
+                    _,y,_,h = hits["selection_swatch"]
+                    self.assertAlmostEqual(y+h,ui.hits[0][2])
+                    self.assertAlmostEqual(texts["Selection Colors"]-(y+h/2),30*u)
+                    if item.selections:
+                        rx,ry,rw,rh = hits["selection_color"]
+                        self.assertEqual((rw,rh),(design.SETTING_WIDTH*u,design.FIELD_HEIGHT*u))
+                        self.assertAlmostEqual(rx+rw,c.x1)
+                        self.assertAlmostEqual(y-(ry+rh),design.HEADER_INSET*u)
+                        self.assertAlmostEqual(hits["selection_remove"][1]-bottom,design.HEADER_INSET*u)
+                    else:
+                        baseline = texts["Choose a swatch or sample the object"]
+                        self.assertAlmostEqual(y+h/2-baseline,40*u)
+                        self.assertAlmostEqual(baseline-bottom,20*u)
 
     def test_notice_copy_and_wrapping(self):
         camera='No camera found in scene "Scene" (used in compositor)'

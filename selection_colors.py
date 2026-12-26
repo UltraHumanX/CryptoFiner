@@ -7,11 +7,20 @@ import numpy as np
 
 
 LIMIT = 8
+MIN_ALPHA = 1.e-6
 FIELDS = ("source_color", "replacement", "tolerance", "softness", "strength",
           "hue_shift", "chroma", "lightness")
 
 
-def palette(planes, mask):
+def straighten(rgb, alpha):
+    """Unassociate a writable float32 key buffer, never the light contribution."""
+    valid = np.asarray(alpha, dtype=np.float32) > MIN_ALPHA
+    rgb[~valid] = 0.
+    np.divide(rgb, np.asarray(alpha)[..., None], out=rgb, where=valid[..., None])
+    return rgb
+
+
+def palette(planes, mask, alpha=None):
     """Return real diffuse samples, not averages of unrelated surface colors.
 
     Bound the sample grid even for large EXRs. Avoid edge mixtures, empty
@@ -21,12 +30,17 @@ def palette(planes, mask):
     coverage, region = mask
     steps = tuple(slice(None, None, max(1, math.ceil(size / 128))) for size in coverage.shape)
     weights = coverage[steps]
+    if alpha is not None:
+        opacity = alpha[region][steps]
+        weights = np.where(opacity > MIN_ALPHA, weights, 0.)
     solid = weights >= .95
     if not solid.any():
         solid = weights >= .5
     if not solid.any():
         return ()
     rgb = np.stack([plane[region][steps][solid] for plane in planes], axis=1).astype(np.float32)
+    if alpha is not None:
+        straighten(rgb, opacity[solid])
     rgb = rgb[(rgb.max(axis=1) > .001) & np.isfinite(rgb).all(axis=1)]
     if not len(rgb):
         return ()

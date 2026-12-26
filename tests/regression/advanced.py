@@ -11,6 +11,24 @@ import blender_rapid_tabs as f
 stress = os.environ.get("CF_TEST_LIGHT_STRESS") == "1"
 
 
+def glass_accent(scene):
+    """Instance the scene's existing sparkle and asset in the private copy only."""
+    from mathutils import Matrix
+    star = scene.objects.get("volume_mesher_remesh_005")
+    material = bpy.data.materials.get("Glass Matt")
+    if not star or not material:
+        return None  # Other test scenes may already have transmissive objects.
+    glass = star.copy()
+    glass.name = "Glass Spark"
+    scene.collection.objects.link(glass)
+    glass.material_slots[0].link = 'OBJECT'
+    glass.material_slots[0].material = material
+    glass.matrix_world = (Matrix.Translation((.49,.82,2.15)) @ Matrix.Rotation(-.54,4,'X')
+                          @ Matrix.Scale(.82,4) @ star.matrix_world.to_3x3().to_4x4())
+    assert glass.data == star.data and star.material_slots[0].material != material
+    return glass.name
+
+
 def sweep(origin, dx, steps):
     """Travel through both ends of a light control before its final position."""
     if stress:
@@ -38,8 +56,8 @@ def settle():
     yield .15
 
 
-def observe_manual(view):
-    """Time real user gestures without injecting input, drawing or reading pixels."""
+def observe_gestures(view, interactive):
+    """Keep synchronous costs separate from test-only screenshots and readbacks."""
     clock = time.perf_counter
     log = f.output.with_suffix(".gestures.jsonl")
     preview = f.p.drag_preview
@@ -47,25 +65,48 @@ def observe_manual(view):
     last = clock()
     last_source = None
     next_check = last
+    costs = f.result["operation_ms"] = {}
 
     def measure(module, name):
         original = getattr(module, name)
         def timed(*args, **kwargs):
             nonlocal active
-            if name == "begin" and view.press:
+            if interactive and name == "begin" and view.press:
                 if active and ("release" in active or active["control"] != str(view.press)):
                     finish(clock())
                 if not active:
                     start(view.press)
-            if not active:
+            if interactive and not active:
                 return original(*args, **kwargs)
+            topology = args[0].get("cf_light_stack","") if name=="_sync_lighting" else None
+            diagnostic = None
+            if (topology is not None or name=="begin" and not kwargs.get("use_ready",True)) and os.getenv("CF_PROFILE_COLD"):
+                import cProfile
+                diagnostic = cProfile.Profile()
+                diagnostic.enable()
             begin = clock()
             try:
                 return original(*args, **kwargs)
             finally:
                 elapsed = 1000*(clock()-begin)
-                peaks = active["max_ms"]
-                peaks[name] = max(peaks.get(name, 0), round(elapsed, 2))
+                peaks = active["max_ms"] if interactive else costs
+                label = name
+                if topology is not None:
+                    updated = args[0].get("cf_light_stack","")
+                    label += "_changed" if updated!=topology else "_same"
+                    if updated!=topology and not interactive:
+                        f.result.setdefault("light_sync", []).append(dict(
+                            before=topology, after=updated, ms=round(elapsed,2)))
+                if diagnostic:
+                    diagnostic.disable()
+                    if elapsed>peaks.get(label,0.) and label!="_sync_lighting_same":
+                        suffix = ".prepare.prof" if name=="begin" else ".lighting.prof"
+                        diagnostic.dump_stats(str(f.output.with_suffix(suffix)))
+                if name=="begin" and elapsed>peaks.get(label,0.) and not interactive:
+                    f.result["slowest_begin"] = dict(path=str(args[3] if len(args)>3 else None),
+                        warm=not kwargs.get("use_ready",True),bloom=f.settings.glare,
+                        adjustment=kwargs.get("adjustment"))
+                peaks[label] = max(peaks.get(label, 0), round(elapsed, 2))
         setattr(module, name, timed)
 
     def start(control):
@@ -109,11 +150,11 @@ def observe_manual(view):
                 finish(now)
         return .008
 
-    for name in ("begin", "_render", "finish", "warmup"):
+    for name in ("begin", "_render", "finish", "warmup", "_viewer_pixels", "_viewer_region", "_rebase"):
         measure(preview, name)
     for name in ("_sync_lighting", "_append_fill", "rebuild", "_apply_edit", "sync"):
         measure(f.grade, name)
-    bpy.app.timers.register(tick, first_interval=.008)
+    if interactive:bpy.app.timers.register(tick, first_interval=.008)
 
 
 def window_travel(home, outward, back):
@@ -282,9 +323,12 @@ def selection_edge_probe(mixer, region, tolerance, feather):
             c = np.clip(cols+dx,0,mask.shape[1]-1)
             valid = (mask[r,c]>.8) & (alpha[r,c]>.999)
             if not valid.any():continue
-            ref = np.sqrt(samples(r[valid],c[valid]))
+            ref = np.sqrt(samples(r[valid],c[valid])/alpha[r[valid],c[valid],None])
             raw = samples(rows[valid],cols[valid])
             straight = raw/alpha[rows[valid],cols[valid],None]
+            coords = (height-1-ys.start-rows[valid], xs.start+cols[valid])
+            np.testing.assert_array_equal(mixer.diffuse("Diffuse Color",coords)[...,3],
+                                          alpha[rows[valid],cols[valid]])
             result["paired"] += len(ref)
             for name,rgb in (("raw",raw),("normalized",straight)):
                 distance = np.linalg.norm(np.sqrt(rgb)-ref,axis=-1)
@@ -305,12 +349,14 @@ def selection_check(session, index):
     target = settings.layer, item.name
     report = f.result["selection"] = dict(target=item.name, colors=len(session.mixer.palettes[chosen]))
     p._select_mask(settings, chosen)
-    ui.open["mask_tune"] = False
+    ui.open.update(mask_tune=False,mask_selection=False,mask_levels=False)
     ui.scroll = 0.
     f.area.tag_redraw()
     yield .45
+    bpy.ops.screen.screenshot(filepath=str(f.output.with_suffix(".sections.png")))
     f.click(("section", "mask_selection"))
     yield .55
+    bpy.ops.screen.screenshot(filepath=str(f.output.with_suffix(".palette.png")))
     base = viewer()
     source = session.mixer.palettes[chosen][0]
     f.click(("selection_pick", *target))
@@ -368,6 +414,16 @@ def selection_check(session, index):
     report["changed"] = int(np.count_nonzero(np.any(recolored!=base, axis=1)))
     assert report["changed"] > 0
     bpy.ops.screen.screenshot(filepath=str(f.output.with_suffix(".selection.png")))
+    if ui.scroll_max:
+        revealed = ui.scroll
+        ui.scroll = ui.scroll_max
+        f.area.tag_redraw()
+        yield .45
+        for section in ("mask_tune","mask_levels"):
+            assert f.hit(("section",section))[1]>f.hit(("copy_adj",))[1]
+        ui.scroll = revealed
+        f.area.tag_redraw()
+        yield .45
     preview = p.drag_preview
     q = f.hit(("slider", "selection", *path, "hue_shift"))
     generation = f.grade._compositing["started"]
@@ -426,8 +482,12 @@ def selection_check(session, index):
         end = min(row+64,len(mask))
         window = slice(h-ys.start-end,h-ys.start-row),xs
         a = session.mixer.diffuse("Diffuse Color",window)[...,:3].astype(np.float64)
-        distance = np.linalg.norm(np.sqrt(np.maximum(a,0.))-np.sqrt(source_rgb),axis=-1)
+        alpha = original[window][...,3,None]
+        valid = alpha > np.float32(1.e-6)
+        straight = np.divide(np.maximum(a,0.),alpha,out=np.zeros_like(a),where=valid)
+        distance = np.linalg.norm(np.sqrt(straight)-np.sqrt(source_rgb),axis=-1)
         weight = np.clip((tol+feather-distance)/feather,0.,1.)*strength*mask[row:end][::-1]
+        weight *= valid[...,0]
         peak = np.maximum(0.,a.max(axis=-1,keepdims=True))/max(.001,*source_rgb)
         shift = np.maximum(-a,(np.array(dest)-source_rgb)*peak)
         light = (session.mixer.diffuse("Diffuse Direct",window)[...,:3]*direct+
@@ -461,6 +521,147 @@ def selection_check(session, index):
     yield .6
 
 
+def wait_for_clipping():
+    ui = f.p.ui
+    limit = time.monotonic()+8
+    while True:
+        assert ui.clip and time.monotonic()<limit, ("Clipping failed to refresh",ui.clip_seen)
+        stamp = f.scene.session_uid,f.ops.mask_map_version,f.grade._compositing["finished"]
+        if ui.clip_seen==stamp and f.p._gpu.get("clip_version") is ui.clip_version:
+            assert ui.clip_codes is not None and np.isfinite(ui.clip_codes).all()
+            return
+        yield .025
+
+
+def rapid_glass(target, available):
+    """Alternate passes without readbacks, screenshots or a settle between gestures."""
+    p, ui = f.p, f.p.ui
+    stats = []
+    for key in available*2:
+        grip = f.hit(("slider","light",*target,"light_"+key))
+        start = time.perf_counter()
+        f.g.invoke(None,f.ctx,f.event(*grip))
+        pressed = time.perf_counter()
+        assert ui.drag_preview and ui.drag_preview.get("bloom") and ui.clip
+        initial = p.drag_preview.draws
+        yield from f.glide(grip,34,0,45)
+        yield from f.glide((grip[0]+34,grip[1]),-52,0,60)
+        draws = p.drag_preview.draws-initial
+        assert draws>=40, (key,draws)
+        start_exit = time.perf_counter()
+        f.g.exit(None,f.ctx,False)
+        released = last = time.perf_counter()
+        gaps = []
+        while time.perf_counter()-released<.09:
+            yield .008
+            now = time.perf_counter()
+            gaps.append(1000*(now-last))
+            last = now
+        stats.append(dict(key=key,draws=draws,press_ms=round(1000*(pressed-start),2),
+                          release_ms=round(1000*(released-start_exit),2),after_ms=round(max(gaps),2)))
+    yield from settle()
+    yield from wait_for_clipping()
+    return stats
+
+
+def effects_check(session, glass, available, original_index):
+    """Run the actual transmission controls through Bloom and Show Clipping."""
+    p, ui, scene, settings = f.p, f.p.ui, f.scene, f.settings
+    index = settings.items.find(glass)
+    target = settings.layer,glass
+    assert index>=0 and not settings.glare and not ui.clip
+    p._select_mask(settings,index)
+    f.area.tag_redraw()
+    yield .45
+    assert ui.advanced==target
+    plain = viewer()
+    p._act(f.ctx,("glare",))
+    yield from settle()
+    bloom = viewer()
+    assert settings.glare and np.any(plain!=bloom), "Bloom must contribute to the Viewer"
+    p._act(f.ctx,("clip",))
+    yield from wait_for_clipping()
+    assert np.array_equal(bloom,viewer()), "Clipping modified the Viewer"
+    bpy.ops.screen.screenshot(filepath=str(f.output.with_suffix(".glass.png")))
+    result = f.result["effects"] = dict(bloom=True, clipping=True, gestures=[])
+    preview = p.drag_preview
+    gains = {}
+    for key in available:
+        prop = "light_"+key
+        grip = f.hit(("slider","light",*target,prop))
+        generation = f.grade._compositing["started"]
+        stamp = ui.clip_version
+        start = time.perf_counter()
+        f.g.invoke(None,f.ctx,f.event(*grip))
+        press = 1000*(time.perf_counter()-start)
+        state = ui.drag_preview
+        assert state and state.get("bloom") and state.get("raw_input"), (key,"Missing live Bloom preview")
+        previous = preview.draws
+        times = []
+        captures = []
+        render = preview._render
+        def watch(s,cache,*,warm=False):
+            before = preview.draws
+            render(s,cache,warm=warm)
+            if s is state and not warm and preview.draws>before:
+                times.append(time.perf_counter())
+                if captures and captures[0] is None:
+                    captures[0] = np.array(s["under_tex"].read(),dtype=np.float32,copy=True)
+        preview._render = watch
+        try:
+            yield from sweep(grip,-45,60)
+            gaps = np.diff(times)*1000
+            assert len(gaps)>=20 and max(gaps)<100, (key,len(gaps),max(gaps,default=0))
+            captures.append(None)
+            x,y = ui.mouse
+            f.g.modal(None,f.ctx,f.event(x-3,y),set())
+            f.area.tag_redraw()
+            yield .18
+            assert captures[0] is not None and ui.clip and settings.glare
+            assert generation==f.grade._compositing["started"] and ui.clip_version is stamp
+        finally:
+            preview._render = render
+        start = time.perf_counter()
+        f.g.exit(None,f.ctx,False)
+        release = 1000*(time.perf_counter()-start)
+        last = time.perf_counter()
+        after = []
+        while time.perf_counter()-start<.65:
+            yield .008
+            now = time.perf_counter()
+            after.append(1000*(now-last))
+            last = now
+        yield from settle()
+        yield from wait_for_clipping()
+        assert ui.clip_version is not stamp
+        gains[key] = (getattr(settings.items[index],prop)/100.,)*3
+        expected = session.mixer.render_objects({index:gains},session.masks)
+        raw = captures[0].reshape(expected.shape)
+        np.testing.assert_array_equal(raw[...,3],session.mixer.base[...,3])
+        np.testing.assert_allclose(raw,expected,rtol=2e-6,atol=1e-6)
+        changed = viewer()
+        assert np.any(changed!=bloom) and np.any(raw!=session.mixer.base), key
+        result["gestures"].append(dict(key=key,draws=preview.draws-previous,press_ms=round(press,2),
+            p95_ms=round(float(np.percentile(gaps,95)),2),worst_ms=round(float(max(gaps)),2),
+            release_ms=round(release,2),after_ms=round(max(after,default=0.),2),
+            raw_max=float(np.max(np.abs(raw-expected)))))
+        del captures,raw,expected,changed
+    if stress:
+        result["rapid"] = yield from rapid_glass(target,available)
+    f.click(("light_reset",*target))
+    yield from settle()
+    yield from wait_for_clipping()
+    assert np.array_equal(viewer(),bloom), "Glass reset differs with Bloom"
+    p._act(f.ctx,("clip",))
+    p._act(f.ctx,("glare",))
+    yield from settle()
+    assert not ui.clip and not settings.glare and np.array_equal(viewer(),plain)
+    result["reset_exact"] = True
+    p._select_mask(settings,original_index)
+    f.area.tag_redraw()
+    yield .5
+
+
 def exercise():
     p, ui, scene, settings = f.p, f.p.ui, f.scene, f.settings
     interactive = os.environ.get("CF_TEST_INTERACTIVE") == "1"
@@ -476,6 +677,7 @@ def exercise():
     settings.layer = "CryptoObject"
     settings.light_pass = True
     settings.light_transmission = True
+    glass = glass_accent(scene)
     layer.update_render_passes()
     bpy.ops.render.render()
     f.area.spaces.active.image = bpy.data.images["Render Result"]
@@ -499,10 +701,22 @@ def exercise():
     f.result.update(influence=influence, samples=scene.cycles.samples, masks=len(settings.items),
                     transmission=session.transmission, stress=stress)
     assert session.transmission
+    transmission = ("transmission_direct","transmission_indirect")
+    fixture = bool(glass)
+    if not glass and influence:
+        glass = max(influence,key=lambda name:sum(influence[name].get(k,0.) for k in transmission))
+    available = [k for k in transmission if influence.get(glass,{}).get(k,0.)>0.]
+    if fixture or stress:
+        assert tuple(available)==transmission, ("Missing glass contribution",glass,influence.get(glass))
+    if available:
+        f.result["glass"] = dict(name=glass, passes=available)
+    else:
+        f.result["glass_skipped"] = "No transmissive object in this scene"
     targets = [it for it in settings.items if it.enabled and it.name in influence and any(influence[it.name].values())]
     assert targets, "No editable object"
     # Start on a visibly large object that has a real specular contribution.
     item = max(targets, key=lambda it: it.pixels * (1 + min(1., influence[it.name].get("glossy_direct", 0.))))
+    if interactive and available:item = settings.items[glass]
     index = settings.items.find(item.name)
     ui.list_top = max(0, index - 1)
     f.area.tag_redraw()
@@ -527,9 +741,19 @@ def exercise():
         f.hit(("light_color", *target, k))
     f.result.update(target=item.name, controls=keys, ready=True)
     bpy.ops.screen.screenshot(filepath=str(f.output.with_suffix(".open.png")))
+    observe_gestures(ui,interactive)
     if interactive:
+        # Snapshot only the render created before the artist takes control.
+        # Saving a scene can make even unchanged masks permanent dependencies.
+        output = f.Path(f.folder.name)
+        f.result["initial_render"] = {
+            file.relative_to(output).as_posix(): [file.stat().st_size, file.stat().st_mtime_ns]
+            for file in output.rglob("*") if file.is_file()
+        }
+        def preserve_output(*_):
+            (output / "Scene saved.txt").touch()
+        bpy.app.handlers.save_pre.append(preserve_output)
         f.output.write_text(json.dumps(f.result, indent=2), encoding="utf8")
-        observe_manual(ui)
         # No timer-driven editing or quit once the user owns this temporary scene.
         yield None
         return
@@ -657,17 +881,25 @@ def exercise():
         assert np.any(multi != tinted) and np.array_equal(base[:,3], multi[:,3])
         assert np.array_equal(multi[outside],base[outside])
         tinted = multi
-    f.click(("light_toggle", *target))
+    switch = f.result["switch_ms"] = {}
+    def toggle(action, label):
+        started = time.perf_counter()
+        f.click((action, *target))
+        switch[label] = round(1000*(time.perf_counter()-started),2)
+
+    toggle("light_toggle", "bypass")
     yield from settle()
     assert np.array_equal(viewer(), base), "Bypass must be neutral"
-    f.click(("light_toggle", *target))
+    toggle("light_toggle", "restore")
     yield from settle()
     assert np.array_equal(viewer(), tinted), "Bypass return"
-    f.click(("light_reset", *target))
+    toggle("light_reset", "reset")
     yield from settle()
     assert np.array_equal(viewer(), base), "Reset must be neutral"
     assert not f.grade.light_edits(settings)
     assert not any(n.name.startswith(f.grade._LIGHT) for n in f.grade.tree_of(scene).nodes)
+    if available:
+        yield from effects_check(session, glass, available, index)
     # Route a canvas pick through the actual click dispatcher, then select
     # the original object from the list. Neither should reopen the editor.
     other = next(i for i, it in enumerate(settings.items) if i != index and it.enabled)

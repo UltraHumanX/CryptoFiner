@@ -206,6 +206,46 @@ class ObjectCurveReplay(unittest.TestCase):
 
 
 class RawMaskTiles(unittest.TestCase):
+    def test_one_exact_tile_per_object_for_display_and_raw(self):
+        import numpy as np
+        tree = ast.parse((Path(__file__).resolve().parents[2] / "drag_preview.py").read_text(encoding="utf-8"))
+        names = {"_intersection", "_raw_tile", "_tile_window", "_operations", "_tile_pixels"}
+        functions = [n for n in tree.body if isinstance(n, ast.FunctionDef) and n.name in names]
+        source = np.zeros((8, 10), np.float32)
+        source[1:5, 2:8] = .25
+        source[6, 9] = np.finfo(np.float32).tiny
+        source.flags.writeable = False
+        area = slice(5, 13), slice(1, 11)
+        screen = (slice(3, 25), slice(0, 27))
+        active = np.ones((22, 27), np.float32)
+        coverage = Mock(return_value=(source, area))
+        env = dict(np=np, _coverage=coverage, grade=SimpleNamespace(_material_tint=lambda _:None))
+        exec(compile(ast.Module(body=functions, type_ignores=[]), "<display tiles>", "exec"), env)
+        off = SimpleNamespace(opacity=0)
+        layer = SimpleNamespace(enabled=True, paint="SOLID", opacity=80)
+        owner = SimpleNamespace(name="A", enabled=True, mix_mode="RAW", bbox=(0,0,1,1),
+                                fill_type="SOLID", grad1=off, grad2=off, stack_mode="PASS",
+                                stack_opacity=100, layers=[layer, layer])
+        settings = SimpleNamespace(grad1=off, grad2=off, items=[owner], layers=[])
+        tiles = {}
+        ops = env["_operations"](settings, None, active, {}, screen, active, tiles)
+        coverage.assert_called_once()
+        compact, bounds = tiles["A"]
+        self.assertEqual(bounds, (slice(3,9),slice(3,11)))
+        self.assertTrue(np.shares_memory(compact, source))
+        for op in ops[1:3]:
+            self.assertIs(op["mask"], compact)
+            self.assertEqual(op["domain"], bounds)
+        full = np.zeros_like(active)
+        full[2:10,1:11] = source
+        for dest in ((slice(0,22),slice(0,27)), (slice(2,7),slice(5,15)),
+                     (slice(10,12),slice(0,4)), bounds):
+            image = env["_tile_pixels"](tiles["A"], dest)
+            np.testing.assert_array_equal(image.view(np.uint32), full[dest].view(np.uint32))
+        self.assertIs(env["_tile_pixels"](tiles["A"], bounds), compact)
+        self.assertIs(env["_tile_pixels"](False, bounds), False)
+        self.assertIsNone(env["_tile_pixels"](None, bounds))
+
     def test_compact_tiles_match_full_masks_for_offset_windows(self):
         import numpy as np
         tree = ast.parse((Path(__file__).resolve().parents[2] / "drag_preview.py").read_text(encoding="utf-8"))

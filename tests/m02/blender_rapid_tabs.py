@@ -1,4 +1,4 @@
-import bpy, sys, importlib, tempfile, time, json, traceback
+import bpy, sys, importlib, os, tempfile, time, json, traceback
 from pathlib import Path
 from types import SimpleNamespace
 root, source, output=map(Path,sys.argv[-3:])
@@ -8,7 +8,11 @@ bpy.ops.wm.open_mainfile(filepath=str(source),load_ui=True,use_scripts=False)
 scene=bpy.context.scene
 settings=scene.crypto_color
 p,grade,ops=addon.panel,addon.grade,addon.ops
-folder=tempfile.TemporaryDirectory()
+if output_dir:=os.environ.get("CF_TEST_OUTPUT"):
+    Path(output_dir).mkdir(parents=True,exist_ok=False)
+    folder=SimpleNamespace(name=output_dir)
+else:
+    folder=tempfile.TemporaryDirectory()
 settings.out_dir=folder.name
 scene.cycles.samples=2
 scene.cycles.use_denoising=False

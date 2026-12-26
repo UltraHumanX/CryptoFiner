@@ -16,20 +16,31 @@ xcrun --find clang
 export PYTHONNOUSERSITE=1
 "$python" -B - "$blender" "$@" <<'PY'
 from pathlib import Path
+import os
 import shutil
 import subprocess as sp
 import sys
 import tempfile
+import time
 
 folder = Path.cwd()
 reports = Path.home() / "Desktop/Development/CryptoFiner Reports"
-with tempfile.TemporaryDirectory(prefix="CryptoFiner-") as tmp:
-    work = Path(tmp) / "source"
+sys.path.insert(0, str(folder / "source/tools"))
+from run_regression import new_folder
+scratch = Path(tempfile.gettempdir()).resolve() / "CryptoFiner"
+scratch.mkdir(exist_ok=True)
+tmp = new_folder(scratch.resolve(), time.strftime("Mac build %Y-%m-%d %H.%M.%S"))
+created = tmp.stat()
+try:
+    work = tmp / "source"
     shutil.copytree(folder / "source", work)
     # The encoding suite enumerates indexed source paths. Keep the index private.
     sp.run(["git", "init", "-q"], cwd=work, check=True)
     sp.run(["git", "add", "-f", "."], cwd=work, check=True)
     sys.exit(sp.call([sys.executable, "-B", "tools/run_regression.py",
                       "--blender", sys.argv[1], "--scene", folder / "mts_dpd.blend",
-                      "--out", reports, "--timeout", "420", *sys.argv[2:]], cwd=work))
+                      "--out", reports, "--timeout", "420", "--keep-reports", "2", *sys.argv[2:]], cwd=work))
+finally:
+    if tmp.resolve() == tmp and os.path.samestat(created, tmp.stat()):
+        shutil.rmtree(tmp)
 PY

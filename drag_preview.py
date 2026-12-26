@@ -134,13 +134,33 @@ def _signature(scene, moving=None):
     return (ops._prefix_signature(scene),s.grain,s.compare,s.scene_gamma,repr(owners))
 
 
+def _replay_factors(scene, alpha, prefix):
+    """Private per-build lookup. Native compositor masks take precedence."""
+    factors = {}
+    session = ops.lighting_for(scene) if scene.crypto_color.light_pass else None
+    if (session is not None and session.mask_version == ops.mask_map_version
+            and session.mixer.base.shape[:2] == alpha.shape and session.preview_factors):
+        factors.update(session.preview_factors)
+    if prefix is not None and prefix[0][0] == scene.session_uid and prefix[1].shape[:2] == alpha.shape:
+        for item in scene.crypto_color.items:
+            native = prefix[2].get(item.name)
+            if native is not None and native[0] == item.feather:
+                factors[item.name] = native
+    return factors
+
+
 def _coverage(item, alpha, factors):
     cached = factors.get(item.name)
     if cached is not None and cached[0] == item.feather:
-        return cached[1], cached[2]
+        _, mask, window = cached
+        if mask.shape == alpha[window].shape:
+            return mask, window
     stored = ops.preview_masks.get(item.name)
     if stored is not None:
-        return gradient_mask.factor(*stored, alpha, item.feather)
+        coverage = gradient_mask.factor(*stored, alpha, item.feather)
+        if coverage is not None:
+            factors[item.name] = (item.feather, *coverage)
+        return coverage
 
 
 def _line(g, box, size):
@@ -201,24 +221,33 @@ def _intersection(coverage, window, active):
     return part, (slice(top-y.start,bottom-y.start),slice(left-x.start,right-x.start))
 
 
-def _mask_in_roi(coverage, window, active):
-    overlap = _intersection(coverage, window, active)
-    if not overlap:
-        return overlap
-    part, region = overlap
-    mask = np.zeros_like(active)
-    mask[region] = part
-    return mask
+def _tile_pixels(tile, bounds):
+    """Only the moving fill and the current feather need padded rectangles."""
+    if not tile:
+        return tile
+    part, region = tile
+    if region == bounds:
+        return part
+    rows, cols = bounds
+    result = np.zeros((rows.stop-rows.start, cols.stop-cols.start), part.dtype)
+    src, dst = [], []
+    for source, target in zip(region, bounds):
+        begin, end = max(source.start,target.start), min(source.stop,target.stop)
+        if begin >= end:
+            return result
+        src.append(slice(begin-source.start,end-source.start))
+        dst.append(slice(begin-target.start,end-target.start))
+    result[tuple(dst)] = part[tuple(src)]
+    return result
 
 
 def _raw_tile(coverage, window, active):
-    # Raw masks only enter the compact atlas. Find their bounds on the
-    # intersection itself instead of allocating and scanning a frame per item.
+    # Share one exact, zero-copy intersection across both atlases and all layers.
     overlap = _intersection(coverage, window, active)
     if not overlap:
         return overlap
     part, (rows, cols) = overlap
-    y, x = _tile_window(part, part.shape)
+    y, x = _tile_window(part)
     return part[y,x], (slice(rows.start+y.start,rows.start+y.stop),
                        slice(cols.start+x.start,cols.start+x.stop))
 
@@ -247,18 +276,23 @@ def _mapped_image(settings, owner_index, layer_index):
     return texture is None or texture.is_linked
 
 
-def _operations(settings, selected, alpha, factors, window, active):
+def _operations(settings, selected, alpha, factors, window, active, raw_tiles=None):
     """Display order, including layer-group boundaries and actual intersections."""
     operations = []
     found = False
     for i,owner in enumerate((settings,*settings.items),-1):
         if i >= 0 and not owner.enabled:
             continue
-        mask = None if i < 0 else _mask_in_roi(_coverage(owner,alpha,factors),window,active)
-        if mask is False:
-            continue
-        if i >= 0 and mask is None:
-            return None
+        mask = domain = None
+        if i >= 0:
+            tile = _raw_tile(_coverage(owner,alpha,factors),window,active)
+            if tile is False:
+                continue
+            if tile is None:
+                return None
+            mask,domain = tile
+            if raw_tiles is not None:
+                raw_tiles[owner.name] = tile
         box = (0.,0.,1.,1.) if i < 0 else tuple(owner.bbox)
         tint = grade._material_tint(owner) if i >= 0 else None
         if selected is not None and tint == selected:
@@ -266,14 +300,14 @@ def _operations(settings, selected, alpha, factors, window, active):
         if i >= 0 and owner.mix_mode != "RAW":
             amount = (tint.opacity*owner.stack_opacity/100 if tint.enabled else 0.) if tint else (0. if owner.fill_type == "GRADIENT" else owner.fill)
             if selected is None or amount or owner.hue or owner.saturation != 1:
-                operations.append(dict(kind=4,mask=mask,amount=amount/100,brand=tuple(tint.color_a if tint else owner.color),
+                operations.append(dict(kind=4,mask=mask,domain=domain,amount=amount/100,brand=tuple(tint.color_a if tint else owner.color),
                                        hue=owner.hue,saturation=owner.saturation,neutral=tuple(owner.neutral),keep=owner.keep_light/100,owner=owner.name))
         legacy = [owner.grad1, owner.grad2]
         if i >= 0 and owner.fill_type == "GRADIENT":
             legacy.insert(0,owner.ramp)
         for g in legacy:
             if g == selected or (g.opacity and (g.enabled or i >= 0 and g == owner.ramp)):
-                operations.append(dict(kind=int(g == selected),fill=g,box=box,mask=mask,domain=mask,owner=owner.name if i>=0 else ''))
+                operations.append(dict(kind=int(g == selected),fill=g,box=box,mask=mask,domain=domain,owner=owner.name if i>=0 else ''))
                 found |= g == selected
         layers = [g for j,g in enumerate(owner.layers) if g != tint and
                   (g == selected or g.enabled and g.opacity and
@@ -283,15 +317,13 @@ def _operations(settings, selected, alpha, factors, window, active):
         mode = -1 if owner.stack_mode == "PASS" else FILL_MODES[owner.stack_mode]
         operations.append(dict(kind=2,mode=mode))
         for g in layers:
-            operations.append(dict(kind=int(g == selected),fill=g,box=box,mask=mask if mode == -1 else None,domain=mask,owner=owner.name if i>=0 else ''))
+            operations.append(dict(kind=int(g == selected),fill=g,box=box,mask=mask if mode == -1 else None,domain=domain,owner=owner.name if i>=0 else ''))
             found |= g == selected
-        operations.append(dict(kind=3,mode=mode,amount=owner.stack_opacity/100,mask=mask if mode != -1 else None,owner=owner.name if i>=0 else ''))
+        operations.append(dict(kind=3,mode=mode,amount=owner.stack_opacity/100,mask=mask if mode != -1 else None,domain=domain,owner=owner.name if i>=0 else ''))
     return operations if found or selected is None else None
 
 
-def _tile_window(domain, shape):
-    if domain is None:
-        return slice(0,shape[0]),slice(0,shape[1])
+def _tile_window(domain):
     # Only the extrema matter. Dense masks used to allocate two int64
     # arrays as long as the number of covered pixels for every layer.
     covered=domain!=0
@@ -564,21 +596,23 @@ def begin(context, ui, g, path=None, *, adjustment=None, all_objects=False, targ
     if grade.light_edits(settings) and ops.lighting_for(scene) is None:
         return
     if not raw_input and prefix is not None and prefix[0] == ops._prefix_signature(scene):
-        source,factors = prefix[1:]
+        source = prefix[1]
     else:
-        source,factors = _clean_base(settings),{}
+        source = _clean_base(settings)
         if raw_input or source is None:
             from . import raw_preview
             colorspace=raw_preview.key(scene)
             if colorspace is None or ops.raw_preview_source is None:
                 return
             source=ops.raw_preview_source
-            factors=prefix[2] if prefix is not None else {}
             raw_input=True
     if source is None or source.shape[:2] != alpha.shape:
         return
     owner = settings.items[path[1]] if path[0] == "mask" else settings
     feather_names=set(targets or (owner.name,)) if adjustment=='feather' and path[0]=='mask' else set()
+    if not raw_input and prefix is not None and source is not prefix[1]:
+        prefix = None
+    factors = _replay_factors(scene, alpha, prefix)
     actual_factors=factors
     if feather_names:
         factors=dict(factors)
@@ -599,7 +633,9 @@ def begin(context, ui, g, path=None, *, adjustment=None, all_objects=False, targ
         active,window = np.ones_like(alpha), (slice(0,size[1]),slice(0,size[0]))
     if not active.any():
         return
-    operations = _operations(settings,g,alpha,factors,window,active)
+    raw_domains = {} if raw_input else None
+    full_domain = slice(0,active.shape[0]),slice(0,active.shape[1])
+    operations = _operations(settings,g,alpha,factors,window,active,raw_domains)
     if operations is None:
         return
     if not operations:
@@ -629,7 +665,7 @@ def begin(context, ui, g, path=None, *, adjustment=None, all_objects=False, targ
                     continue
         elif op['kind'] not in (3,4) or op.get('mask') is None:
             continue
-        tiles.append((i,_tile_window(op.get('domain',op.get('mask')),active.shape)))
+        tiles.append((i,op['domain'] or full_domain))
     packed=_pack_tiles(tiles,active.shape)
     if packed is None:
         return
@@ -669,7 +705,7 @@ def begin(context, ui, g, path=None, *, adjustment=None, all_objects=False, targ
                 return
             if kind == 1:
                 unit_weight = mask is None
-                weight = mask if mask is not None else active
+                weight = _tile_pixels((mask,op['domain']),full_domain) if mask is not None else active
                 metadata[0,i] = kind,FILL_MODES[fill.mode],-1,0
                 continue
             if i in aliases:
@@ -679,7 +715,7 @@ def begin(context, ui, g, path=None, *, adjustment=None, all_objects=False, targ
             slot,(ty,tx),(ax,ay)=tile_map[i]
             tile_shape=(ty.stop-ty.start,tx.stop-tx.start)
             tile_window=(slice(y.start+ty.start,y.start+ty.stop),slice(x.start+tx.start,x.start+tx.stop))
-            tile_mask=mask[ty,tx] if mask is not None and not op['dynamic_mask'] else None
+            tile_mask=None if op['dynamic_mask'] else mask
             metadata[0,i] = kind,FILL_MODES[fill.mode],slot,0
             metadata[4,i] = ax,ay,tx.start,active.shape[0]-ty.stop
             metadata[5,i,:2] = tile_shape[1],tile_shape[0]
@@ -701,7 +737,7 @@ def begin(context, ui, g, path=None, *, adjustment=None, all_objects=False, targ
             if mask is not None:
                 slot,(ty,tx),(ax,ay)=tile_map[i]
                 value = np.zeros((ty.stop-ty.start,tx.stop-tx.start,4),np.float32)
-                value[...,3] = mask[ty,tx][::-1]
+                value[...,3] = mask[::-1]
                 metadata[4,i] = ax,ay,tx.start,active.shape[0]-ty.stop
                 metadata[5,i,:2] = value.shape[1],value.shape[0]
                 samples.append((value,(ax,ay)))
@@ -727,19 +763,12 @@ def begin(context, ui, g, path=None, *, adjustment=None, all_objects=False, targ
         colorspace=raw_preview.key(scene)
         raw_tiles=[]
         feather_tiles={}
-        for item in settings.items:
-            if not item.enabled:
-                continue
-            packed_mask=_raw_tile(_coverage(item,alpha,factors),window,active)
-            if packed_mask is None:
-                return
-            if packed_mask is not False:
-                mask,tile=packed_mask
-                if item.name in feather_names:
-                    actual=_mask_in_roi(_coverage(item,alpha,actual_factors),window,active)
-                    if actual is None:return
-                    mask=np.zeros_like(mask) if actual is False else actual[tile]
-                raw_tiles.append((item.name,mask,tile))
+        for name,(mask,tile) in raw_domains.items():
+            if name in feather_names:
+                actual=_intersection(_coverage(settings.items[name],alpha,actual_factors),window,active)
+                if actual is None:return
+                mask=np.zeros_like(mask) if actual is False else _tile_pixels(actual,tile)
+            raw_tiles.append((name,mask,tile))
         pack=_pack_tiles([(name,tile) for name,_,tile in raw_tiles],active.shape)
         if pack is None:
             return
@@ -823,12 +852,12 @@ def adjust(scene,ui,*,curve=None):
             stored=ops.preview_masks.get(item.name)
             if stored is None:return False
             changed=gradient_mask.factor(*stored,ops.preview_masks[None],item.feather)
-            mask=_mask_in_roi(changed,state['mask_window'],state['mask_active'])
+            ax,ay,ty,tx=tile
+            mask=_tile_pixels(_intersection(changed,state['mask_window'],state['mask_active']),(ty,tx))
             if mask is None:
                 return False
-            ax,ay,ty,tx=tile
             w,h=tx.stop-tx.start,ty.stop-ty.start
-            state['raw_atlas_current'][ay:ay+h,ax:ax+w]=0. if mask is False else mask[ty,tx][::-1]
+            state['raw_atlas_current'][ay:ay+h,ax:ax+w]=0. if mask is False else mask[::-1]
     end=state['stack_indices'].get('')
     if end is not None:
         state['metadata'][0,end,3]=scene.crypto_color.stack_opacity/100
@@ -1661,7 +1690,7 @@ def _local_from_global(scene,key,adjustment,colorspace):
     owner=settings.items[path[1]]
     if (not owner.enabled or settings.glare or settings.compare or not _same_parent(scene,full,colorspace)):
         return
-    factors=ops.display_prefix[2] if ops.display_prefix is not None else {}
+    factors=_replay_factors(scene,ops.preview_masks[None],ops.display_prefix)
     coverage=_coverage(owner,ops.preview_masks[None],factors)
     if coverage is None:return
     active,(ys,xs)=coverage
@@ -1896,7 +1925,7 @@ def _refresh_picked_fill(scene,colorspace,cache):
                 if path[0]=='mask':
                     box=tuple(owner.bbox)
                     if owner.stack_mode=='PASS':
-                        factors=ops.display_prefix[2] if ops.display_prefix is not None else {}
+                        factors=_replay_factors(scene,ops.preview_masks[None],ops.display_prefix)
                         coverage=_coverage(owner,ops.preview_masks[None],factors)
                         if coverage is None:continue
                         factor,(ys,xs)=coverage
@@ -1919,6 +1948,17 @@ def _refresh_picked_fill(scene,colorspace,cache):
         if state.get('raw_input'):state['fixed']=new
         _ready[slot]=((prior[0],*revision),state)
     return bool(bases)
+
+
+def _prime_viewer(scene,viewer):
+    """Separate large settled Viewer reads from replay uploads, including rebase."""
+    source=ops.raw_preview_source
+    if (scene.crypto_color.light_pass and viewer.has_data
+            and tuple(viewer.size)==source.shape[1::-1] and source.nbytes>=16*1024**2
+            and (_viewer_cache is None or _viewer_cache[0]!=_viewer_key(scene,viewer))):
+        _viewer_pixels(scene,viewer)
+        return True
+    return False
 
 
 def warmup(context,ui,cache,*,global_only=False,blend_path=None):
@@ -1993,12 +2033,7 @@ def warmup(context,ui,cache,*,global_only=False,blend_path=None):
     slot=_ready_slot(key)
     # Prime the CPU snapshot on its own idle draw. Do not mark the target
     # attempted or hold a partial replay. A press can still begin immediately.
-    if (slot=='global' and not blend_path and scene.crypto_color.light_pass
-            and _reuse is None and slot not in _refresh and viewer.has_data
-            and tuple(viewer.size)==ops.raw_preview_source.shape[1::-1]
-            and ops.raw_preview_source.nbytes>=16*1024**2
-            and (_viewer_cache is None or _viewer_cache[0]!=_viewer_key(scene,viewer))):
-        _viewer_pixels(scene,viewer)
+    if slot=='global' and not blend_path and _prime_viewer(scene,viewer):
         return True
     _warm_attempt[slot]=key
     _ready.pop(slot,None)
@@ -2218,20 +2253,16 @@ def _warm_lighting(scene,ui,cache,state):
     index=session.names.index(target[1])
     preferred=(hover[-1].removeprefix('light_') if hover and hover[0] in {'slider','light_color'}
                and isinstance(hover[-1],str) else None)
-    if state.get('light_target')!=(state['version'],index):
-        state['light_target']=(state['version'],index)
-        state['light_warmed']=set()
     keys=[]
     if target==getattr(ui,"advanced",None):
         keys=[key for key in grade.LIGHT_PASSES if session.influence[index].get(key,0.)>0.]
         keys.sort(key=lambda key:(key!=preferred,-session.influence[index][key]))
-    if selection:keys[:0]=light_preview.SELECTION_PLANES
+    if selection:
+        position=1 if keys and keys[0]==preferred else 0
+        keys[position:position]=light_preview.SELECTION_PLANES
+    if not keys:return
     state.setdefault('light_base_tex',state['under_tex'])
-    for key in keys:
-        if key in state['light_warmed']:continue
-        state['light_warmed'].add(key)
-        light_preview.warm(state,cache,session,index,key)
-        return True
+    return light_preview.warm_next(state,cache,session,index,keys)
 
 
 def _light_input(state,cache):

@@ -119,14 +119,19 @@ def exercise():
     p._inspect(st,path)
     f.area.tag_redraw()
     yield .65
+    deadline=time.monotonic()+2.
+    while ui.anim.moving("inspector") or ui.anim.moving("side_fold"):
+        assert time.monotonic()<deadline, "Image Fill failed to finish opening"
+        yield .02
     assert f.hit(("enableuv",)) and f.hit(("image",)+path)
     def check_insets(key):
         _,x,y,w,h,_=next(hit for hit in ui.hits if hit[0]==key)
         left,bottom,width,_=ui.side_box
         u=width/p.WIDTH
         edge=x-left
-        assert abs(edge-(left+width-x-w))<1
-        assert abs(edge+h/2-p.design.PANEL_RADIUS*u)<1
+        f.result.setdefault("image_insets",[]).append((edge,left+width-x-w,y-bottom,h,width))
+        assert abs(edge-(left+width-x-w))<1, (key,edge,left+width-x-w,ui.side_box)
+        assert abs(edge+h/2-p.design.PANEL_RADIUS*u)<1, (key,edge,h,u)
         if not g.image:assert abs(y-bottom-edge)<1, (key,edge,y-bottom)
     check_insets(("image",)+path)
     g.image = bpy.data.images.new("Test map",width=32,height=32)

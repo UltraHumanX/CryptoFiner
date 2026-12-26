@@ -2,6 +2,7 @@
 import os
 import hashlib
 import sys
+import tempfile
 import time
 from pathlib import Path
 import numpy as np
@@ -20,19 +21,25 @@ def check_outputs(scene, image, item):
     links = [n for n in tree.nodes if n.type=="IMAGE" and n.image==image]
     assert len(links)>=len(item.layers), len(links)
     assert all(g.image==image for g in item.layers) and tuple(image.size)==(6622,3157)
-    def digest(path):
+    def digest(path, *, live=True):
         source=bpy.data.images.load(str(path),check_existing=False)
         try:
             assert tuple(source.size)==(2000,2000)
             pixels=np.empty(len(source.pixels),np.float32)
             source.pixels.foreach_get(pixels)
-            if os.getenv("CF_FRAMES"):
+            if live and os.getenv("CF_FRAMES"):
                 target=Path(os.environ["CF_FRAMES"])/("export-"+Path(path).stem+".npy")
                 if not target.exists():
                     np.save(target,pixels.reshape(2000,2000,4))
             return hashlib.sha256(pixels).hexdigest()
         finally:
             bpy.data.images.remove(source)
+    if hasattr(f, "fixed_input"):
+        viewer = ops.graded_image()
+        pixels = np.empty((2000, 2000, 4), np.float32)
+        viewer.pixels.foreach_get(pixels.ravel())
+        fixed, changed = f.fixed_input("export-viewer", pixels)
+        del pixels
     saved=folder/"test-save.png"
     assert bpy.ops.crypto_color.save_graded(filepath=str(saved))=={"FINISHED"}
     sent=[]
@@ -75,6 +82,24 @@ def check_outputs(scene, image, item):
         f.result["copy_original"]=True
     f.result["output_pixels"] = captured
     f.result.update(save_original=True,photoshop_payload=True)
+    if hasattr(f, "fixed_input"):
+        control = f.result["export_control"] = dict(viewer_changed=changed, pixels=[])
+        proxy = bpy.data.images.new("Export control", width=2000, height=2000,
+                                    alpha=True, float_buffer=True)
+        try:
+            proxy.alpha_mode = "PREMUL"
+            proxy.pixels.foreach_set(fixed.ravel())
+            proxy.update()
+            check = np.empty_like(fixed)
+            proxy.pixels.foreach_get(check.ravel())
+            np.testing.assert_array_equal(check, fixed)
+            with tempfile.TemporaryDirectory() as temp:
+                for fast in (True, False):
+                    path = Path(temp) / ("save.png" if fast else "send.png")
+                    ops._save_render(proxy, scene, str(path), "PNG16", fast=fast)
+                    control["pixels"].append(digest(path, live=False))
+        finally:
+            bpy.data.images.remove(proxy)
 
 
 def exercise():
@@ -193,6 +218,7 @@ def exercise():
         assert ui.drag_preview and ui.drag_preview["stationary_tex"] is atlas
         original = layer.opacity
         frames = []
+        inputs = {}
         intervals = []
         requested = 0
         try:
@@ -224,6 +250,9 @@ def exercise():
                 yield .08
                 assert ui.drag_preview and ui.drag_preview["stationary_tex"] is atlas
                 frames.append(np.array(ui.drag_preview["output"].read(), dtype=np.float32, copy=True))
+                if hasattr(f, "replay_layer"):
+                    f.replay_layer(ui.drag_preview, paint, count, index, inputs)
+            inputs.clear()
             assert not np.array_equal(*frames[:2]), (count,paint)
             assert all(np.isfinite(frame).all() for frame in frames)
             hashes = [hashlib.sha256(frame).hexdigest() for frame in frames]

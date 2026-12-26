@@ -138,15 +138,6 @@ COLOR_SLIDERS = (
     ("g_hue", "Hue", -0.5, 0.5, "%+.2f"),
     ("g_saturation", "Saturation", 0.0, 2.0, "%.2f"),
 )
-MASK_TUNE_SLIDERS = (
-    ("exposure", "Exposure", -3.0, 3.0, "%+.2f"),
-    ("highlights", "Highlights", -100.0, 100.0, "%+.0f"),
-    ("shadows", "Shadows", -100.0, 100.0, "%+.0f"),
-    ("hue", "Hue", -0.5, 0.5, "%+.2f"),
-    ("saturation", "Saturation", 0.0, 2.0, "%.2f"),
-)
-SECTION_SLIDERS = {"light": LIGHT_SLIDERS, "tones": TONE_SLIDERS, "color": COLOR_SLIDERS, "levels": LEVEL_SLIDERS,
-                   "effects": VIGNETTE_SLIDERS + GLARE_SLIDERS, "mask_tune": MASK_TUNE_SLIDERS}
 
 
 COMMON_ADJUSTMENTS=(*LIGHT_SLIDERS[:2],COLOR_SLIDERS[3],*COLOR_SLIDERS[:2],*TONE_SLIDERS[:2])
@@ -155,7 +146,9 @@ LOCAL=tuple((k[2:],*rest) for k,*rest in PRIMARY if k not in {"g_brightness","g_
 ADJUSTMENT_SPECS=frozenset((*PRIMARY,*LOCAL))
 # Offset keeps its three-decimal input and global scope.
 LEVEL_ADJUSTMENTS=LIGHT_SLIDERS[3:4]
-SECTION_SLIDERS.update(light=(*PRIMARY,LIGHT_SLIDERS[4]),mask_tune=LOCAL,levels=LEVEL_SLIDERS+LEVEL_ADJUSTMENTS)
+SECTION_SLIDERS = {"light": (*PRIMARY,LIGHT_SLIDERS[4]), "mask_tune": LOCAL,
+                   "levels": LEVEL_SLIDERS+LEVEL_ADJUSTMENTS, "effects": VIGNETTE_SLIDERS+GLARE_SLIDERS,
+                   "tones": TONE_SLIDERS, "color": COLOR_SLIDERS}
 CONFIG_FIELDS=("compare","grade_view")
 FX_FIELDS=("grain","glare","glare_tint")+tuple(s[0] for s in SECTION_SLIDERS["effects"])
 BG_FIELDS=("enabled","include_output","shadow_strength","paint","color_a","offset","color_b","kind","pos_a","pos_b","alpha_a","alpha_b","scale","angle")
@@ -169,7 +162,7 @@ def _changed(owner,fields):
             if any(abs(a-b)>1e-6 for a,b in zip(current,prop.default_array)):return True
         elif current!=prop.default:return True
     return False
-TUNE_FIELDS={q[0] for q in MASK_TUNE_SLIDERS+LOCAL}|{"feather"}
+TUNE_FIELDS={q[0] for q in LOCAL}|{"feather"}
 class State:
     """What the panel remembers between redraws; none of it belongs in the file."""
 
@@ -1161,12 +1154,11 @@ def _section(c, key, label, note="", reset=False):
     if c.dry:
         c.measure_reveal(key,ui.open.get(key,False))
     progress=c.ranges[key][0]
-    h=54-(8*progress if key in {"mask_tune","light","effects"} else 0)
+    h=54-(8*progress if key in {"mask_selection","mask_tune","light","effects"} else 0)
     _gap(c,h)
     y=c.y-(54-h)*u
     if key!="light":
-        full=key in {"light","mask_tune"}
-        c.shape(c.px if full else c.x0,y+54*u,c.pw if full else c.x1-c.x0,2*u,LINE)
+        c.shape(c.x0,y+54*u,c.x1-c.x0,2*u,LINE)
     fold=("section",key)
     c.text(c.x0,y+22*u,label,TEXT,design.TYPE_BODY)
     right=c.x1-22*u
@@ -1238,6 +1230,7 @@ def _sliders(c, key, label, path, specs):
         for i,spec in enumerate(specs):
             if i==len(COMMON_ADJUSTMENTS):_gap(c,10)
             _slider(c, path, spec)
+        _gap(c,design.HEADER_INSET)
 
 
 
@@ -2219,7 +2212,7 @@ def _palette_target(settings,path):
 def _pipette(c, right, y, key, *, header=False):
     u = c.u
     on = ui.pick is not None
-    _icon(c,"dropper",right-10*u,y+12*u,design.ICON_ACTION,key=key,ink=TEXT if on or c.hovered(key) else MUTED)
+    _icon(c,"dropper",right-10*u,y+12*u,design.ICON_ACTION,key=key,ink=TEXT if on else _hover(c,key,MUTED,TEXT))
     if header:c.hit(key,right-30*u,y-8*u,40*u,40*u)
     else:c.hit(key,right-24*u,y,28*u,24*u)
 
@@ -2517,6 +2510,11 @@ def _selection_palette(item, colors):
     return result+extra
 
 
+def _selection_hint(c,message):
+    _gap(c,design.SETTING_STEP)
+    c.text(c.x0,c.y+design.PAD*c.u,c.fit(message,c.x1-c.x0,design.TYPE_VALUE),MUTED,design.TYPE_VALUE)
+
+
 def _selection_controls(c,settings):
     index=settings.index
     item=settings.items[index]
@@ -2525,52 +2523,43 @@ def _selection_controls(c,settings):
         u=c.u
         session=ops.lighting_for(settings.id_data)
         if session is None:
-            _gap(c,32)
             message=("Render with Cycles Light Passes" if not settings.light_pass
                      else ops.lighting_unavailable(settings.id_data))
-            c.text(c.x0,c.y+11*u,message,MUTED,design.TYPE_VALUE)
+            _selection_hint(c,message)
             continue
         colors=session.mixer.palettes[index]
         diffuse=session.influence[index]
         if not any(diffuse.get(k,0.)>0. for k in ("diffuse_direct","diffuse_indirect")):
-            _gap(c,32)
-            c.text(c.x0,c.y+11*u,"No diffuse light on this object",MUTED,design.TYPE_VALUE)
+            _selection_hint(c,"No diffuse light on this object")
             continue
         swatches=_selection_palette(item,colors)
         n=min(item.selection_index,len(item.selections)-1)
         rule=item.selections[n] if n>=0 else None
         source=tuple(rule.source_color) if rule else None
-        _gap(c,24)
+        _gap(c,design.BUTTON_HEIGHT)
         if not c.dry:
-            step=(c.x1-c.x0-32*u)/selection_colors.LIMIT
+            row=design.BUTTON_HEIGHT*u
+            cy=c.y+row/2
+            step=(c.x1-c.x0-row)/selection_colors.LIMIT
             for j,rgb in enumerate(swatches):
                 key=("selection_swatch",*target,rgb)
                 x=c.x0+j*step
                 cx=x+step*.5
                 radius=10*u
                 if source==rgb:
-                    c.shape(cx-14*u,c.y-2*u,28*u,28*u,PANEL,14*u,edge=TEXT,edge_w=1.5)
-                _elastic(c,key,cx-radius,c.y+2*u,2*radius,2*radius,(*selection_colors.display(rgb),1.),
-                         radius,edge=(*TEXT[:3],.65 if c.hovered(key) else .25),edge_w=1)
-                c.hit(key,x,c.y-4*u,step,32*u)
-            _pipette(c,c.x1,c.y,("selection_pick",*target))
+                    c.shape(cx-14*u,cy-14*u,28*u,28*u,PANEL,14*u,edge=TEXT,edge_w=1.5*u)
+                _elastic(c,key,cx-radius,cy-radius,2*radius,2*radius,(*selection_colors.display(rgb),1.),
+                         radius,edge=_hover(c,key,TRACK,MUTED),edge_w=u)
+                c.hit(key,x,c.y,step,row)
+            _pipette(c,c.x1,cy-12*u,("selection_pick",*target))
         if rule is None:
-            _gap(c,40)
-            c.text(c.x0,c.y+12*u,"Choose a swatch or sample the object",MUTED,design.TYPE_VALUE)
+            _selection_hint(c,"Choose a swatch or sample the object")
             continue
         path=("selection",*target,n,source)
-        _gap(c,46)
-        key=("selection_color",*target,n,source)
-        color=tuple(rule.replacement)
-        if not c.dry:
-            c.text(c.x0,c.y+10*u,"Replace Color",TEXT,design.TYPE_BODY)
-            w=134*u
-            x=c.x1-w
-            _elastic(c,key,x,c.y,w,32*u,_hover(c,key,PILL,ROW),16*u)
-            c.shape(x+9*u,c.y+6*u,20*u,20*u,(*color,1.),10*u,edge=EDGE,edge_w=1)
-            c.text(x+38*u,c.y+10*u,_hex(color),TEXT,design.TYPE_VALUE)
-            c.hit(key,x,c.y,w,32*u)
-        _gap(c,6)
+        _gap(c,design.HEADER_INSET-design.SETTING_INSET)
+        _setting_row(c,"Replace Color",_hex(rule.replacement),("selection_color",*target,n,source),
+                     icon="bucket",rgb=rule.replacement)
+        _gap(c,design.SETTING_INSET)
         for spec in _SELECTION_SLIDERS:_slider(c,path,spec)
         _gap(c,design.BUTTON_HEIGHT+10)
         half=(c.x1-c.x0-8*u)/2
@@ -2578,7 +2567,7 @@ def _selection_controls(c,settings):
         _button(c,c.x0,half,c.y,"Hide Mask" if showing else "Show Mask",
                 ("selection_show",*path[1:]),showing)
         _button(c,c.x0+half+8*u,half,c.y,"Remove",("selection_remove",*path[1:]))
-        _gap(c,15)
+        _gap(c,design.HEADER_INSET)
 
 
 def _close_selection_wheel():
@@ -2672,7 +2661,6 @@ def _mask_detail(c, settings):
     _gap(c,19)
     _selection_controls(c,settings)
     _sliders(c,"mask_tune","Light & Color",path,LOCAL)
-    _gap(c,10)
     # A curve belongs to the selected object even when other rows are marked.
     owner=settings.items[settings.index]
     node=grade.curve_node(settings.id_data,settings.index)
@@ -3196,7 +3184,6 @@ def _picture_tab(c, settings, context):
     u = c.u
     path = ("picture",)
     _sliders(c,"light","Light & Color",path,SECTION_SLIDERS["light"])
-    _gap(c,16*c.ranges["light"][0])
     has_layers=bool(settings.layers or settings.grad1.enabled or settings.grad2.enabled)
     for _ in _section(c,"gradients","Global Layers",reset=has_layers):
         _gradients(c,settings,"legacy",path)
@@ -3390,8 +3377,8 @@ def _mask_tab(c, settings, context):
         if ui.no_active or not 0<=settings.index<n:
             _gap(c,35)
             c.text(c.x0,c.y+13*u,"Select a scene object to edit its settings.",MUTED,design.TYPE_VALUE)
+            _gap(c,4)
         else:_mask_detail(c,settings)
-        _gap(c,4)
     else:
         empty=not any(ob.type not in {"CAMERA","LIGHT","EMPTY"} for ob in context.scene.objects)
         if empty:
@@ -3405,7 +3392,7 @@ def _mask_tab(c, settings, context):
 def _add_button(c,base):
     u=c.u
     action=("addlayer",)+base
-    x=c.px+16*u
+    x=c.px+design.HEADER_INSET*u
     _action_atom(c,action,x,c.y,(WIDTH-2*design.HEADER_INSET)*u,
                  "Add Effect" if base[0]=="mask" else "Add Layer",_hover(c,action),
                  size=design.TYPE_BODY,pop=getattr(c,"add_wave",0.),icon="add")
@@ -3445,7 +3432,10 @@ def _prepare_footer(c, settings):
 
 def _footer(c, settings):
     u=c.u
-    x=c.px+16*u
+    inset=design.HEADER_INSET*u
+    x=c.px+inset
+    width=c.pw-2*inset
+    gap=6*u
     amount=max(0.,c.progress)
     if amount>0:
         c.y-=56*u*amount
@@ -3453,16 +3443,17 @@ def _footer(c, settings):
             inherited=c.alpha
             c.alpha=inherited*min(1.,amount)
             bottom=c.y
-            c.y=bottom+16*u
+            c.y=bottom+inset
             if c.add:
                 _add_button(c,("mask",settings.index))
             else:
+                w=(width-gap)/2
                 for i,label in enumerate(("Copy Adjustments","Paste Adjustments")):
                     k=("paste_adj" if i else "copy_adj",)
                     enabled=c.apply and (not i or bool(getattr(ui,"adjustments",None)))
-                    bx=x+167*i*u
+                    bx=x+(w+gap)*i
                     fill=_hover(c,k,FILLED if i else PILL,ACCENT_HOT if i else ROW) if enabled else PILL
-                    _action_atom(c,k,bx,c.y,161*u,label,fill,TEXT if enabled else FAINT,
+                    _action_atom(c,k,bx,c.y,w,label,fill,TEXT if enabled else FAINT,
                                  design.TYPE_BODY,hit=enabled,pop=c.wave)
             c.y=bottom
             c.alpha=inherited
@@ -3470,9 +3461,9 @@ def _footer(c, settings):
     h=108*u
     c.shape(c.px,c.y-h,c.pw,h,PANEL,design.PANEL_RADIUS*u)
     _gap(c,56)
-    w=316*u/3
+    w=(width-2*gap)/3
     for i,(label,key) in enumerate((("Compare","compare"),("Copy","copy_image"),("Save","save"))):
-        a=x+i*(w+6*u)
+        a=x+i*(w+gap)
         on=i==0 and (ui.wipe is not None or settings.compare)
         fill=_hover(c,(key,),TEXT,TEXT_DOWN) if i==2 else _hover(c,(key,),FILLED if on else PILL)
         shimmer = _copy_shimmer(ui.anim.now()) if i == 1 and not c.dry else (0.,0.)
@@ -4006,62 +3997,6 @@ def _uv_interior(x,y):
     if np.max(np.abs(inverse@((x,y)-data[0])))<=scale*.5:return data
 
 
-def _uv_grip(c,center,point):
-    """Keep the grip on its original ray when zoom or a tool covers the end.
-    Only the hit location moves inward. The projected outline and pivot stay put."""
-    pad=15*c.u
-    cx,cy=center
-    dx,dy=point-center
-    t=1.
-    for origin,direction,span in ((cx,dx,c.width),(cy,dy,c.height)):
-        if direction>0:t=min(t,(span-pad-origin)/direction)
-        elif direction<0:t=min(t,(pad-origin)/direction)
-    # Layout follows overlays. Use only the most recently presented bounds.
-    bounds=getattr(ui,"presented",None)
-    if bounds:
-        for box in (bounds.box,bounds.side_box,bounds.advanced_box,bounds.sheet_box):
-            if not box:continue
-            x,y,w,h=box
-            enter,leave=0.,t
-            for origin,direction,low,high in ((cx,dx,x-pad,x+w+pad),(cy,dy,y-pad,y+h+pad)):
-                if not direction:
-                    if not low<=origin<=high:leave=-1.
-                    continue
-                a,b=(low-origin)/direction,(high-origin)/direction
-                enter=max(enter,min(a,b))
-                leave=min(leave,max(a,b))
-            if 0.<enter<=leave:t=enter
-    return center+(point-center)*t if 0.<t<1. else point
-
-
-def _uv_exposed(c,point,avoid=None):
-    """Keep the two round controls usable even when the pivot is behind a tool."""
-    pad=15*c.u
-    bounds=getattr(ui,"presented",None)
-    obstacles=[]
-    if bounds:
-        for box in (bounds.box,bounds.side_box,bounds.advanced_box,bounds.sheet_box):
-            if box:
-                x,y,w,h=box
-                obstacles.append((x-pad,y-pad,x+w+pad,y+h+pad))
-    if avoid is not None:
-        x,y=avoid
-        obstacles.append((x-2*pad,y-2*pad,x+2*pad,y+2*pad))
-    def clear(x,y):
-        return (pad<=x<=c.width-pad and pad<=y<=c.height-pad
-                and not any(l<x<r and b<y<t for l,b,r,t in obstacles))
-    if clear(*point):return point
-    # Adjacent inspectors can overlap when padded. Test their joint boundary
-    # instead of pushing the grip back and forth between the two panels.
-    xs=[point[0],pad,c.width-pad]
-    ys=[point[1],pad,c.height-pad]
-    for l,b,r,t in obstacles:
-        xs.extend((l,r))
-        ys.extend((b,t))
-    options=((x,y) for x in xs for y in ys if clear(x,y))
-    return np.asarray(min(options,key=lambda q:math.dist(q,point),default=point))
-
-
 def _image_handles(c,context,settings):
     path=ui.image_move
     if not path:return
@@ -4081,25 +4016,15 @@ def _image_handles(c,context,settings):
     mid=(points[2]+points[3])*.5
     delta=mid-center
     arm=delta*(25*u/max(.001,np.linalg.norm(delta)))
-    pivot=_uv_exposed(c,center)
-    knob=_uv_grip(c,center,mid+arm)
-    if pivot is not center or math.dist(knob,pivot)<30*u:
-        knob=_uv_exposed(c,mid+arm,pivot)
-    guide(knob-arm,knob)
-    if pivot is not center:guide(pivot,center)
-    for kind,point,r in (("uvdrag",pivot,5),("uvrotate",knob,6)):
+    knob=mid+arm
+    guide(mid,knob)
+    for kind,point,r in (("uvdrag",center,5),("uvrotate",knob,6)):
         x,y=point
         key=(kind,)+path
         radius=r*u
         c.shape(x-radius,y-radius,2*radius,2*radius,TEXT,radius,edge=ACCENT_DOWN,edge_w=2*u)
         c.hit(key,x-10*u,y-10*u,20*u,20*u,data)
-    for corner in points:
-        grip=_uv_grip(c,center,corner)
-        if min(math.dist(grip,pivot),math.dist(grip,knob))<20*u:continue
-        if grip is not corner:
-            direction=corner-center
-            guide(grip,grip+direction*(13*u/max(.001,np.linalg.norm(direction))))
-        x,y=grip
+    for x,y in points:
         key=("uvscale",)+path
         c.shape(x-5*u,y-5*u,10*u,10*u,TEXT,2*u,edge=ACCENT_DOWN,edge_w=1.5*u)
         c.hit(key,x-9*u,y-9*u,18*u,18*u,data)
@@ -5333,7 +5258,7 @@ def _tool_header(c,x,top,w,title,close,*,actions=1):
 
 _LIGHT_LABELS = (("glossy_direct","Highlights"),("glossy_indirect","Reflections"),
                  ("diffuse_direct","Direct Light"),("diffuse_indirect","Bounce"),
-                 ("transmission_direct","Trans. Direct"),("transmission_indirect","Trans. Indirect"),
+                 ("transmission_direct","Glass Direct"),("transmission_indirect","Glass Indirect"),
                  ("emission","Emission"))
 
 
@@ -5455,7 +5380,7 @@ def _draw_advanced(c,settings,px,top):
     w=max(WIDTH*u,(2*inset+controls)*u+widest)
     setup=not settings.light_pass and settings.id_data.render.engine=="CYCLES"
     name_step=design.SLIDER_STEP
-    footer=16+design.BUTTON_HEIGHT
+    footer=design.HEADER_INSET+design.BUTTON_HEIGHT
     body=(len(rows)*design.SLIDER_STEP+footer if rows else
           design.SWITCH_STEP*setup+design.SLIDER_STEP)
     h=(design.TOOL_HEADER_HEIGHT+name_step+body+design.HEADER_INSET)*u
@@ -5490,7 +5415,7 @@ def _advanced_body(c,target,path,item,rows,setup,message,tint_step,footer):
         swatch=("light_color",*target,k)
         rgb=tuple(getattr(item,"light_color_"+k))
         _elastic(c,swatch,c.x0-u,c.y+4*u,18*u,18*u,(*rgb,1.),9*u,
-                 edge=(*TEXT[:3],.45 if c.hovered(swatch) else .22),edge_w=1)
+                 edge=_hover(c,swatch,TRACK,MUTED),edge_w=u)
         c.hit(swatch,c.x0-4*u,c.y,24*u,design.NUMBER_HEIGHT*u)
     _gap(c,footer)
     half=(c.x1-c.x0-8*u)/2
@@ -6884,7 +6809,8 @@ def _show_selection_mask(c,context,settings):
     if cached is None or cached[0]!=tag:
         window=slice(h-ys.stop,h-ys.start),xs
         data=session.mixer.diffuse("Diffuse Color",window)
-        data[...,3]=coverage[::-1]
+        selection_colors.straighten(data[...,:3],data[...,3])
+        data[...,3]=np.where(data[...,3]>selection_colors.MIN_ALPHA,coverage[::-1],0.)
         cached=_gpu["selection_coverage"]=(tag,drag_preview._texture(data))
     if "selection_mask_shader" not in _gpu:
         info=gpu.types.GPUShaderCreateInfo()

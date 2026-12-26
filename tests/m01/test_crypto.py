@@ -107,7 +107,7 @@ def check_light_worker():
              patch.object(crypto.exr, "read_header", wraps=crypto.exr.read_header) as parse, \
              patch.object(crypto.exr, "_read_part", wraps=crypto.exr._read_part) as batch:
             observed = []
-            decoded, session = worker(args, (123,), True, observed)
+            decoded, session = worker(args, (123,), True, observed, feathers=({}, 2.))
             read.assert_called_once()
             parse.assert_called_once()
             batch.assert_called_once()
@@ -115,6 +115,16 @@ def check_light_worker():
         assert "Left.Emission" in observed[0] and session.origin == (123,)
         assert not session.masks[0][0].flags.writeable
         np.testing.assert_array_equal(session.masks[0][0], [[.9375]])
+        feather, blurred, window = session.preview_factors["Box"]
+        assert feather == 2. and not blurred.flags.writeable
+        matte = decoded[3][0]
+        expected, bounds = env["gradient_mask"].factor(matte["mask"], matte["window"], decoded[4][...,3], 2.)
+        assert window == bounds
+        np.testing.assert_array_equal(blurred, expected)
+        _, crisp = worker(args, (123,), True, [], feathers=({"Box": 0.}, 2.))
+        assert crisp.preview_factors["Box"][1] is crisp.masks[0][0]
+        assert crisp.influence == session.influence
+        check_replay_factors(session, decoded, env["gradient_mask"])
         assert session.influence[0]["diffuse_direct"] == .25
         assert session.influence[0]["emission"] == .5
         assert session.influence[0]["transmission_direct"] == 0.
@@ -144,6 +154,38 @@ def check_light_worker():
         assert glass.influence[0]["diffuse_direct"] == .25
         assert all("Left." + name in observed[0] for name in env["light_mix"].TRANSMISSION)
         assert worker(args, (), False, [])[1] is None
+
+
+def check_replay_factors(session, decoded, gradient):
+    item = types.SimpleNamespace(name="Box", feather=2.)
+    scene = types.SimpleNamespace(session_uid=123, crypto_color=types.SimpleNamespace(light_pass=True, items=[item]))
+    matte = decoded[3][0]
+    alpha = decoded[4][..., 3]
+    current = session._replace(mask_version=7)
+    ops = types.SimpleNamespace(mask_map_version=7, lighting_for=lambda _: current,
+                                preview_masks={"Box": (matte["mask"], matte["window"])})
+    env = dict(ops=ops, gradient_mask=gradient)
+    tree = ast.parse((root / "drag_preview.py").read_text(encoding="utf-8"))
+    tree.body = [node for node in tree.body if isinstance(node, ast.FunctionDef)
+                 and node.name in ("_replay_factors", "_coverage")]
+    exec(compile(tree, "drag_preview.py", "exec"), env)
+    prepare, coverage = env["_replay_factors"], env["_coverage"]
+    native = np.zeros_like(alpha)
+    prefix = ((123,), decoded[4], {"Box": (2., native, (slice(None), slice(None)))})
+    with patch.object(gradient, "factor", wraps=gradient.factor) as factor:
+        assert coverage(item, alpha, prepare(scene, alpha, prefix))[0] is native
+        assert coverage(item, alpha, prepare(scene, alpha, None))[0] is session.preview_factors["Box"][1]
+        factor.assert_not_called()
+        assert not prepare(scene, alpha[:1], prefix)
+        ops.mask_map_version += 1
+        assert not prepare(scene, alpha, None)
+        ops.mask_map_version -= 1
+        item.feather = 3.
+        local = prepare(scene, alpha, prefix)
+        first = coverage(item, alpha, local)
+        assert coverage(item, alpha, local)[0] is first[0]
+        factor.assert_called_once()
+        assert session.preview_factors["Box"][0] == 2. and prefix[2]["Box"][0] == 2.
 
 
 check_light_worker()

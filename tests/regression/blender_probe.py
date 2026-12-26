@@ -92,6 +92,57 @@ f.result.update(
 )
 
 
+def fixed_input(name, live):
+    """Keep control inputs outside the live frame comparison directory."""
+    path = scene.parent / (case + "-" + name + ".npy")
+    if os.environ["CF_VARIANT"] != "repeat":
+        np.save(path, live)
+    reference = np.load(path, allow_pickle=False)
+    assert reference.shape == live.shape and reference.dtype == live.dtype
+    assert np.isfinite(reference).all() and np.isfinite(live).all()
+    return reference, int(np.count_nonzero(np.any(live != reference, axis=-1)))
+
+
+def replay_layer(state, paint, count, sample, inputs):
+    """Recalibrate the same gesture against the first run's Viewer and lit underlay."""
+    import gpu
+
+    d = f.p.drag_preview
+    rows = f.result.setdefault("layer_controls", [])
+    if sample == 0:
+        row = dict(paint=paint, count=count, pixels=[])
+        rows.append(row)
+        for key, name in (("base_tex", "viewer"), ("under_tex", "under")):
+            tex = state[key]
+            live = np.array(tex.read(), dtype=np.float32, copy=True).reshape(tex.height, tex.width, 4)
+            fixed, row[name + "_changed"] = fixed_input(f"{paint}-{count}-{name}", live)
+            inputs[key] = d._texture(fixed)
+        out = state["output"]
+        inputs["output"] = gpu.types.GPUTexture((out.width, out.height), format="RGBA32F")
+        inputs["fb"] = gpu.types.GPUFrameBuffer(color_slots=(inputs["output"],))
+    clone = dict(state, **inputs)
+    # under_tex already contains the final light mix. Reapplying it would
+    # replace the controlled input with a texture from the live session.
+    for key in ("shown", "calibrated", "correction_tex", "raw_previous_tex", "light_edits",
+                "bloom_pool", "bloom_revision", "bloom_threshold", "bloom_levels", "bloom_texture"):
+        clone.pop(key, None)
+    viewport, blend = gpu.state.viewport_get(), gpu.state.blend_get()
+    try:
+        d._render(clone, f.p._gpu, warm=True)
+        pixels = np.array(clone["output"].read(), dtype=np.float32, copy=True)
+        assert np.isfinite(pixels).all()
+        rows[-1]["pixels"].append(hashlib.sha256(pixels).hexdigest())
+    finally:
+        gpu.state.viewport_set(*viewport)
+        gpu.state.blend_set(blend)
+
+
+if case == "layers":
+    f.replay_layer = replay_layer
+elif case == "uv":
+    f.fixed_input = fixed_input
+
+
 def replay_gradient(d, state, cache, index, sample, inputs):
     """Redraw in a separate framebuffer with the first MSVC Viewer's exact pixels."""
     import gpu

@@ -28,8 +28,13 @@ def exercise():
         yield .025
     yield .45
     f.click(("compare",))
-    yield .5
+    # Measure rest with the same pointer state used at each zoom. The OS
+    # cursor can be directly over the newly created handle on first draw.
+    p.ui.keep_hover=f.time.perf_counter()+1.5
+    g.test_select(None,ctx,(3,-1))
+    yield .65
     assert p.ui.wipe==.5
+    assert p.ui.hover!=key
     rest=sizes[-1][2]
     x,_=f.hit(key)
     y=round(centers[-1])
@@ -47,6 +52,7 @@ def exercise():
     f.result["reach"]=[]
     for ratio in (.5,2.,1.):
         # Even the editor corner can fall within the projected radius.
+        p.ui.keep_hover=f.time.perf_counter()+1.5
         g.test_select(None,ctx,(3,-1))
         assert f.bpy.ops.image.view_zoom_ratio(ratio=ratio)=={"FINISHED"}
         yield .45
@@ -57,7 +63,7 @@ def exercise():
         reach=p.ui.wipe_zone[2]/2
         f.result["reach"].append(reach)
         assert abs(reach-1200*ratio)<1,(ratio,reach)
-        assert abs(sizes[-1][2]-rest)<.05
+        assert abs(sizes[-1][2]-rest)<.05,(ratio,rest,sizes[-1][2],p.ui.hover)
         for distance,low,high in ((1220,-2,2),(1040,2,7),(618,35,45),(32,76,84)):
             near=x-round(distance*ratio)
             g.test_select(None,ctx,(near,y))
@@ -147,6 +153,45 @@ def exercise():
     # from the real UV pass, including the first click after moving an image.
     frame=p.ui.uv_frame
     assert frame and p.ui.uv_hit is not None
+    # Inspector occlusion must never move a UV grip, even for one redraw.
+    def grips():
+        return [(k[0],x+w/2,y+h/2) for k,x,y,w,h,_ in p.ui.hits
+                if k[0] in {"uvdrag","uvrotate","uvscale"} and k[1:]==path]
+    original=grips()
+    _,cx,cy=next(grip for grip in original if grip[0]=="uvdrag")
+    _,_,width,height=p.ui.side_box
+    for left,covered in ((cx-width/2,True),(8*u,False)):
+        p._place_window(("side_drag",),left,cy-height/2,width,height,u)
+        f.area.tag_redraw()
+        for _ in range(12):
+            yield .035
+            assert grips()==original,(grips(),original)
+        assert p._inside(p.ui.side_box,cx,cy)==covered,(p.ui.side_box,cx,cy)
+        hit=p._find(cx,cy)[0]
+        assert (hit==("uvdrag",)+path)!=covered,(hit,p.ui.side_box,cx,cy)
+        suffix=".uv-covered.png" if covered else ".uv-revealed.png"
+        f.bpy.ops.screen.screenshot(filepath=str(f.output.with_suffix(suffix)))
+    f.result["uv_stationary_grips"]=True
+    # At high zoom the real handles can be offscreen. Their logical hits
+    # must stay on the projected corners, including the rotation arm.
+    import numpy as np
+    start_scale=layer.image_scale
+    layer.image_scale=400.
+    f.area.tag_redraw()
+    yield .45
+    (center,_),_,corners=p._uv_geometry(frame[1],p._frame_on_screen(ctx),layer)
+    mid=(corners[2]+corners[3])*.5
+    knob=mid+25*p.ui.overlay_scale*(mid-center)/np.linalg.norm(mid-center)
+    projected=np.vstack((center,knob,corners))
+    np.testing.assert_allclose([(x,y) for _,x,y in grips()],projected,atol=1.e-5)
+    outside=sum(not (0<=x<f.region.width and 0<=y<f.region.height) for x,y in projected)
+    assert outside, projected
+    f.result["uv_offscreen_grips"]=int(outside)
+    # Fit the test image, so the next gestures actually use visible points.
+    radius=max(np.linalg.norm(corners-center,axis=1))
+    layer.image_scale=min(start_scale,400.*min(f.region.width,f.region.height)*.18/radius)
+    f.area.tag_redraw()
+    yield .6
     scale=layer.image_scale
     angle=layer.image_rotation
     def gesture(kind,delta,cancel=False):

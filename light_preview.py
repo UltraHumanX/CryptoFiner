@@ -7,7 +7,7 @@ import weakref
 import gpu
 from gpu_extras.batch import batch_for_shader
 
-from .selection_colors import LIMIT as _MAX_RULES
+from .selection_colors import LIMIT as _MAX_RULES, MIN_ALPHA
 
 
 _INPUT_BYTES = 256 << 20
@@ -36,8 +36,10 @@ def _program(cache, selection=False):
             contribution = """
                 float peak(vec3 c){ return max(c.r,max(c.g,c.b)); }
                 vec3 contribution(ivec2 p){
-                    vec3 a=texelFetch(albedoMap,p,0).rgb;
-                    vec3 root=sqrt(max(a,vec3(0.)));
+                    vec4 film=texelFetch(albedoMap,p,0);
+                    if(film.a<=%s) return vec3(0.);
+                    vec3 a=film.rgb;
+                    vec3 root=sqrt(max(a,vec3(0.))/film.a);
                     float scale=max(peak(a),0.);
                     vec3 delta=vec3(0.);
                     for(int i=0;i<ruleCount;i++){
@@ -50,7 +52,7 @@ def _program(cache, selection=False):
                     }
                     return delta*(texelFetch(directMap,p,0).rgb*directGain
                                  +texelFetch(indirectMap,p,0).rgb*indirectGain);
-                }"""
+                }""" % MIN_ALPHA
         else:
             info.sampler(1, "FLOAT_2D", "contributionMap")
             info.push_constant("VEC3", "gainDelta")
@@ -183,6 +185,31 @@ def _targets(work, count):
         texture = gpu.types.GPUTexture(size, format="RGBA32F")
         work["targets"].append((texture, gpu.types.GPUFrameBuffer(color_slots=(texture,))))
     return work["targets"]
+
+
+def warm_next(state, cache, session, index, keys):
+    """Prime one missing plane in the largest resident priority prefix."""
+    pool, work = _resources(state, cache, session)
+    box = _crop(state, session, index)
+    if box is None:
+        return False
+    x0, y0, x1, y1 = box
+    pixels = (x1-x0)*(y1-y0)
+    # One shared R32F mask plus RGBA32F planes. Touch higher priorities
+    # before inserting so a lower priority never evicts a preferred plane.
+    capacity = (_INPUT_BYTES // pixels - 4) // 16
+    inputs = pool["inputs"]
+    missing = None
+    for key in keys[:max(0, capacity)]:
+        if not work["targets"] or (index, box) not in inputs or (key, box) not in inputs:
+            if missing is None:
+                missing = key
+        if (key, box) in inputs:
+            inputs.move_to_end((key, box))
+    if missing is None:
+        return False
+    warm(state, cache, session, index, missing)
+    return True
 
 
 def warm(state, cache, session, index, key):

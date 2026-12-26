@@ -197,12 +197,13 @@ def _luma(tree, color):
                  _math(tree, "MULTIPLY_ADD", g, LUMA[1], _math(tree, "MULTIPLY", r, LUMA[0])))
 
 
-def _group(name, sockets):
+def _group(name, sockets, *, outputs=(("Image", "Color"),)):
     tree = bpy.data.node_groups.new(name, "CompositorNodeTree")
     tree[GROUP_KEY] = tree.name
     for label, kind in sockets:
         tree.interface.new_socket(label, in_out="INPUT", socket_type="NodeSocket" + kind)
-    tree.interface.new_socket("Image", in_out="OUTPUT", socket_type="NodeSocketColor")
+    for label, kind in outputs:
+        tree.interface.new_socket(label, in_out="OUTPUT", socket_type="NodeSocket" + kind)
     return tree, tree.nodes.new("NodeGroupInput"), tree.nodes.new("NodeGroupOutput")
 
 
@@ -768,73 +769,164 @@ def light_edits(settings):
     return tuple(edits)
 
 
+_SELECTION_SCHEMA = "straight-groups-1"
+
+
+def _selection_group(name, inputs, outputs, build):
+    """Reuse only a completed local helper with the expected socket types."""
+    groups = bpy.data.node_groups
+    schema = [(direction, label, "NodeSocket" + kind)
+              for direction, sockets in (("OUTPUT", outputs), ("INPUT", inputs))
+              for label, kind in sockets]
+    for group in groups:
+        if (group.bl_idname == "CompositorNodeTree" and not group.library and not group.override_library
+                and group.get(GROUP_KEY) == group.name and group.get("cf_selection_schema") == name
+                and [(s.in_out, s.name, s.socket_type) for s in group.interface.items_tree
+                     if s.item_type == "SOCKET"] == schema):
+            return group
+    tree, gin, gout = _group(name, inputs, outputs=outputs)
+    build(tree, gin.outputs, gout.inputs)
+    tree["cf_selection_schema"] = name
+    return tree
+
+
+def _selection_vector(tree, operation, *values):
+    node = tree.nodes.new("ShaderNodeVectorMath")
+    node.operation = operation
+    for socket, value in zip(node.inputs, values):
+        if isinstance(value, tuple):
+            socket.default_value = value
+        else:
+            tree.links.new(value, socket)
+    return node
+
+
+def _selection_root(tree, inputs, outputs):
+    from .selection_colors import MIN_ALPHA
+    # Distance uses straight albedo. Peak and lower bound stay in film space.
+    alpha = inputs["Alpha"]
+    valid = _math(tree, "GREATER_THAN", alpha, MIN_ALPHA)
+    visible = _selection_vector(tree, "SCALE", inputs["Albedo"])
+    tree.links.new(valid, visible.inputs["Scale"])
+    color = visible.outputs[0]
+    positive = _selection_vector(tree, "MAXIMUM", color, (0.,) * 3).outputs[0]
+    straight = _selection_vector(tree, "DIVIDE", positive, alpha).outputs[0]
+    root = _selection_vector(tree, "POWER", straight, (.5,) * 3).outputs[0]
+    negative = _selection_vector(tree, "MULTIPLY", color, (-1.,) * 3).outputs[0]
+    split = tree.nodes.new("ShaderNodeSeparateXYZ")
+    tree.links.new(positive, split.inputs[0])
+    x, y, z = split.outputs
+    peak = _math(tree, "MAXIMUM", _math(tree, "MAXIMUM", x, y), z)
+    for value, socket in zip((root, negative, peak), outputs):
+        tree.links.new(value, socket)
+
+
+def _selection_rule(tree, inputs, outputs):
+    distance = _selection_vector(tree, "DISTANCE", inputs["Root"], inputs["Source"]).outputs["Value"]
+    span = _math(tree, "SUBTRACT", inputs["Range"], distance)
+    falloff = _math(tree, "DIVIDE", span, inputs["Softness"], clamp=True)
+    amount = _math(tree, "MULTIPLY", falloff, inputs["Amount"])
+    delta = _selection_vector(tree, "SCALE", inputs["Delta"])
+    tree.links.new(inputs["Peak"], delta.inputs["Scale"])
+    bounded = _selection_vector(tree, "MAXIMUM", inputs["Negative"], delta.outputs[0])
+    mix = tree.nodes.new("ShaderNodeMix")
+    mix.data_type = "VECTOR"
+    tree.links.new(amount, mix.inputs[0])
+    tree.links.new(inputs["Previous"], mix.inputs[4])
+    tree.links.new(bounded.outputs[0], mix.inputs[5])
+    tree.links.new(mix.outputs[1], outputs["Result"])
+
+
+def _selection_groups():
+    shared = (("Root", "Vector"), ("Negative", "Vector"), ("Peak", "Float"))
+    rule = shared + (("Previous", "Vector"), ("Source", "Vector"), ("Range", "Float"),
+                     ("Softness", "Float"), ("Amount", "Float"), ("Delta", "Vector"))
+    return (_selection_group("CF Selection Root " + _SELECTION_SCHEMA,
+                             (("Albedo", "Color"), ("Alpha", "Float")), shared, _selection_root),
+            _selection_group("CF Selection Rule " + _SELECTION_SCHEMA, rule,
+                             (("Result", "Vector"),), _selection_rule))
+
+
 def _selection_inputs(nodes, label, payload):
     direct, indirect, rules = payload
     _put(nodes[label + "direct"].inputs[1], direct)
     _put(nodes[label + "indirect"].inputs[1], indirect)
     for j, (source, target, tolerance, soft, amount) in enumerate(rules):
-        prefix = label + str(j) + " "
-        _put(nodes[prefix + "distance"].inputs[1], tuple(math.sqrt(c) for c in source))
-        _put(nodes[prefix + "range"].inputs[0], tolerance + soft)
-        _put(nodes[prefix + "falloff"].inputs[1], soft)
-        _put(nodes[prefix + "amount"].inputs[1], amount)
+        inputs = nodes[label + str(j) + " mix"].inputs
+        _put(inputs["Source"], tuple(math.sqrt(c) for c in source))
+        _put(inputs["Range"], tolerance + soft)
+        _put(inputs["Softness"], soft)
+        _put(inputs["Amount"], amount)
         peak = max(.001, *source)
-        _put(nodes[prefix + "delta"].inputs[0], tuple((b - a) / peak for a, b in zip(source, target)))
+        _put(inputs["Delta"], tuple((b - a) / peak for a, b in zip(source, target)))
 
 
 def _selection_term(render, terms, label, count, make, connect):
-    """Match the original albedo for every rule. Only the delta accumulates."""
-    def op(name, operation, *inputs, scalar=False):
-        node = make(name, "ShaderNodeMath" if scalar else "ShaderNodeVectorMath", operation)
-        for socket, value in zip(node.inputs, inputs):
-            if isinstance(value, tuple):
-                _put(socket, value)
-            else:
-                connect(value, socket)
-        return node
-
+    """Share the albedo calculation. Only the replacement delta accumulates."""
     if "selection" not in terms:
-        prefix = _LIGHT + "selection "
-        color = render.outputs[LIGHT_PASSES["diffuse_direct"][1]]
-        positive = op(prefix + "positive", "MAXIMUM", color, (0.,) * 3).outputs[0]
-        root = op(prefix + "root", "POWER", positive, (.5,) * 3).outputs[0]
-        negative = op(prefix + "negative", "MULTIPLY", color, (-1.,) * 3).outputs[0]
-        split = make(prefix + "channels", "ShaderNodeSeparateXYZ")
-        connect(positive, split.inputs[0])
-        x, y, z = split.outputs
-        xy = op(prefix + "xy", "MAXIMUM", x, y, scalar=True).outputs[0]
-        peak = op(prefix + "peak", "MAXIMUM", xy, z, scalar=True).outputs[0]
-        terms["selection"] = root, negative, peak
-    root, negative, peak = terms["selection"]
+        root_group, rule_group = _selection_groups()
+        root = make(_LIGHT + "selection root", "CompositorNodeGroup")
+        if root.node_tree != root_group:
+            root.node_tree = root_group
+        connect(render.outputs[LIGHT_PASSES["diffuse_direct"][1]], root.inputs["Albedo"])
+        connect(render.outputs["Alpha"], root.inputs["Alpha"])
+        terms["selection"] = root, rule_group
+    root, rule_group = terms["selection"]
     previous = None
     for j in range(count):
-        prefix = label + str(j) + " "
-        distance = op(prefix + "distance", "DISTANCE", root).outputs["Value"]
-        span = op(prefix + "range", "SUBTRACT", scalar=True)
-        connect(distance, span.inputs[1])
-        falloff = op(prefix + "falloff", "DIVIDE", span.outputs[0], scalar=True)
-        if not falloff.use_clamp:
-            falloff.use_clamp = True
-        amount = op(prefix + "amount", "MULTIPLY", falloff.outputs[0], scalar=True)
-        delta = op(prefix + "delta", "SCALE")
-        connect(peak, delta.inputs["Scale"])
-        bounded = op(prefix + "bound", "MAXIMUM", negative, delta.outputs[0])
-        mix = make(prefix + "mix", "ShaderNodeMix")
-        if mix.data_type != "VECTOR":
-            mix.data_type = "VECTOR"
-        connect(amount.outputs[0], mix.inputs[0])
+        mix = make(label + str(j) + " mix", "CompositorNodeGroup")
+        if mix.node_tree != rule_group:
+            mix.node_tree = rule_group
+        for output in root.outputs:
+            connect(output, mix.inputs[output.name])
         if previous is not None:
-            connect(previous, mix.inputs[4])
+            connect(previous, mix.inputs["Previous"])
         else:
-            _put(mix.inputs[4], (0.,) * 3)
-        connect(bounded.outputs[0], mix.inputs[5])
-        previous = mix.outputs[1]
-    light = []
-    for kind in ("direct", "indirect"):
-        radiance = render.outputs[LIGHT_PASSES["diffuse_" + kind][0]]
-        light.append(op(label + kind, "MULTIPLY", radiance).outputs[0])
-    total = op(label + "sum", "ADD", *light)
-    return op(label + "weight", "MULTIPLY", previous, total.outputs[0]).outputs[0]
+            _put(mix.inputs["Previous"], (0.,) * 3)
+        previous = mix.outputs[0]
+
+    def op(name, operation, *inputs):
+        node = make(label + name, "ShaderNodeVectorMath", operation)
+        for socket, value in zip(node.inputs, inputs):
+            connect(value, socket)
+        return node.outputs[0]
+
+    light = [op(kind, "MULTIPLY", render.outputs[LIGHT_PASSES["diffuse_" + kind][0]])
+             for kind in ("direct", "indirect")]
+    return op("weight", "MULTIPLY", previous, op("sum", "ADD", *light))
+
+
+def _set_light_weight(socket, delta):
+    """Compare at RNA's float32 precision before tagging the compositor."""
+    from array import array
+    global _writes
+    if tuple(socket.default_value) != tuple(array("f", delta)):
+        socket.default_value = delta
+        _writes += 1
+
+
+def _bypassed_light_stack(settings, render, old):
+    """Keep only an exact single-object chain disabled by its Light toggle."""
+    if not settings.light_pass or settings.compare:
+        return ""
+    terms = [(i, key) for i, item in enumerate(settings.items) if item.enabled and not item.light_enabled
+             for key in LIGHT_PASSES if getattr(item, "light_" + key) != 100.
+             or tuple(getattr(item, "light_color_" + key)) != (1., 1., 1.)]
+    if not terms or terms[0][0] != terms[-1][0]:
+        return ""
+    active = repr(terms)
+    bypass = "bypass:" + active
+    if old not in (active, bypass):
+        return ""
+    from . import ops
+    session = ops.lighting_for(settings.id_data)
+    if session is None or any(key.startswith("transmission_") and not session.transmission
+                              for _, key in terms):
+        return ""
+    if any(name and (name not in render.outputs or not render.outputs[name].enabled)
+           for _, key in terms for name in LIGHT_PASSES[key]):
+        return ""
+    return bypass
 
 
 def _sync_lighting(tree, nodes, render, settings):
@@ -843,7 +935,15 @@ def _sync_lighting(tree, nodes, render, settings):
     edits = light_edits(settings)
     old = tree.get("cf_light_stack", "")
     if not edits and not old:
-        return
+        # A saved graph can lose its topology marker. Neutral reset still
+        # retires owned blocks, without touching unrelated artist nodes.
+        if not any(name.startswith(_LIGHT) and node.parent == nodes[FRAME]
+                   for name, node in nodes.items()):
+            return
+        old = "untracked"
+    # Decide before pass validation. A missing render must never masquerade
+    # as a user bypass. The distinct marker forces normal rewiring on return.
+    bypass = _bypassed_light_stack(settings, render, old) if not edits else ""
     scene = settings.id_data
     if edits:
         from . import ops
@@ -853,14 +953,15 @@ def _sync_lighting(tree, nodes, render, settings):
                 for part in (("diffuse_direct", "diffuse_indirect") if key == "selection" else (key,))
                 for name in LIGHT_PASSES[part]):
             edits = ()
-    topology = repr([(i, key, len(delta[2])) if key == "selection" else (i, key)
-                     for i, key, delta in edits]) if edits else ""
+    # Saved inline graphs have different socket layouts, even at equal rule counts.
+    topology = repr([(i, key, len(delta[2]), _SELECTION_SCHEMA) if key == "selection" else (i, key)
+                     for i, key, delta in edits]) if edits else bypass
     if old == topology:
         for i, key, delta in edits:
             if key == "selection":
                 _selection_inputs(nodes, _LIGHT + f"{i} {key} ", delta)
             else:
-                _put(nodes[_LIGHT + f"{i} {key} weight"].inputs[1], delta)
+                _set_light_weight(nodes[_LIGHT + f"{i} {key} weight"].inputs[1], delta)
         return
     frame = nodes[FRAME]
     # Keep unaffected per-mask blocks when a pass enters or leaves the sum.
@@ -869,6 +970,13 @@ def _sync_lighting(tree, nodes, render, settings):
     # from this sync's index, never across undo or a graph rebuild.
     spare = {name: node for name, node in nodes.items()
              if name.startswith(_LIGHT) and node.parent == frame}
+    # Only the shared root and per-rule mix names changed node type. Retire
+    # those owned instances before snapshotting links, never their datablocks.
+    for name, node in tuple(spare.items()):
+        if (name == _LIGHT + "selection root" or " selection " in name and name.endswith(" mix")):
+            if node.bl_idname != "CompositorNodeGroup":
+                tree.nodes.remove(spare.pop(name))
+                del nodes[name]
 
     def make(name, kind, operation=None):
         node = spare.pop(name, None)
@@ -911,8 +1019,7 @@ def _sync_lighting(tree, nodes, render, settings):
         if key != "selection":
             weight = vector(label + "weight", "MULTIPLY")
             connect(terms[key], weight.inputs[0])
-            if tuple(weight.inputs[1].default_value) != delta:
-                weight.inputs[1].default_value = delta
+            _set_light_weight(weight.inputs[1], delta)
             weighted = weight.outputs[0]
         # The Cryptomatte coverage is already divided by Combined alpha.
         scaled = vector(label + "scale", "SCALE")
@@ -935,8 +1042,11 @@ def _sync_lighting(tree, nodes, render, settings):
     connect(source, next(s for s in add.inputs if s.name == "A" and s.type == "RGBA"))
     if not _glowing(settings):
         connect(source, nodes[PREFIX + "Straight"].inputs[0])
-    for node in spare.values():
-        tree.nodes.remove(node)
+    # While bypassed the original source feeds Glare and Straight directly.
+    # A reset, changed pass set or invalid session retires the disconnected nodes.
+    if not bypass:
+        for node in spare.values():
+            tree.nodes.remove(node)
     tree["cf_light_stack"] = topology
     _writes += 1
 
@@ -1477,6 +1587,8 @@ def rebuild(scene):
         return
     tree = _prepare(scene)
     settings = scene.crypto_color
+    if settings.light_pass:
+        _selection_groups()
     keep_curve(scene)
     for node in _own(tree):
         tree.nodes.remove(node)
@@ -2362,6 +2474,7 @@ def migrate_fills(scene):
 
 
 def migrate_all(*, refresh=False):
+    lighting = False
     for scene in bpy.data.scenes:
         if not scene.is_editable:
             continue
@@ -2375,6 +2488,7 @@ def migrate_all(*, refresh=False):
         migrate(scene)
         if not is_on(scene):
             continue
+        lighting |= settings.light_pass
         tree = tree_of(scene)
         if tree is not None:
             if EFFECTS and scene.get(SLOT_KEY) != _effect(scene).name:
@@ -2388,7 +2502,9 @@ def migrate_all(*, refresh=False):
         else:
             sync(scene)
         migrate_fills(scene)
-    _collect_unused_groups()
+    # Neutral lighting has no live rule instances yet. Keep the validated
+    # helpers prepared by rebuild, or prime them for an existing saved tree.
+    _collect_unused_groups(keep=_selection_groups() if lighting else ())
 
 
 def _generated_effect(tree):
@@ -2406,14 +2522,14 @@ def _generated_effect(tree):
     return all(node in owned or node in (render, output, inputs[0]) for node in tree.nodes)
 
 
-def _collect_unused_groups():
+def _collect_unused_groups(*, keep=()):
     # A parent holds references to its helper groups. Remove parents first.
     # Run only on enable, load and disable, never during an interactive edit.
     for tree in list(bpy.data.node_groups):
         if not tree.users and not tree.use_fake_user and not tree.asset_data and _generated_effect(tree):
             bpy.data.node_groups.remove(tree, do_unlink=False)
     for group in list(bpy.data.node_groups):
-        if (group.get(GROUP_KEY) == group.name and not group.users and not group.library
+        if (group.get(GROUP_KEY) == group.name and group not in keep and not group.users and not group.library
                 and not group.override_library and not group.use_fake_user and not group.asset_data):
             bpy.data.node_groups.remove(group, do_unlink=False)
 

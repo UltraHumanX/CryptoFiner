@@ -10,7 +10,6 @@ import shutil
 import tempfile
 import threading
 import time
-import uuid
 
 _COUNTS = Counter()
 _batches = OrderedDict()
@@ -19,6 +18,27 @@ _SUFFIX = "-CryptoFiner"
 _root = Path(tempfile.gettempdir()) / "CryptoFiner-scratch-v1"
 _marker = ".cryptofiner-v1"
 _payload = {"prefix": r"prefix[0-9_-]*\.exr", "copy": r"graded\.png", "lut": r"bake\.png"}
+_dated = r"[0-9]{4}-[0-9]{2}-[0-9]{2}-[0-9]{2}\.[0-9]{2}\.[0-9]{2}(?:-[1-9][0-9]*)?"
+_reserved = {}
+
+
+def _allocate(parent, kind):
+    """Reserve a human-readable name atomically, including across Blender processes."""
+    stamp = time.strftime("%Y-%m-%d-%H.%M.%S")
+    number = 0
+    while True:
+        suffix = f"-{number}" if number else ""
+        path = parent / f"{kind}-{stamp}{suffix}{_SUFFIX}"
+        try:
+            path.mkdir(mode=0o700)
+            return path
+        except FileExistsError:
+            number += 1
+
+
+def _managed_name(name, kind, legacy):
+    return (re.fullmatch(kind + "-" + legacy, name.removesuffix(_SUFFIX)) is not None
+            or re.fullmatch(kind + "-" + _dated + _SUFFIX, name) is not None)
 
 
 def diagnostics():
@@ -58,11 +78,13 @@ def _clean(folder, kind):
 class Scratch:
     """The OS releases the lease even if Blender crashes."""
     def __init__(self, kind):
+        if kind not in _payload:
+            raise ValueError("Unknown scratch kind")
         self.kind = kind
         _root.mkdir(mode=0o700, exist_ok=True)
         if not _plain(_root, stat.S_ISDIR):
             raise OSError("Unsafe CryptoFiner scratch directory")
-        self.name = tempfile.mkdtemp(prefix=kind+"-", suffix=_SUFFIX, dir=_root)
+        self.name = str(_allocate(_root, kind))
         self.lease = (Path(self.name) / _marker).open("x+b")
         self.lease.write(b"1")
         self.lease.flush()
@@ -93,8 +115,8 @@ def recover():
         if not _plain(_root, stat.S_ISDIR):
             return
         for folder in _root.iterdir():
-            kind, _, token = folder.name.partition("-")
-            if kind not in _payload or not re.fullmatch("[a-z0-9_]{8}", token.removesuffix(_SUFFIX)):
+            kind = folder.name.partition("-")[0]
+            if kind not in _payload or not _managed_name(folder.name, kind, "[a-z0-9_]{8}"):
                 continue
             try:
                 if not _plain(folder, stat.S_ISDIR):
@@ -118,7 +140,13 @@ def start_recovery():
 
 
 def generation(folder):
-    return Path(folder) / "masks" / ("cf-" + uuid.uuid4().hex + _SUFFIX)
+    parent = Path(folder) / "masks"
+    parent.mkdir(mode=0o700, exist_ok=True)
+    if not _plain(parent, stat.S_ISDIR):
+        raise OSError("Unsafe CryptoFiner mask directory")
+    path = _allocate(parent, "cf")
+    _reserved[path] = path.lstat()
+    return path
 
 
 def _identity(path):
@@ -157,7 +185,7 @@ def _retire(folder, files):
     return complete
 
 
-def _journal(scope, parent):
+def _journal_key(scope, parent):
     # Private metadata only. Never read deletion instructions from a .blend or output.
     project, scene = scope
     # Private temporary renders share an index across restarts. Each live
@@ -165,11 +193,68 @@ def _journal(scope, parent):
     if project is None:
         project, scene = "", None
     key = json.dumps([os.path.normcase(project), scene, os.path.normcase(str(parent))])
-    return _root / "masks" / hashlib.sha256(key.encode()).hexdigest()
+    return hashlib.sha256(key.encode()).hexdigest()
+
+
+def _journal(scope, parent):
+    """Resolve the same private scope across processes without renaming live leases."""
+    digest = _journal_key(scope, parent)
+    base = _root / "masks"
+    for path in (_root, base):
+        path.mkdir(mode=0o700, exist_ok=True)
+        if not _plain(path, stat.S_ISDIR):
+            raise OSError("Unsafe mask journal directory")
+    legacy = base / digest
+    if os.path.lexists(legacy):
+        if not _plain(legacy, stat.S_ISDIR):
+            raise OSError("Unsafe legacy mask journal")
+        return legacy
+
+    # Serialize only lookup/allocation. Each generation keeps its own OS lease.
+    gate = base / ".allocation.lock"
+    if os.path.lexists(gate) and not _identity(gate):
+        raise OSError("Unsafe mask journal lock")
+    with gate.open("a+b") as handle:
+        handle.seek(0)
+        for attempt in range(101):
+            try:
+                _lock(handle)
+                break
+            except OSError:
+                if attempt == 100:
+                    raise
+                time.sleep(.005)
+        number = 1
+        found = None
+        for path in base.iterdir():
+            if not re.fullmatch(r"Mask set [0-9]{2,}", path.name):
+                continue
+            number = max(number, int(path.name[9:]) + 1)
+            if not _plain(path, stat.S_ISDIR):
+                continue
+            marker = path / ".scope"
+            # A crash before publication or an unrecognised folder never
+            # grants permission to use its records. Bind the key to its name.
+            if not os.path.lexists(marker):
+                continue
+            expected = f"CryptoFiner v1 {path.name}\n{digest}\n".encode()
+            stamp = _identity(marker)
+            if stamp and stamp[2] == len(expected) and marker.read_bytes() == expected:
+                if found is not None:
+                    raise OSError("Ambiguous mask journal")
+                found = path
+        if found is not None:
+            return found
+        path = base / f"Mask set {number:02d}"
+        path.mkdir(mode=0o700)
+        with (path / ".scope").open("xb") as marker:
+            marker.write(f"CryptoFiner v1 {path.name}\n{digest}\n".encode())
+        return path
 
 
 def _publish(index, folder, files):
-    index.mkdir(parents=True, exist_ok=True, mode=0o700)
+    if not _plain(index, stat.S_ISDIR):
+        raise OSError("Unsafe mask journal")
     lease = (index / folder.name).open("x+b")
     try:
         _lock(lease)
@@ -184,7 +269,7 @@ def _publish(index, folder, files):
 def _collect(index, parent, current):
     # A live writer keeps its record locked until the next successful generation.
     for record in index.iterdir():
-        if record.name == current or not re.fullmatch("cf-[0-9a-f]{32}", record.name.removesuffix(_SUFFIX)):
+        if record.name == current or not _managed_name(record.name, "cf", "[0-9a-f]{32}"):
             continue
         try:
             if not _identity(record):
@@ -209,9 +294,17 @@ def _collect(index, parent, current):
 
 def _encode(folder, jobs, encode):
     files = {}
-    if jobs:
+    reservation = _reserved.pop(folder, None)
+    if reservation is not None:
+        if (not _plain(folder.parent, stat.S_ISDIR) or not _plain(folder, stat.S_ISDIR)
+                or not os.path.samestat(reservation, folder.lstat()) or any(folder.iterdir())):
+            raise FileExistsError(folder)
+        if not jobs:
+            folder.rmdir()
+    elif jobs:
         folder.parent.mkdir(mode=0o700, exist_ok=True)
         folder.mkdir(mode=0o700)
+    if jobs:
         try:
             for job in jobs:
                 path = Path(job[0])
@@ -250,16 +343,15 @@ def _copy_new(dest, source):
 
 def stage_masks(target, sources):
     """Make an independent generation without retiring anything before Save succeeds."""
-    folder = generation(target)
-    jobs = []
+    sources = tuple(sources)
     for path in sources:
         if (path.parent.parent.name != "masks"
-                or not re.fullmatch("cf-[0-9a-f]{32}", path.parent.name.removesuffix(_SUFFIX))
+                or not _managed_name(path.parent.name, "cf", "[0-9a-f]{32}")
                 or not re.fullmatch(r"[0-9]{3,}_[\w.-]*\.png", path.name)
                 or not _plain(path.parent, stat.S_ISDIR) or not _identity(path)):
             raise ValueError("Unmanaged mask path")
-        jobs.append((folder / path.name, path))
-
+    folder = generation(target)
+    jobs = [(folder / path.name, path) for path in sources]
     return folder, _encode(folder, jobs, _copy_new)
 
 

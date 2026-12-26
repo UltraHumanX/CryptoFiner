@@ -1,15 +1,18 @@
 """Test one Windows MSVC LTO or Apple Silicon build in private Blender processes."""
 
 import argparse
+from contextlib import contextmanager
 import ctypes as ct
 import hashlib
 import json
 import os
+import re
 import shutil
 import subprocess as sp
 import sys
 import tempfile
 import time
+import tomllib
 import traceback
 from pathlib import Path
 
@@ -27,6 +30,7 @@ CASES = {
     "light": "m01/blender_light_passes.py",
     "shadow": "m01/blender_shadow_catcher.py",
     "advanced": "regression/advanced.py",
+    "ux": "regression/ux.py",
     "motion": "",
     "cache": "",
     "drag": "",
@@ -45,6 +49,178 @@ CASES = {
     "safety": "m04/blender_data_safety.py",
 }
 BACKGROUND = {"adjustments", "safety", "edges", "light", "shadow"}
+DEFAULT_CASES = [name for name in CASES if name != "ux"]
+SCENE = "CryptoFiner - Test copy.blend"
+
+
+def new_folder(parent, stem):
+    number = 1
+    while True:
+        path = parent / (stem if number == 1 else f"{stem} - {number:02d}")
+        try:
+            path.mkdir()
+        except FileExistsError:
+            number += 1
+        else:
+            return path
+
+
+def report_folder(args):
+    """Reserve a human-readable name atomically, including concurrent launches."""
+    if args.advanced_ui:
+        title = "Advanced Edit - Manual"
+    elif args.light_stress:
+        title = "Light Passes - Stress"
+    elif args.cases == DEFAULT_CASES:
+        title = "Full test"
+    else:
+        labels = {"ux":"Interface review", "uv":"Image UV", "light":"Light Passes",
+                  "advanced":"Advanced Edit", "drag":"Slider performance", "edges":"Mask edges"}
+        title = " + ".join(labels.get(k,k.title()) for k in args.cases[:3])
+        if len(args.cases)>3:
+            title += f" + {len(args.cases)-3} more"
+    version = tomllib.loads((ROOT / "blender_manifest.toml").read_text(encoding="utf8"))["version"]
+    stem = time.strftime("%Y-%m-%d %H.%M.%S") + f" - {version} - {title}"
+    return new_folder(args.out.resolve(), stem)
+
+
+def run_note(out, args, result=None):
+    busy = out / "00 - Идёт проверка - не удалять.txt"
+    if result is None:
+        busy.write_text(f"{out.name}\nОригинал сцены остаётся в {args.scene}\n"
+                        f"Временная папка — {args.work}\n"
+                        "Идёт проверка в отдельном Blender. Не удаляйте папку во время работы.\n"
+                        "Если хотите сохранить правки, выберите «Сохранить как» вне временной папки.\n",
+                        encoding="utf-8-sig")
+        return
+    kept = args.work.exists()
+    manual = args.advanced_ui and (out/"Manual output").is_dir()
+    status = "Проверьте рабочие файлы" if kept or manual else "Ошибка" if result else "Готово"
+    files = ("advanced.json и advanced.log — запуск и журнал ручной проверки." if args.advanced_ui
+             else "summary.txt — результаты. summary.json — данные для разбора.\n"
+                  "progress.json — этапы теста. Файлы .log — журналы, .png — снимки.")
+    if (out/"ux.html").exists():
+        files += "\nux.html — галерея состояний интерфейса."
+    removal = (f"Рабочие файлы остались в {args.work}. Проверьте копию сцены и сохранённые правки перед удалением."
+               if kept else "Временные файлы удалены. Если отчёт больше не нужен, папку можно удалить целиком.")
+    if manual:
+        removal = ("Проверьте Manual output перед удалением. Здесь могут быть ваши изображения.\n"
+                   + (removal if kept else "Удаляйте папку только после сохранения нужных файлов в другом месте."))
+    (out/f"00 - {status}.txt").write_text(f"{out.name}\n{files}\n{removal}\n", encoding="utf-8-sig")
+    busy.unlink(missing_ok=True)
+
+
+def retire_manual_render(out):
+    """Keep rerenders, exports, saved scene dependencies and any unrecognized files."""
+    root = out / "Manual output"
+    if not root.is_dir() or root.resolve() != root:
+        return
+    expected = json.loads((out/"advanced.json").read_text(encoding="utf8")).get("initial_render")
+    if not expected:
+        return
+    files = {}
+    folders = []
+    for path in root.rglob("*"):
+        if path.resolve() != path or getattr(path.lstat(), "st_reparse_tag", 0):
+            return
+        name = path.relative_to(root).as_posix()
+        if path.is_dir() and re.fullmatch(r"masks(?:/cf-[0-9.\-]+-CryptoFiner)?", name):
+            folders.append(path)
+        elif path.is_file() and (name in {"render.exr", "beauty.png", "beauty_acescct.png"}
+                or re.fullmatch(r"masks/cf-[0-9.\-]+-CryptoFiner/\d{3,}_[\w.\-]+\.png", name)):
+            files[name] = [path.stat().st_size, path.stat().st_mtime_ns]
+        else:
+            return
+    if files != expected:
+        return
+    for name in files:
+        (root/name).unlink()
+    for path in reversed(folders):
+        path.rmdir()
+    root.rmdir()
+
+
+def report_inventory(folder):
+    """Only flat, finished runner outputs qualify. Never descend into saved work."""
+    if folder.resolve() != folder or not folder.is_dir():
+        return None
+    names = {}
+    for path in folder.iterdir():
+        if (path.is_symlink() or not path.is_file() or path.stat().st_nlink != 1
+                or getattr(path.lstat(), "st_reparse_tag", 0)
+                or not re.fullmatch(
+                    r"00 - (?:Готово|Ошибка)\.txt|ux\.html|progress\.json|summary\.(?:json|txt)|"
+                    r"(?:bench|m03|m04|profile|metal-build|advanced|(?:msvc-lto|metal-arm64|repeat)-[a-z0-9-]+)"
+                    r"(?:\.[\w-]+)*\.(?:json|jsonl|log|txt|png|prof)", path.name)):
+            return None
+        if path.name != "progress.json":
+            names[path.name] = [path.stat().st_size, path.stat().st_mtime_ns]
+    if not ({"00 - Готово.txt", "00 - Ошибка.txt"} & names.keys()):
+        return None
+    if not ({"summary.json", "advanced.json"} & names.keys()):
+        return None
+    return names
+
+
+def register_report(out):
+    entries = report_inventory(out)
+    if entries is None or not (out / "progress.json").is_file():
+        return
+    path = out / "progress.json"
+    state = json.loads(path.read_text(encoding="utf8"))
+    if not isinstance(state, dict) or state.get("backend") != BACKEND or not state.get("cases"):
+        return
+    state["retention"] = {"folder": out.name, "outputs": entries}
+    save(path, state)
+
+
+def prune_reports(root, keep):
+    """Rotate only reports registered at completion. Unknown or changed files pin a run."""
+    if keep <= 0:
+        return
+    finished = 0
+    for folder in sorted(root.iterdir(), reverse=True):
+        if not re.match(r"^\d{4}-\d\d-\d\d \d\d\.\d\d\.\d\d - \d+\.\d+\.\d+ - ", folder.name):
+            continue
+        try:
+            stamp = folder.lstat()
+            entries = report_inventory(folder)
+            if not entries:
+                continue
+            progress = folder / "progress.json"
+            state = json.loads(progress.read_text(encoding="utf8"))
+            if not isinstance(state, dict) or state.get("retention") != {"folder": folder.name, "outputs": entries}:
+                continue
+            finished += 1
+            if finished <= keep or not os.path.samestat(stamp, folder.lstat()) or folder.resolve() != folder:
+                continue
+            # Use names read directly from the directory, never paths supplied by a report.
+            for name in entries:
+                (folder / name).unlink()
+            progress.unlink()
+            folder.rmdir()
+        except (OSError, ValueError, RuntimeError) as exc:
+            print("Report cleanup skipped:", folder.name, exc, flush=True)
+
+
+@contextmanager
+def workspace(out, args):
+    # Keep Blender's nested mask journal below the Windows path length limit.
+    # Never reuse an existing workspace or clean a replacement directory.
+    work = args.work
+    created = work.stat()
+    source = work / (f"CryptoFiner - {out.name}.blend" if args.advanced_ui else SCENE)
+    shutil.copyfile(args.scene,source)
+    original = digest(source) if args.advanced_ui else None
+    try:
+        yield work,source
+    finally:
+        if work.resolve() != work or not os.path.samestat(created, work.stat()):
+            raise RuntimeError("Test directory changed, leaving it untouched")
+        # A Ctrl-S during a manual session can turn the private copy into user work.
+        if not args.advanced_ui or (source.is_file() and digest(source)==original
+                                    and not any(p != source for p in work.glob("*.blend*"))):
+            shutil.rmtree(work)
 
 
 def digest(path):
@@ -125,7 +301,6 @@ def run(args, log, env=None, monitor=None, timeout=180):
 
 def build(args, work, out):
     if MAC:
-        import tomllib
         import zipfile
         from catalog import MAC_RUNTIME, asset_name
 
@@ -192,6 +367,7 @@ def blender_case(args, work, out, env, monitor, key, case):
     addon = work / BACKEND / "cfprobe"
     env = dict(
         env,
+        CF_TEST_OUTPUT=str(work/"Test output"/f"{key} - {case}"),
         CF_CASE=case,
         CF_VARIANT=key,
         CF_SCRIPT=CASES[case],
@@ -225,7 +401,7 @@ def blender_case(args, work, out, env, monitor, key, case):
         addon,
     ]
     if not bg:
-        cmd.extend([work / "scene.blend", dst])
+        cmd.extend([work / SCENE, dst])
     stats = run(cmd, dst.with_suffix(".log"), env, monitor, args.timeout)
     if bg:
         extra = json.loads(dst.read_text("utf8")) if case in ("edges", "light", "shadow") else {}
@@ -286,8 +462,12 @@ def main():
     )
     parser.add_argument("--rust", type=Path, required=not MAC, help="Rust toolchain directory")
     parser.add_argument("--out", type=Path, default=ROOT / "dist/regression")
+    parser.add_argument("--keep-reports", type=int, default=0,
+                        help="Keep this many unchanged finished reports. Zero disables cleanup.")
     parser.add_argument("--timeout", type=int, default=180)
-    parser.add_argument("--cases", nargs="+", choices=list(CASES), default=list(CASES))
+    # Screenshots deliberately stall the GPU. Keep this opt-in visual walk
+    # separate from every performance measurement.
+    parser.add_argument("--cases", nargs="+", choices=list(CASES), default=DEFAULT_CASES)
     parser.add_argument("--light-stress", action="store_true",
                         help="Exercise just the Cycles light controls with long smooth gestures")
     parser.add_argument("--advanced-ui", action="store_true",
@@ -304,10 +484,14 @@ def main():
         args.msvc = args.msvc.resolve()
     args.scene = args.scene.resolve(strict=True)
     args.out.mkdir(parents=True, exist_ok=True)
-    out = Path(tempfile.mkdtemp(prefix=time.strftime("%Y%m%d-%H%M%S-"), dir=args.out.resolve()))
+    out = report_folder(args)
+    scratch = Path(tempfile.gettempdir()).resolve() / "CryptoFiner"
+    scratch.mkdir(exist_ok=True)
+    args.work = new_folder(scratch.resolve(), ("Manual " if args.advanced_ui else "Test ") + out.name[:19])
+    run_note(out, args)
     print("Report:", out, flush=True)
     try:
-        return execute(args, out)
+        result = execute(args, out)
     except Exception as exc:
         details = traceback.format_exc()
         save(
@@ -316,7 +500,20 @@ def main():
         )
         (out / "summary.txt").write_text("FAIL\n" + details, encoding="utf8")
         print("FAIL", exc, flush=True)
-        return 1
+        result = 1
+    if args.advanced_ui and result == 0 and not args.work.exists():
+        try:
+            retire_manual_render(out)
+        except (OSError, ValueError, RuntimeError) as exc:
+            print("Manual render retained:", exc, flush=True)
+    run_note(out, args, result)
+    if args.keep_reports > 0:
+        try:
+            register_report(out)
+            prune_reports(out.parent, args.keep_reports)
+        except (OSError, ValueError, RuntimeError) as exc:
+            print("Report cleanup skipped:", exc, flush=True)
+    return result
 
 
 def execute(args, out):
@@ -343,11 +540,7 @@ def execute(args, out):
             print("FAIL", label, str(exc), flush=True)
         save(out / "progress.json", state)
 
-    with tempfile.TemporaryDirectory(prefix="CF-regression-", dir=args.scene.parent) as tmp:
-        work = Path(tmp)
-        # Distinguish side-by-side manual sessions without touching an older window.
-        source = work / (time.strftime("CryptoFiner-Manual-%H%M%S.blend") if args.advanced_ui else "scene.blend")
-        shutil.copyfile(args.scene, source)
+    with workspace(out, args) as (work,source):
         env = {
             k: v for k, v in os.environ.items() if not k.startswith(("BLENDER_USER_", "CF_TEST_"))
         }
@@ -371,7 +564,8 @@ def execute(args, out):
         save(out / "progress.json", state)
         key = BACKEND
         if args.advanced_ui:
-            env.update(CF_CASE="advanced", CF_SCRIPT=CASES["advanced"], CF_TEST_INTERACTIVE="1")
+            env.update(CF_CASE="advanced", CF_SCRIPT=CASES["advanced"], CF_TEST_INTERACTIVE="1",
+                       CF_TEST_OUTPUT=str(out/"Manual output"))
             with (out / "advanced.log").open("wb") as log:
                 options = dict(env=env, stdout=log, stderr=sp.STDOUT, check=True)
                 base = ["--disable-autoexec", "--offline-mode", "--python-exit-code", "1"]

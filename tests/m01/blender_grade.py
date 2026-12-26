@@ -100,6 +100,43 @@ def check_light_splice():
             assert grade._LIGHT + "0 diffuse_direct weight" in tree.nodes
         grade._apply_edit(scene, ("light",))
         assert not any(n.name.startswith(grade._LIGHT) for n in tree.nodes)
+        # A complete object bypass retains the chain but no pixel passes
+        # through it. Resolve sockets anew, as after restoring a saved graph.
+        item = SimpleNamespace(enabled=True, light_enabled=True, selections=[])
+        for key in grade.LIGHT_PASSES:
+            setattr(item, "light_" + key, 100.)
+            setattr(item, "light_color_" + key, (1.,) * 3)
+        item.light_diffuse_direct = 125.
+        single = SimpleNamespace(id_data=scene, light_pass=True, compare=False, glare=False, items=[item])
+        prefix = grade._LIGHT + "0 diffuse_direct "
+
+        def update():
+            grade._sync_lighting(tree, {n.name: n for n in tree.nodes}, render, single)
+            return tree.nodes[grade.PREFIX + "Straight"].inputs[0].links[0].from_socket
+
+        update()
+        tree.nodes[prefix + "add"]["kept"] = True
+        item.light_enabled = False
+        assert update() == grade._source(tree, render)
+        assert tree.nodes[grade.PREFIX + "Glare"].inputs["Image"].links[0].from_socket == grade._source(tree, render)
+        assert tree.nodes[prefix + "add"].get("kept")
+        item.light_diffuse_direct = 150.
+        item.light_enabled = True
+        assert update() == grade._mix_sockets(tree.nodes[prefix + "add"])[2]
+        assert tree.nodes[prefix + "add"].get("kept")
+        assert tuple(tree.nodes[prefix + "weight"].inputs[1].default_value) == (.5,) * 3
+        item.light_enabled = False
+        assert update() == grade._source(tree, render)
+        item.light_diffuse_direct = 100.
+        assert update() == grade._source(tree, render)
+        assert not tree.get("cf_light_stack") and not any(n.name.startswith(grade._LIGHT) for n in tree.nodes)
+        item.light_enabled = True
+        item.light_diffuse_direct = 125.
+        update()
+        tree.pop("cf_light_stack", None)
+        item.light_diffuse_direct = 100.
+        assert update() == grade._source(tree, render)
+        assert not any(n.name.startswith(grade._LIGHT) for n in tree.nodes)
         apply(second)
         tree.nodes[label + "add"]["kept"] = True
         apply(first, second)

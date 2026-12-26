@@ -1005,6 +1005,8 @@ class LightingSession(NamedTuple):
     influence: list
     transmission: bool
     shadow: tuple | None = None
+    preview_factors: dict | None = None
+    mask_version: int = -1
 
 
 lighting = None
@@ -1093,7 +1095,15 @@ def _matching_lighting(scene, session):
     return session
 
 
-def _decode_render(args, origin, with_lighting, passes, check=lambda: None):
+def _preview_feathers(scene):
+    """Snapshot the same name precedence and migration policy as _apply_masks."""
+    settings = scene.crypto_color
+    saved = ({item.name: item.feather for item in (*settings.stash, *settings.items)}
+             if settings.data_version >= 2 else {})
+    return saved, props.CCB_Mask.bl_rna.properties["feather"].default
+
+
+def _decode_render(args, origin, with_lighting, passes, check=lambda: None, *, feathers=None):
     """Worker input is plain Python data. Never retain the file or a Blender object."""
     snapshots = []
     decoded = crypto.decode(*args, check=check, on_passes=passes.append,
@@ -1111,6 +1121,10 @@ def _decode_render(args, origin, with_lighting, passes, check=lambda: None):
     del snapshot
     weights = []
     palettes = []
+    preview = {}
+    # Share the compact mask budget with _store_mask_map. Skipped masks use
+    # the same exact calculation on demand, without affecting light coverage.
+    remaining = 128 * 1024**2 - combined[..., 3].nbytes - sum(m["mask"].nbytes for m in masks)
     for mask in masks:
         check()
         factor = gradient_mask.factor(mask["mask"], mask["window"], combined[..., 3], 0.)
@@ -1119,11 +1133,27 @@ def _decode_render(args, origin, with_lighting, passes, check=lambda: None):
         factor[0].setflags(write=False)
         weights.append(factor)
         palettes.append(mixer.palette(factor))
+        if feathers is not None and remaining >= 0:
+            saved, default = feathers
+            name = mask["name"]
+            feather = saved.get(name, default)
+            if not feather:
+                preview[name] = (feather, *factor)
+            elif mask["mask"].nbytes <= remaining:
+                try:
+                    blurred = gradient_mask.factor(mask["mask"], mask["window"], combined[..., 3], feather)
+                except MemoryError:
+                    remaining = -1
+                    continue
+                if blurred is not None and blurred[0].nbytes <= remaining:
+                    blurred[0].setflags(write=False)
+                    preview[name] = (feather, *blurred)
+                    remaining -= blurred[0].nbytes
     mixer.palettes = tuple(palettes)
     names = tuple(mask["name"] for mask in masks)
     influence = mixer.influence(weights, check=check)
     return decoded, LightingSession(origin, args[1], args[-1], mixer, names, weights, influence,
-                                    transmission, shadow)
+                                    transmission, shadow, preview)
 
 
 def owners_of(scene):
@@ -1213,7 +1243,8 @@ class CCB_OT_read(bpy.types.Operator):
                 args = _decode_args(scene, context.view_layer, exr_path)
                 origin = _pass_source(scene)
                 want = _wants_lighting(scene)
-                thread, box = _aside(lambda: _decode_render(args, origin, want, passes))
+                feathers = _preview_feathers(scene) if want and grade.is_on(scene) else None
+                thread, box = _aside(lambda: _decode_render(args, origin, want, passes, feathers=feathers))
                 thread.join()
                 (base, w, h, masks, combined), session = _waited(box)
             finally:
@@ -1336,6 +1367,7 @@ def _apply_masks(scene, folder, masks, measured, jobs, owners=None, combined=Non
     settings.index = found if found >= 0 else min(settings.index, max(len(settings.items) - 1, 0))
     _store_mask_map(masks, scene, owners, combined, display)
     if session is not None and session.origin == _pass_source(scene):
+        session = session._replace(mask_version=mask_map_version)
         _retained_lighting = session
         lighting = _matching_lighting(scene, session)
     if grade.same_masks(scene):
@@ -1808,7 +1840,8 @@ def _read_steps(name, turn, retry=False):
         args = _decode_args(scene, window.view_layer, exr_path)
         origin, passes = _pass_source(scene), []
         want = _wants_lighting(scene)
-        thread, box = _aside(lambda: _decode_render(args, origin, want, passes, check))
+        feathers = _preview_feathers(scene) if want and grade.is_on(scene) else None
+        thread, box = _aside(lambda: _decode_render(args, origin, want, passes, check, feathers=feathers))
         while thread.is_alive():
             yield 0.02
         if turn!=_read_turn:return
