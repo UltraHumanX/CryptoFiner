@@ -55,6 +55,7 @@ def panel_functions(source):
     names = set("""
     _action_atom _text_button _circle_action _button_motion _elastic _hover _ease _gap _footer _tool_alpha _resolve_notices
     _act _retire_hits _inspector_progress _show_inspector _inspector_window _draw_advanced _advanced_origin
+    _free_window _window_shift _wheel_slot _place_window _wheel_active
     _lift _pulse _checkbox _eye _indicator_pair _tool_header _field_shell _field
     _setting_field _setting_row _icon_label _input_box _draw_entry _grip_radii _flex _grip_box _scrub_capsule _progress
     _percent_label _number_hover _slider_grip _rail_grip _arrival _bubble
@@ -121,6 +122,106 @@ class ControlTests(unittest.TestCase):
                 gesture.key = ("slider",)
                 settled,_,_ = self.p._window_pose(c,key,*rest[:4])
                 self.assertEqual(settled,rest[:4])
+
+    def test_picker_moves_the_whole_row_then_rebounds_without_drift(self):
+        for u in (.7,1.,1.35):
+            c, ui = Canvas(u,self.ui), self.ui
+            c.width,c.height = 1600*u,850*u
+            keys = ("main_drag",),("side_drag",),("advanced_drag",)
+            homes = [tuple(v*u for v in (x,260,360,560)) for x in (1212,844,476)]
+            state = {"source":homes[0]}
+            picker = self.p._wheel_slot(c,state,(1310*u,570*u,20*u,20*u))
+            self.assertAlmostEqual(picker[0],844*u)
+            def sample(slot):
+                ui.time += 1/120
+                c.window_slots = [slot] if slot else None
+                xs = []
+                for key,home in zip(keys,homes):
+                    box,x,rest = self.p._window_pose(c,key,*home)
+                    self.assertEqual(rest[:4],box)
+                    self.assertAlmostEqual(box[1],home[1])
+                    xs.append(round(x/u,4))
+                return xs
+            home = sample(None)
+            for _ in range(2):
+                self.assertEqual(sample(picker),home)
+                out = [sample(picker) for _ in range(72)]
+                self.assertEqual(out[-1],[1212,476,108])
+                self.assertTrue(any(476 < row[1] < 840 for row in out))
+                back = [sample(None) for _ in range(72)]
+                self.assertEqual(back[-1],home)
+                for i in (1,2):
+                    peak = max(row[i] for row in back)-home[i]
+                    self.assertTrue(3 < peak < 24,peak)
+            manual = (1212*u,260*u,360*u,504*u)
+            shifted = [sample(manual) for _ in range(72)]
+            self.assertEqual(shifted[-1],[844,476,108])
+            for _ in range(72):sample(None)
+
+    def test_picker_vertical_fallback_and_reversal(self):
+        c,ui = self.c,self.ui
+        c.width,c.height = 760,1100
+        key = ("advanced_drag",)
+        def place(opened):
+            c.window_slots = [(8,570,360,504),(376,280,360,794)] if opened else None
+            return self.p._window_pose(c,key,8,710,360,364)[0]
+        home = place(False)
+        self.assertEqual(place(True),home)
+        ui.time += .055
+        moving = place(True)
+        self.assertLess(moving[1],home[1])
+        self.assertEqual(place(False),moving)
+        ui.time += .032
+        self.assertEqual(place(False),place(True))
+        ui.time += .7
+        self.assertEqual(place(True),(8,198,360,364))
+        place(False)
+        ui.time += .7
+        self.assertEqual(place(False),home)
+
+    def test_drag_regrabs_visible_shift_and_cancel_returns_from_release(self):
+        c,ui = self.c,self.ui
+        c.width = 1600
+        key = ("side_drag",)
+        def place(left=844):
+            c.window_slots = [(844,260,360,504)]
+            return self.p._window_pose(c,key,left,260,360,504)[0][0]
+        place()
+        ui.time += .05
+        grab = place()
+        ui.press = key
+        ui.gesture = SimpleNamespace(key=key,held=True)
+        ui.window_samples = [(ui.time,grab,260)]
+        ui.time += .1
+        self.assertAlmostEqual(place(),grab)
+        ui.window_samples.append((ui.time,grab+1,260))
+        released = place(grab+1)
+        self.assertLessEqual(abs(released-grab),1)
+        ui.gesture = ui.press = None
+        self.assertAlmostEqual(place(),released)
+        ui.time += .65
+        self.assertAlmostEqual(place(),476)
+
+    def test_advanced_follows_opening_fill_without_second_spring(self):
+        self.c.width = 1600
+        for left in (844,800,670,530,476):
+            self.ui.time += 1/60
+            box,_,_ = self.p._window_pose(self.c,("advanced_drag",),left,260,360,504,(844,260))
+            self.assertEqual(box[0],left)
+        # A long light-pass label can widen Advanced Edit beyond WIDTH.
+        self.p._place_window(("advanced_drag",),476,260,372,504,1.)
+        self.assertEqual(self.ui.advanced_position,(476,764))
+
+    def test_folded_picker_uses_actual_height_for_manual_drag(self):
+        c,ui = self.c,self.ui
+        state = {}
+        ui.sheet = (("colorwheel",),"Color",[],state,(735,500,24,24))
+        h = design.HEADER_HEIGHT
+        self.p._place_window(("wheel_drag",),100,100,200,h,1.)
+        x,y,w,full = self.p._wheel_slot(c,state,ui.sheet[4])
+        anchor,height = self.p._fold_geometry(c,y+full,full,1.)
+        box,_,_ = self.p._window_pose(c,("wheel_drag",),x+w-200,anchor-height,200,height)
+        self.assertEqual(box,(100,100,200,h))
 
     def test_window_throw_respects_speed_direction_and_pause(self):
         samples=[(0.,0.,0.),(.02,40.,-20.),(.04,80.,-40.)]

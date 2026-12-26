@@ -823,6 +823,7 @@ class Canvas:
         self.menu_content_clip=None
         self.menu_radius=None
         self.side_layout=None
+        self.window_slots=None
         self.squeeze=self.fold=0.
         self.in_motion=False
         self.u = scale
@@ -5097,7 +5098,7 @@ def _place_window(key,x,y,w,h,u):
     left=x+w-WIDTH*u
     if key==("main_drag",):ui.main_position=(left,y+h)
     elif key==("side_drag",):ui.side_position=(left,y+h)
-    elif key==("advanced_drag",):ui.advanced_position=(left,y+h)
+    elif key==("advanced_drag",):ui.advanced_position=(x,y+h)
     elif _wheel_active(ui):ui.sheet[3]["position"]=(left,y+h-design.PICKER_HEIGHT*u)
 
 
@@ -5125,15 +5126,72 @@ def _window_release(area,key):
     ui.window_flights[key]=(dx,dy,now,duration,x-tx,y-ty,vx,vy)
 
 
-def _window_pose(c,key,x,y,w,h):
+def _free_window(c,x,y,w,h,slots):
+    """Pack against destinations, never against last frame's moving edges."""
+    gap=8*c.u
+    def overlap(a,b):
+        return sum(max(0.,min(a+w+gap,l+width+gap)-max(a,l))*
+                   max(0.,min(b+h+gap,t+height+gap)-max(b,t))
+                   for l,t,width,height in slots)
+    if overlap(x,y)<.001:return x,y
+    xs,ys=[x],[y]
+    for l,t,width,height in slots:
+        xs.extend((l-w-gap,l+width+gap))
+        ys.extend((t-h-gap,t+height+gap))
+    # Prefer the nearest open space. At minimum panel size even a second
+    # row may not fit, so keep the controls onscreen and minimize overlap.
+    def cost(point):
+        a,b=point
+        return round(overlap(a,b),3),(a-x)**2+(b-y)**2
+    return min((_window_bounds(c,c.u,a,b,w,h) for b in ys for a in xs),key=cost)
+
+
+def _window_shift(c,key,x,y,w,h,home,dragging):
+    slots=getattr(c,"window_slots",None)
+    grab=getattr(ui,"window_grab",None)
+    resume=grab and grab[0]==key
+    if resume:ui.window_grab=None
+    natural=(x,y)
+    if home is None:home=natural
+    returning=home!=natural and bool(getattr(ui,"closing_side",None))
+    if not (slots or resume or returning or dragging or
+            ("window_shift",key,0) in ui.anim.channels or ("window_shift",key,1) in ui.anim.channels):
+        return natural
+    if slots and not dragging:x,y=_free_window(c,x,y,w,h,slots)
+    if slots:slots.append((x,y,w,h))
+    unit=WIDTH*c.u
+    def axis(i,destination):
+        channel=("window_shift",key,i)
+        if dragging or resume:
+            ui.anim.reset_track(channel)
+        if dragging:return destination
+        # A fill's opening pose already moves. Follow it exactly until a
+        # picker, a release or an interrupted return needs its own spring.
+        current=ui.anim.channels.get(channel)
+        if not current and not resume and destination==natural[i] and not returning:
+            return destination
+        delta=(destination-home[i])/unit
+        initial=((grab[1] if resume else natural)[i]-home[i])/unit
+        preset=motion.WINDOW_RETURN if not slots else motion.WINDOW_PUSH
+        offset=ui.anim.track(channel,delta,preset,initial=initial)
+        if not slots and not returning and not ui.anim.moving(channel):ui.anim.reset_track(channel)
+        return home[i]+unit*offset
+    return _window_bounds(c,c.u,axis(0,x),axis(1,y),w,h)
+
+
+def _window_pose(c,key,x,y,w,h,home=None):
     # Capture the resting origin so re-grabbing a moving tool never adds
     # the spring offset to the next drag. Content and hits move together.
     u=c.u
     x,y=_window_bounds(c,u,x,y,w,h)
-    target=(x,y,w,h,u)
     gesture=getattr(ui,"gesture",None)
     flights=getattr(ui,"window_flights",None)
     flight=flights and flights.get(key)
+    held=gesture and gesture.key==key and gesture.held
+    if key!=("wheel_drag",):
+        if held and len(ui.window_samples)==1:x,y=ui.window_samples[0][1:]
+        x,y=_window_shift(c,key,x,y,w,h,home,flight or held)
+    target=(x,y,w,h,u)
     if flight:
         now=ui.anim.now()
         dx,dy,start,duration,ox,oy,vx,vy=flight
@@ -5149,9 +5207,10 @@ def _window_pose(c,key,x,y,w,h):
             x,y=_window_bounds(c,u,x+dx.x+remaining_x,y+dy.x+remaining_y,w,h)
             ui.anim.request(now+motion.WAKE_INTERVAL,sampled=True)
         target=(x,y,w,h,u)
-    elif gesture and gesture.key==key and gesture.held:
+    elif held:
         dx,dy=_window_trail(ui.window_samples,ui.anim.now(),u)
         x,y=_window_bounds(c,u,x-dx,y-dy,w,h)
+        if key!=("wheel_drag",) and ui.press==key:ui.window_grab=(key,(x,y))
     return (x,y,w,h),x,target
 
 
@@ -5287,11 +5346,13 @@ def _inspector_progress(channel,visible):
     progress=ui.anim.visibility(channel,visible,motion.INSPECTOR,initial=float(visible))
     if not visible and not ui.anim.moving(channel):
         ui.anim.discard((ui.region,"tool_fade",channel))
+        drag=("advanced_drag",) if channel=="advanced" else ("side_drag",)
+        for axis in (0,1):ui.anim.reset_track(("window_shift",drag,axis))
         return None
     return progress
 
 
-def _inspector_window(c,channel,title,origin,w,full_h,progress,closing,*,folded=False):
+def _inspector_window(c,channel,title,origin,w,full_h,progress,closing,*,folded=False,home=None):
     """Shared floating header, reveal, body clipping and retiring hit lifetime."""
     advanced=channel=="advanced"
     drag,close=(("advanced_drag",),("close_advanced",)) if advanced else (("side_drag",),("close_inspector",))
@@ -5300,12 +5361,21 @@ def _inspector_window(c,channel,title,origin,w,full_h,progress,closing,*,folded=
                               1 if advanced else 2,u,progress,w)
     x0,t0=origin
     t0,h=_fold_geometry(c,t0,full_h,fold)
-    box,x,rest=_window_pose(c,drag,x0+trim,t0-h-bend,w-trim,h)
+    if home is not None:
+        left,anchor=home
+        anchor=t0 if anchor==origin[1] else _fold_geometry(c,anchor,full_h,fold)[0]
+        home=_window_bounds(c,u,left+trim,anchor-h-bend,w-trim,h)
+    box,x,rest=_window_pose(c,drag,x0+trim,t0-h-bend,w-trim,h,home)
     bottom=box[1]
     if not advanced:
         # Layout follows the retiring fill until its last drawn frame. Input
         # bounds disappear as soon as the user closes it.
-        c.side_layout=(x,bottom,x-trim,motion.header_scale(progress))
+        # Feed the unshifted fill into automatic layout. The packing pass
+        # already reserves the displaced fill for the following window.
+        left,low=_window_bounds(c,u,x0+trim,t0-h-bend,w-trim,h) if (
+            getattr(c,"window_slots",None) or ui.anim.moving(("window_shift",drag,0)) or
+            ui.anim.moving(("window_shift",drag,1))) else (x,bottom)
+        c.side_layout=(left,low,left-trim,motion.header_scale(progress))
     head=design.TOOL_HEADER_HEIGHT*u
     c.px,c.pw=x-trim,w
     c.x0,c.x1=c.px+design.TITLE_INSET*u,c.px+w-design.TITLE_INSET*u
@@ -5390,7 +5460,8 @@ def _draw_advanced(c,settings,px,top):
           design.SWITCH_STEP*setup+design.SLIDER_STEP)
     h=(design.TOOL_HEADER_HEIGHT+name_step+body+design.HEADER_INSET)*u
     origin=_advanced_origin(c,px,top,w)
-    for _ in _inspector_window(c,"advanced","Advanced Edit",origin,w,h,progress,ui.closing_advanced):
+    home=(px-w-8*u,top) if ui.advanced_position is None else None
+    for _ in _inspector_window(c,"advanced","Advanced Edit",origin,w,h,progress,ui.closing_advanced,home=home):
         _gap(c,name_step)
         _advanced_body(c,target,path,item,rows,setup,message,tint_step,footer)
 
@@ -5514,6 +5585,11 @@ def _wheel_open(settings,key,target,adding=False):
     if getattr(ui,"color_position",None) is not None:
         state["position"]=ui.color_position
     _menu(key,"Add Color" if adding else "Color",[],state,opening=motion.INSPECTOR_OPEN)
+    ax,ay,aw,ah=ui.sheet[4]
+    for box in (ui.advanced_box,ui.side_box,ui.box):
+        if _inside(box,ax+aw/2,ay+ah/2):
+            state["source"]=box
+            break
     ui.sheet=(("colorwheel",)+key,*ui.sheet[1:])
     ui.hover=None
     _redraw()
@@ -5591,15 +5667,33 @@ def _wheel_active(view):
     return bool(view.sheet and view.sheet[0][0]=="colorwheel")
 
 
-def _wheel_draw(c,title,state,anchor):
-    ax,ay,aw,ah=anchor
-    u=c.u
+def _wheel_slot(c,state,anchor):
+    """Reserve the final footprint from the trigger's window, not the swatch."""
+    u=min(c.u,c.width/(WIDTH+16),c.height/(design.PICKER_HEIGHT+16))
     w,full=WIDTH*u,design.PICKER_HEIGHT*u
-    x=ax-w-10*u if ax>w+18*u else ax+aw+10*u
-    x,y=state.get("position",(x,ay+ah/2-full/2))
+    ax,_,aw,_=state.get("source",anchor)
+    _,ay,_,ah=anchor
+    x=ax-w-8*u if ax>=w+16*u else ax+aw+8*u
+    if "position" in state:x,y=state["position"]
+    else:x,y=_window_bounds(c,u,x,ay+ah/2-full/2,w,full)
+    return x,y,w,full
+
+
+def _wheel_reservation(c,sheet):
+    _,title,_,state,anchor=sheet
+    x,y,w,h=_wheel_slot(c,state,anchor)
+    u=w/WIDTH
+    if state.get("folded"):
+        _,trim,_=_tool_fold("wheel_fold",True,title,3,u,opening=0.)
+        x,y,w,h=x+trim,y+h-design.HEADER_HEIGHT*u,w-trim,design.HEADER_HEIGHT*u
+    return (*_window_bounds(c,u,x,y,w,h),w,h)
+
+
+def _wheel_draw(c,title,state,anchor):
+    u=c.u
+    x,y,w,full=_wheel_slot(c,state,anchor)
     folded=state.get("folded",False)
     fold,trim,bend=_tool_fold("wheel_fold",folded,title,3,u,ui.menu_progress)
-    if "position" not in state:x,y=_window_bounds(c,u,x,y,w,full)
     top,h=_fold_geometry(c,y+full,full,fold)
     ui.sheet_box,x,rest=_window_pose(c,("wheel_drag",),x+trim,top-h-bend,w-trim,h)
     bottom=ui.sheet_box[1]
@@ -6937,6 +7031,7 @@ def _main_frame(c,right,top,full,phase):
 def _panel_stack(c,context,settings,right,top):
     """Keep the pinned notice layer behind every window."""
     u=c.u
+    if _wheel_active(ui):c.window_slots=[_wheel_reservation(c,ui.sheet)]
     cards=_notice(c,context)
     phase,_,_=_tool_fold("main_fold",ui.folded,None,1,u)
     fold=c.fold=min(1.,max(0.,phase))
@@ -8276,7 +8371,7 @@ class CCB_GT_panel(bpy.types.Gizmo):
         if ui.sheet and not _inside(ui.sheet_box,x,y) and _find(x,y)[0]!=("fold",):
             if _wheel_active(ui):
                 hit=_find(x,y)[0]
-                if hit not in {("side_drag",),("main_drag",),("side_fold",)} and not (hit and hit[0]=="pipette"):
+                if hit not in {("side_drag",),("main_drag",),("advanced_drag",),("side_fold",)} and not (hit and hit[0]=="pipette"):
                     _retire_sheet()
                     ui.press=None
                     ui.stop_click=None,0,0,0
