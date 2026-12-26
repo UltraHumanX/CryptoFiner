@@ -127,7 +127,7 @@ def exercise():
     # Moving between the grip and its own track keeps the same hit key.
     redraws=[]
     area=f.SimpleNamespace(regions=f.area.regions,tag_redraw=lambda:redraws.append(True))
-    ctx=f.SimpleNamespace(area=area,region=f.region)
+    ctx=f.SimpleNamespace(area=area,region=f.region,scene=f.scene)
     for part in ("hs","v"):
         key=("wheel",part)
         cx,cy,r,px,py,radius,_=next(h[-1] for h in p.ui.hits if h[0]==key)
