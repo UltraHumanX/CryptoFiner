@@ -1,6 +1,7 @@
 """Opt-in visual walk. Capture the real editor apart from timing benchmarks."""
 import json
 import time
+import numpy as np
 
 import blender_rapid_tabs as f
 
@@ -111,7 +112,13 @@ def exercise():
             f.click(("inspector_choice","mode",*path))
             yield from capture("blend-menu")
             assert ui.sheet
-            action("dismiss")
+            old_mode=item.layers[index].mode
+            p._image_key(f.ctx,"END")
+            yield .3
+            assert ui.image_cursor==len(ui.sheet[2])-1
+            f.hit(("option",ui.image_cursor))
+            p._image_key(f.ctx,"ESC")
+            assert not ui.sheet and item.layers[index].mode==old_mode
             yield .4
         p._close_inspector()
         yield .45
@@ -144,6 +151,114 @@ def exercise():
     yield .5
     p._feedback("A06")
     yield from capture("save-notice")
+    deadline=time.monotonic()+80
+    while f.grade.busy():
+        assert time.monotonic()<deadline
+        yield .05
+    def viewer():
+        image=f.ops.viewer_image()
+        pixels=np.empty(len(image.pixels),np.float32)
+        image.pixels.foreach_get(pixels)
+        return pixels
+    reference=viewer()
+    p._toggle_wipe(scene)
+    yield .6
+    divider=ui.wipe
+    for mode,name in ((1,"alpha"),(2,"difference"),(0,"wipe-restored")):
+        f.click(("compare_view",mode))
+        yield from capture(name)
+        assert ui.compare_view==mode and ui.wipe==divider
+        assert np.array_equal(reference,viewer()),name
+        if mode:
+            assert not ui.wipe_zone and not any(k==("wipe",) for k,*_ in ui.hits)
+            assert p._gpu["compare_frame"][0]==p.drag_preview._viewer_key(scene,f.ops.viewer_image())
+        else:assert ui.wipe_zone
+    p._toggle_wipe(scene)
+    assert "compare_frame" not in p._gpu
+    action("tab",1)
+    section("mask_levels")
+    yield .7
+    ui.scroll=ui.scroll_max
+    f.area.tag_redraw()
+    yield .5
+    data=next(d for k,*_,d in ui.hits if k==("graph",))
+    x,y,w,h=data[:4]
+    q=round(x+.42*w),round(y+.57*h)
+    assert p._find(*q)[0]==("graph",)
+    f.g.invoke(None,f.ctx,f.event(*q))
+    f.g.exit(None,f.ctx,False)
+    yield .5
+    ui.scroll=ui.scroll_max
+    yield from capture("curve-coordinates")
+    key=("curve_field",i,ui.curve_selection,1)
+    f.hit(key)
+    p._curve_press(scene,key)
+    e=dict(kind="curve_field",key=key,target=ui.curve_edit,step_scene=scene,text="0.673",pos=5,anchor=0)
+    p._curve_commit(scene,e,"0.673")
+    yield .45
+    p._curve_press(scene,key)
+    e["target"]=ui.curve_edit
+    saved=item.curves
+    assert abs(ui.curve_edit["value"]-.673)<1e-6
+    p._preview_entry_step(f.ctx,ui,e,1,True,False)
+    assert item.curves!=saved
+    p._end_entry_steps(ui,e,True)
+    assert item.curves==saved
+    ui.curve_edit=None
+    section()
+    path=("mask",i,"layer:1")
+    p._inspect(st,path)
+    yield .65
+    def layout():
+        return (getattr(ui,"main_position",None),getattr(ui,"side_position",None),ui.inspector,ui.advanced,ui.scroll)
+    before=layout()
+    ui.inspecting=True
+    yield from capture("panels-hidden")
+    assert not ui.hits
+    ui.inspecting=False
+    yield from capture("panels-restored")
+    assert before==layout()
+    f.click(("inspector_choice","mode",*path))
+    yield .5
+    p._image_key(f.ctx,"END")
+    p._image_key(f.ctx,"UP_ARROW")
+    yield from capture("menu-keyboard")
+    assert ui.image_cursor==len(ui.sheet[2])-2
+    f.hit(("option",ui.image_cursor))
+    selected=ui.sheet[2][ui.image_cursor][0]
+    p._image_key(f.ctx,"RET")
+    yield .4
+    assert not ui.sheet and item.layers[1].mode==selected
+    p._close_inspector()
+    yield .45
+    old_scale=p._scale_percent(f.ctx)
+    try:
+        p._set_scale(f.ctx,max(p.SCALE_OPTIONS))
+        section("mask_tune")
+        yield from capture("large-interface")
+        assert ui.hits and not ui.size_hidden
+    finally:p._set_scale(f.ctx,old_scale)
+    action("tab",0)
+    section("effects")
+    if not st.glare:action("glare")
+    yield .65
+    ui.scroll=ui.scroll_max
+    yield from capture("bloom-color")
+    hit=next(h for h in ui.hits if h[0]==("glarepick",))
+    assert abs(hit[3]-p.design.SETTING_WIDTH*ui.overlay_scale)<.01
+    assert abs(hit[4]-p.design.FIELD_HEIGHT*ui.overlay_scale)<.01
+    f.click(("glarepick",))
+    yield from capture("bloom-picker")
+    assert p._wheel_active(ui) and ui.sheet[3]["target"]==(("picture",),"glare_tint")
+    f.hit(("wheel_hex",))
+    original=tuple(st.glare_tint)
+    p._wheel_write(st,ui.sheet[3],(.23,.42,.94))
+    assert np.allclose(st.glare_tint,(.23,.42,.94))
+    p._wheel_write(st,ui.sheet[3],original)
+    f.click(("dismiss",))
+    yield .4
+    assert tuple(st.glare_tint)==original
+    action("glare")
     while f.grade.busy():
         assert time.monotonic()<deadline
         yield .05

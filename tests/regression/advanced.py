@@ -338,6 +338,61 @@ def selection_edge_probe(mixer, region, tolerance, feather):
     return result
 
 
+def solo_check(item, key):
+    """Exercise the temporary pass overlay before installing timing probes."""
+    ui, settings = f.p.ui, f.settings
+    button = ("light_solo", *ui.advanced, key)
+    tint = f.hit(("light_color", *ui.advanced, key))
+    number = f.hit(("slider_number", "light", *ui.advanced, "light_"+key))
+    solo = f.hit(button)
+    assert tint[0]<number[0]<solo[0] and abs(solo[1]-tint[1])<=1
+    def snapshot():
+        return (settings.index, settings.compare, settings.light_pass, item.enabled,
+                tuple(tuple(getattr(item, name)) if name.startswith("light_color_")
+                      else getattr(item, name) for name in f.grade.LIGHT_FIELDS),
+                f.grade.light_edits(settings))
+
+    before, base = snapshot(), viewer()
+    q=f.hit(button)
+    f.g.test_select(None,f.ctx,q)
+    ui.keep_hover=time.perf_counter()+1.5
+    yield .85
+    assert ui.last_tip and "Hold to solo" in ui.last_tip[1],getattr(ui,"last_tip",None)
+    bpy.ops.screen.screenshot(filepath=str(f.output.with_suffix(".hint.png")))
+    f.g.invoke(None, f.ctx, f.event(*f.hit(button)))
+    try:
+        yield from settle()
+        assert ui.press == button
+        assert ui.solo_status == dict(f.p._LIGHT_LABELS)[key] + "  ·  Solo", ui.solo_status
+        assert snapshot() == before and np.array_equal(base, viewer()), "Solo changed the grade"
+        bpy.ops.screen.screenshot(filepath=str(f.output.with_suffix(".solo.png")))
+    finally:
+        f.g.exit(None, f.ctx, False)
+    yield .25
+    assert ui.press is None and not ui.solo_status
+    assert snapshot() == before and np.array_equal(base, viewer()), "Solo release changed the grade"
+    f.result["solo"] = dict(key=key, viewer_exact=True, settings_exact=True)
+
+
+def selection_hold(path, latched):
+    button = ("selection_show", *path)
+    mask = ("selection", *path)
+    before = mask if latched else None
+    assert getattr(f.p.ui, "selection_mask", None) == f.p._selection_mask_path() == before
+    f.g.invoke(None, f.ctx, f.event(*f.hit(button)))
+    try:
+        yield .45
+        assert f.p.ui.press == button
+        assert f.p._selection_mask_path() == (None if latched else mask)
+        assert getattr(f.p.ui, "selection_mask", None) == before
+        if not latched and os.environ.get("CF_TEST_INTERACTIVE")!="1":
+            bpy.ops.screen.screenshot(filepath=str(f.output.with_suffix(".mask.png")))
+    finally:
+        f.g.exit(None, f.ctx, False)
+    yield .2
+    assert getattr(f.p.ui, "selection_mask", None) == f.p._selection_mask_path() == before
+
+
 def selection_check(session, index):
     p, ui, scene, settings = f.p, f.p.ui, f.scene, f.settings
     available = [i for i, palette in enumerate(session.mixer.palettes) if palette
@@ -390,12 +445,29 @@ def selection_check(session, index):
     assert len(item.selections) == 1 and not f.grade.light_edits(settings)
     assert np.array_equal(base, viewer())
     path = (*target, 0, source)
+    yield from selection_hold(path, False)
     f.click(("selection_show", *path))
     yield .25
     assert "selection_mask_shader" in p._gpu
     assert np.array_equal(base, viewer()), "Mask leaked into the Viewer"
+    yield from selection_hold(path, True)
+    ui.inspecting=True
+    try:
+        f.area.tag_redraw()
+        yield .5
+        assert not ui.hits and p._selection_mask_path()==("selection", *path)
+        assert session.names[settings.index]==item.name
+        assert p._gpu["selection_coverage"][0][1:3]==(settings.index,item.name)
+        bpy.ops.screen.screenshot(filepath=str(f.output.with_suffix(".mask-only.png")))
+    finally:
+        ui.inspecting=False
+        f.area.tag_redraw()
+    yield .5
     f.click(("selection_show", *path))
     yield .2
+    assert ui.selection_mask is None and p._selection_mask_path() is None
+    assert np.array_equal(base, viewer()), "Mask hold leaked into the Viewer"
+    report["hold_restored"] = report["click_latched"] = True
     f.click(("selection_color", *path))
     yield .45
     assert p._wheel_active(ui)
@@ -741,6 +813,8 @@ def exercise():
         f.hit(("light_color", *target, k))
     f.result.update(target=item.name, controls=keys, ready=True)
     bpy.ops.screen.screenshot(filepath=str(f.output.with_suffix(".open.png")))
+    if not interactive:
+        yield from solo_check(item, keys[0])
     observe_gestures(ui,interactive)
     if interactive:
         # Snapshot only the render created before the artist takes control.

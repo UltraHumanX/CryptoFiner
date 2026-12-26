@@ -103,6 +103,17 @@ def _bind_selection(cache, shader, inputs, box, payload):
         shader.uniform_sampler(sampler, inputs[name, box][1])
 
 
+def _input_pool(cache, session, version):
+    # Do not keep a previous render's CPU planes alive through the draw cache.
+    generation = version, id(session)
+    pool = cache.get("light_inputs")
+    if pool is None or pool["mixer"]() is not session.mixer or pool["generation"] != generation:
+        pool = dict(mixer=weakref.ref(session.mixer), generation=generation, token=object(),
+                    inputs=OrderedDict(), used=0)
+        cache["light_inputs"] = pool
+    return pool
+
+
 def _resources(state, cache, session):
     base = state["light_base_tex"]
     x, y = state["offset"]
@@ -111,13 +122,7 @@ def _resources(state, cache, session):
     if (session is None or session.mixer.base.shape != (height, width, 4)
             or x < 0 or y < 0 or x+w > width or y+h > height):
         raise ValueError("Light preview source and viewport do not match")
-    # Do not keep a previous render's CPU planes alive through the draw cache.
-    generation = state.get("version"), id(session)
-    pool = cache.get("light_inputs")
-    if pool is None or pool["mixer"]() is not session.mixer or pool["generation"] != generation:
-        pool = dict(mixer=weakref.ref(session.mixer), generation=generation, token=object(),
-                    inputs=OrderedDict(), used=0)
-        cache["light_inputs"] = pool
+    pool = _input_pool(cache, session, state.get("version"))
     work = state.get("light_work")
     if (work is None or work["token"] is not pool["token"] or work["base"] is not base
             or work["origin"] != (x, y)):
@@ -166,7 +171,13 @@ def _inputs(pool, session, requests):
         identity, (x0, y0, x1, y1) = tag
         if isinstance(identity, str):
             pack = session.mixer.diffuse if identity in SELECTION_PLANES else session.mixer.contribution
-            texture = _texture(pack(identity, (slice(y0, y1), slice(x0, x1))))
+            window = slice(y0, y1), slice(x0, x1)
+            pixels = pack(identity, window)
+            if identity not in SELECTION_PLANES:
+                # The delta shader uses only RGB. Solo also needs the original
+                # film alpha to apply the view transform in straight color.
+                pixels[..., 3] = session.mixer.base[window][..., 3]
+            texture = _texture(pixels)
         else:
             mask, (ys, xs) = session.masks[identity]
             bottom = session.mixer.base.shape[0] - ys.stop
@@ -174,6 +185,73 @@ def _inputs(pool, session, requests):
         inputs[tag] = size, texture
         pool["used"] += size
     return inputs
+
+
+def _solo_program(cache, colorspace):
+    from . import raw_preview
+    from .drag_preview import _compile_preview
+    if cache.get("solo_space") != colorspace:
+        info = gpu.types.GPUShaderCreateInfo()
+        info.vertex_in(0, "VEC2", "pos")
+        info.fragment_out(0, "VEC4", "frag")
+        info.sampler(0, "FLOAT_2D", "passMap")
+        info.sampler(1, "FLOAT_2D", "coverageMap")
+        info.push_constant("VEC4", "rect")
+        info.push_constant("VEC4", "mapping")
+        info.push_constant("VEC4", "gainGamma")
+        info.vertex_source("void main(){ gl_Position=vec4(rect.xy+pos*rect.zw,0.,1.); }")
+        code, textures = raw_preview.shader_source(info, colorspace)
+        info.fragment_source(code + """
+            void main(){
+                // Match the Image Editor texel centres. Show the weighted
+                // contribution over black, without changing the Viewer.
+                ivec2 p=ivec2(floor((gl_FragCoord.xy-mapping.xy)/mapping.zw));
+                frag=vec4(0.,0.,0.,1.);
+                if(any(lessThan(p,ivec2(0))) || any(greaterThanEqual(p,textureSize(passMap,0)))) return;
+                float coverage=texelFetch(coverageMap,p,0).r;
+                vec4 film=texelFetch(passMap,p,0);
+                if(coverage<=0. || film.a<=0.) return;
+                vec3 rgb=film.rgb*gainGamma.rgb*coverage/film.a;
+                vec3 viewed=cfView(vec4(rgb,1.)).rgb;
+                vec3 displayRGB=pow(max(viewed,vec3(0.)),vec3(gainGamma.a))*film.a;
+                frag.rgb=pow(displayRGB,vec3(2.2));
+            }""")
+        shader = _compile_preview(info)
+        quad = batch_for_shader(shader, "TRIS", {"pos": ((0, 0), (1, 0), (1, 1),
+                                                         (0, 0), (1, 1), (0, 1))})
+        cache["solo_program"] = shader, quad, raw_preview.gpu_resources(textures)
+        cache["solo_space"] = colorspace
+    return cache["solo_program"]
+
+
+def draw_solo(cache, session, version, index, key, gain, scene, frame, size):
+    """Draw only the held object's pass using the same immutable planes as mix."""
+    from . import raw_preview
+    colorspace = raw_preview.key(scene)
+    if colorspace is None:
+        raise ValueError("Missing display transform")
+    h, w = session.mixer.base.shape[:2]
+    _, (ys, xs) = session.masks[index]
+    box = xs.start, h-ys.stop, xs.stop, h-ys.start
+    l, b, r, t = frame
+    sx, sy = (r-l)/w, (t-b)/h
+    if sx <= 0 or sy <= 0:
+        return
+    pool = _input_pool(cache, session, version)
+    inputs = _inputs(pool, session, [(index, key, box)])
+    shader, quad, resources = _solo_program(cache, colorspace)
+    settings = scene.crypto_color
+    exposure = 2. ** settings.scene_exposure
+    dx, dy = 2/size[0], 2/size[1]
+    shader.bind()
+    shader.uniform_float("rect", ((l+.5)*dx-1, (b+.5)*dy-1, (r-l)*dx, (t-b)*dy))
+    shader.uniform_float("mapping", (l+.5+box[0]*sx, b+.5+box[1]*sy, sx, sy))
+    shader.uniform_float("gainGamma", (*(v*exposure for v in gain), 1./settings.scene_gamma))
+    shader.uniform_sampler("passMap", inputs[key, box][1])
+    shader.uniform_sampler("coverageMap", inputs[index, box][1])
+    for name, texture in resources.items():
+        shader.uniform_sampler(name, texture)
+    quad.draw(shader)
 
 
 def _targets(work, count):
@@ -189,6 +267,7 @@ def _targets(work, count):
 
 def warm_next(state, cache, session, index, keys):
     """Prime one missing plane in the largest resident priority prefix."""
+    cache.pop("light_warming", None)
     pool, work = _resources(state, cache, session)
     box = _crop(state, session, index)
     if box is None:
@@ -200,8 +279,10 @@ def warm_next(state, cache, session, index, keys):
     capacity = (_INPUT_BYTES // pixels - 4) // 16
     inputs = pool["inputs"]
     missing = None
+    pending = 0
     for key in keys[:max(0, capacity)]:
         if not work["targets"] or (index, box) not in inputs or (key, box) not in inputs:
+            pending += 1
             if missing is None:
                 missing = key
         if (key, box) in inputs:
@@ -209,6 +290,8 @@ def warm_next(state, cache, session, index, keys):
     if missing is None:
         return False
     warm(state, cache, session, index, missing)
+    if pending > 1:
+        cache["light_warming"] = id(session), index
     return True
 
 

@@ -53,22 +53,24 @@ class Canvas:
 
 def panel_functions(source):
     names = set("""
-    _action_atom _text_button _circle_action _button_motion _elastic _hover _ease _gap _footer _tool_alpha _resolve_notices
+    _action_atom _text_button _circle_action _button_motion _elastic _hover _ease _gap _footer _tool_alpha _resolve_notices _line_opacity
     _act _retire_hits _inspector_progress _show_inspector _inspector_window _draw_advanced _advanced_origin
     _free_window _window_shift _wheel_slot _place_window _wheel_active
-    _section _reveal _sliders _selection_controls _selection_palette _selection_hint _mask_detail _mask_tab _marked
+    _section _reveal _sliders _selection_controls _selection_palette _selection_hint _selection_mask_path _mask_detail _mask_tab _marked
     _lift _pulse _checkbox _eye _indicator_pair _tool_header _field_shell _field
-    _setting_field _setting_row _icon_label _input_box _draw_entry _grip_radii _flex _grip_box _scrub_capsule _progress
+    _setting_field _setting_row _color_row _color_chip _field_open _icon_label _input_box _draw_entry _grip_radii _flex _grip_box _scrub_capsule _progress
     _percent_label _number_hover _slider_grip _rail_grip _arrival _bubble
     _switch _switch_atom _control_label _scrub_cell _stop_percent _level_row _unit
     _slider _display _axis _digits _snap _nudge_value _key_limits _key_slider _background_controls _hex
     _entry_step_text _entry_step_spec
-    _list_cell _option_cell _menu_frame _button _title
+    _list_cell _option_cell _menu_frame _button _title _message_text
     _draw_sheet_content _menu_rows _choice_menu _add_menu _browser_menu _visible_rows _blend_key
     _notice_copy _notice_lines _notice_opacity _window_bounds _window_pose _tool_shell _tool_window _surface _notice_card _notice_actions _pipette _throw_velocity _throw_path _coast_offset _window_trail _tool_fold _body_visibility _capsule_rebound _fold_height _fold_geometry
     """.split())
     tree = ast.parse(source)
     nodes = [n for n in tree.body if isinstance(n, ast.FunctionDef) and n.name in names]
+    nodes.extend(n for n in tree.body if isinstance(n,ast.Assign) and isinstance(n.targets[0],ast.Name)
+                 and n.targets[0].id=="_LIGHT_LABELS")
     env = dict(vars(design), design=design, notices=notices, motion=motion, math=math, re=re,
                _copy_shimmer=lambda _: (.2, .8), _percent_height=lambda size: size*.7,
                _chevron=lambda *_: None,
@@ -374,13 +376,14 @@ class ControlTests(unittest.TestCase):
             window = Mock(return_value=())
             with patch.dict(self.env, _inspector_window=window, _owner=lambda *_:None, ops=Mock()):
                 self.p._draw_advanced(c,settings,px,710)
+            self.advanced_width=window.call_args.args[4]
             return window.call_args.args[3]
         for px in (1080,685):
             opening = [place(px,i/60,False) for i in range(61)]
             closing = [place(px,i/60,True) for i in range(60,-1,-1)]
             self.assertEqual(closing[0],opening[-1])
             self.assertEqual(closing,opening[::-1])
-            self.assertEqual(closing[-1],(px-368,710))
+            self.assertEqual(closing[-1],(px-self.advanced_width-8,710))
             self.assertGreater(math.dist(closing[0],closing[-1]),300)
             self.assertLess(max(map(math.dist,closing,closing[1:])),35)
         ui.advanced_position = (140.,580.)
@@ -810,6 +813,17 @@ class ControlTests(unittest.TestCase):
             self.p._setting_field(c, 344*u, 60*u, "HSV", ("wheel_mode",))
             self.assertEqual(c.y, y)
             self.assertAlmostEqual(c.calls[-1][1][1], 174*u)
+
+    def test_color_fields_share_the_same_geometry_and_roles(self):
+        from unittest.mock import patch, Mock
+        with patch.dict(self.env,_icon=Mock()):
+            for u in (.7,1.,1.25,2.):
+                for key in (("solidpick","bg",0),("glarepick",),("selection_color","card")):
+                    c=Canvas(u,self.ui)
+                    c.x0,c.x1=20*u,340*u
+                    self.p._color_row(c,key,(.2,.4,.6))
+                    self.assertEqual(c.calls[-1],("hit",(key,c.x1-170*u,c.y+3*u,170*u,38*u)))
+                    self.assertIn("#336699",[a[1][2] for a in c.calls if a[0]=="text"])
 
     def test_inline_error_and_input_bounds(self):
         self.env["_draw_input"] = lambda c, e, box, size: c.calls.append(("input", box, size))

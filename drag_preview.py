@@ -1107,14 +1107,18 @@ def _shader(display, uv=False, colorspace=None, *, indexed=None):
         info.sampler(7,"FLOAT_2D","stationary")
         info.sampler(8,"FLOAT_2D","operations")
         info.sampler(9,"FLOAT_2D","rawGlow" if colorspace is not None else "correctionMap")
+        # Declare wide vectors first. Blender checks the padded push constant
+        # size after every declaration, including UV and raw replay variants.
+        for key in ("firstLine","lastLine","params"):
+            info.push_constant("VEC4",key)
         info.push_constant("VEC2","imageSize")
+        if colorspace is not None:
+            info.push_constant('VEC2','fullSize')
         info.push_constant("FLOAT","grainAmount")
         info.push_constant("INT","grainDimensions")
         info.push_constant("INT","newCount")
         info.push_constant("INT","calibrate")
         info.push_constant("INT","bounded")
-        for key in ("firstLine","lastLine","params"):
-            info.push_constant("VEC4",key)
         ramp_source = _RAMP_SOURCE
         if uv:
             uv_preview.configure(info)
@@ -1331,7 +1335,6 @@ def _shader(display, uv=False, colorspace=None, *, indexed=None):
             info.sampler(11,'FLOAT_2D','rawMasks')
             info.sampler(12,'FLOAT_2D','rawCurve')
             info.sampler(13,'FLOAT_2D','rawPrevious')
-            info.push_constant('VEC2','fullSize')
             info.push_constant('INT','rawBaseline')
             ocio_code,ocio_textures=raw_preview.shader_source(info,colorspace)
             start=fragment.index('        void main(){')
