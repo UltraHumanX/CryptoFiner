@@ -216,5 +216,7 @@ def run():
     except Exception:result["error"]=traceback.format_exc()
     output.write_text(json.dumps(result,indent=2),encoding="utf-8")
     print(result,flush=True)
-    bpy.ops.wm.quit_blender()
+    # A setup error must never close an artist's interactive Blender session.
+    if os.environ.get("CF_TEST_INTERACTIVE")!="1":
+        bpy.ops.wm.quit_blender()
 bpy.app.timers.register(run,first_interval=1.5)

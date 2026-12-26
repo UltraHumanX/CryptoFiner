@@ -89,7 +89,7 @@ def check():
     return pending(b)
 
 
-with patch.object(cf.grade, "request"), patch.object(ops, "out_dir", return_value="unused"), \
+with patch.object(cf.grade, "request"), patch.object(ops, "_photoshop_dir", return_value="unused"), \
         patch.object(ops.photoshop, "update_script") as scripts, patch.object(ops, "run_in_photoshop"):
     try:
         last = check()

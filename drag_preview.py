@@ -131,7 +131,7 @@ def _signature(scene, moving=None):
                         saturation=owner.saturation,keep=owner.keep_light,fill_type=owner.fill_type,
                         ramp=ops.gradient_values(owner.ramp))
         owners.append(data)
-    return (ops._prefix_signature(scene),s.grain,s.compare,s.scene_gamma,repr(owners))
+    return (ops._prefix_signature(scene),s.grain,s.scene_gamma,repr(owners))
 
 
 def _replay_factors(scene, alpha, prefix):
@@ -256,7 +256,8 @@ def _clean_base(settings):
     src = ops.preview_source
     if (src is None or grade.light_edits(settings) or src[0] != (settings.grade_view,settings.grade_look,settings.scene_exposure,settings.scene_gamma)
             or settings.g_temperature or settings.g_tint or settings.g_exposure or settings.g_hue
-            or settings.g_saturation != 1 or settings.vignette or settings.glare or grade._tones_in_use(settings)):
+            or settings.g_saturation != 1 or (settings.vignette_enabled and settings.vignette)
+            or settings.glare or grade._tones_in_use(settings)):
         return None
     for item in settings.items:
         if item.enabled and (item.temperature or item.tint or item.exposure or
@@ -554,7 +555,7 @@ def begin(context, ui, g, path=None, *, adjustment=None, all_objects=False, targ
             or g is not None and g.paint == "GRADIENT" and g.kind not in {"LINEAR","RADIAL"}
             or not control and (g is None or g.paint != "GRADIENT")
             or settings.grain and scene.render.compositor_device != "GPU"
-            or settings.compare or settings.scene_gamma != 1
+            or settings.scene_gamma != 1
             or ops.owners_of(scene) is None or scene.view_settings.view_transform != "Raw"
             or scene.view_settings.exposure != 0 or scene.view_settings.gamma != 1
             or scene.render.use_border and scene.render.use_crop_to_border
@@ -1763,7 +1764,7 @@ def _local_from_global(scene,key,adjustment,colorspace):
     full=entry[1]
     settings=scene.crypto_color
     owner=settings.items[path[1]]
-    if (not owner.enabled or settings.glare or settings.compare or not _same_parent(scene,full,colorspace)):
+    if (not owner.enabled or settings.glare or not _same_parent(scene,full,colorspace)):
         return
     factors=_replay_factors(scene,ops.preview_masks[None],ops.display_prefix)
     coverage=_coverage(owner,ops.preview_masks[None],factors)
@@ -1827,7 +1828,7 @@ def _layer_from_parent(scene,key,g,colorspace):
     if (local.get('feather_tiles') or settings.glare
             or (not full and (not owner.enabled or owner.stack_mode!='PASS')) or not owner.stack_opacity
             or not g.enabled or not g.opacity or g.mode not in FILL_MODES
-            or settings.compare or not _same_parent(scene,local,colorspace)):
+            or not _same_parent(scene,local,colorspace)):
         return
     workspace=local['mask_active'].size*84
     if not _fits_replay(workspace,0,local['stationary_tex']):return
@@ -2087,7 +2088,9 @@ def warmup(context,ui,cache,*,global_only=False,blend_path=None):
             targets.append(_object_warm_target(settings))
         targets.extend((preferred,_object_warm_target(settings),_layer_warm_target(settings),
                         _global_layer_warm_target(settings)))
-    if "global" in _ready and (getattr(ui,"advanced",None) or ui.tab=='mask'):
+    # Only the focused Viewer may choose the shared light texture working set.
+    if (not global_only and not blend_path and "global" in _ready
+            and (getattr(ui,"advanced",None) or ui.tab=='mask')):
         entry,full=_ready["global"]
         if entry==_ready_key(scene,*global_target) and _warm_lighting(scene,ui,cache,full):
             return True

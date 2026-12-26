@@ -15,7 +15,7 @@ def panel_namespace():
     tree = ast.parse(source)
     functions = {"_act", "_reset_section", "_open_image_picker", "_release_image_choices", "_picker_image",
                  "_image_key", "_start_image_previews", "_picture_tab", "_gap", "_footer","_reveal",
-                 "_add_button", "_changed", "_is_set", "_frame_lighting"}
+                 "_add_button", "_changed", "_is_set", "_frame_lighting", "_editor_settings", "_render_settings", "_toggle_pass"}
     start = source.index("LIGHT_SLIDERS =")
     end = source.index("def _changed(", start)
     env = {}
@@ -32,8 +32,8 @@ class LayoutTests(unittest.TestCase):
 
     def setUp(self):
         self.ui = NS(clip=True, clip_codes=object(), tab="mask", adjustments=True, wipe=None,
-                     anim=NS(now=lambda: 0.), scroll_position=None, inspector=None)
-        self.settings = NS(index=0, items=[], layers=[], compare=False, glare=False,
+                     anim=NS(motion_time=lambda: 0.), scroll_position=None, inspector=None, settings_open=False)
+        self.settings = NS(index=0, items=[], layers=[], glare=False, vignette_enabled=False,
                            grad1=NS(enabled=False), grad2=NS(enabled=False), opacity=45.,
                            layer="OBJECT", grade_view="VIEW", min_pixels=5, out_dir="/tmp")
         self.context = NS(scene=NS(crypto_color=self.settings, ccb_preview=NS(image=None, stops=[])),
@@ -59,7 +59,7 @@ class LayoutTests(unittest.TestCase):
         self.settings.property_unset = Mock()
         self.p["_act"](self.context, ("reset","effects"))
         self.assertTrue(self.ui.clip)
-        self.p["_act"](self.context, ("reset","settings"))
+        self.p["_act"](self.context, ("reset","color_management"))
         self.assertFalse(self.ui.clip)
         self.assertIsNone(self.ui.clip_codes)
         self.assertNotIn("opacity", self.p["CONFIG_FIELDS"])
@@ -74,7 +74,7 @@ class LayoutTests(unittest.TestCase):
 
     def test_processing_and_diagnostics_are_unique(self):
         seen = []
-        def section(c, key, label, reset):
+        def section(c, key, label, reset=False):
             c.key = key
             seen.append((key,reset))
             yield
@@ -91,24 +91,43 @@ class LayoutTests(unittest.TestCase):
                       motion=NS(Button=NS(PRIMARY=1)), design=NS(TYPE_VALUE=1,FIELD_RADIUS=19,
                           SWITCH_INSET=5,SETTING_INSET=4,SECTION_BOTTOM=16,GROUP_INSET=8,HEADER_INSET=16),
                       MUTED=0, EDGE=0, PANEL=0, PILL=0)
+        prefs = NS(interface_scale=100,animation_speed="1",compare_magnet=True,show_tooltips=True,reduce_motion=False)
+        layer = NS(use_pass_uv=False, cycles=NS(use_pass_shadow_catcher=False))
+        self.context.view_layer = layer
+        self.p["grade"].view_layer = lambda scene, fallback: fallback
+        self.p.update(_preferences=lambda ctx:prefs, _storage_settings=Mock(), _tool_button=Mock(),
+                      ops=NS(uv_pass=None,lighting_for=lambda scene:None),
+                      _light_notice=lambda *a,**kw:None)
+        self.settings.mask_read_size = self.settings.min_pixels
+        self.ui.custom_mask_size=False
         self.p["_picture_tab"](c,self.settings,self.context)
+        self.p["_tool_button"].assert_called_once_with(c,"Settings",("open_settings",),False)
+        self.assertFalse(any(key in {"settings","preferences","render_passes","storage"} for key,_ in seen))
+        self.p["_editor_settings"](c,self.settings,self.context)
         self.assertFalse(any(s[1]=="Fill Opacity" for s in seen))
-        self.assertEqual([s for s in seen if s[1]=="Show Clipping"],[("settings","Show Clipping")])
-        self.assertEqual([s for s in seen if s[1]=="Light Passes"],[("settings","Light Passes")])
+        self.assertEqual([s for s in seen if s[1]=="Show Clipping"],[("color_management","Show Clipping")])
+        self.assertEqual([s for s in seen if s[1]=="Light Passes"],[("render_passes","Light Passes")])
         self.assertIn(("gradients",False),seen)
         self.assertIn(("effects",False),seen)
-        self.assertIn(("settings",True),seen)
-        self.assertEqual([call.args[0] for call in c.hit.call_args_list],
-                         [("area_px",),("browse_dir",),("dir_text",)])
-        self.settings.light_pass=self.settings.light_transmission=True
-        self.p.update(ops=NS(lighting_for=lambda scene:None),_light_notice=lambda *a,**kw:None)
+        self.assertIn(("color_management",True),seen)
+        self.assertNotIn(("render_passes","Shadow Catcher"),seen)
+        self.assertEqual([label for section,label in seen if section=="effects" and isinstance(label,str)],
+                         ["Grain","Vignette","Bloom"])
+        self.settings.light_pass=True
+        self.settings.vignette_enabled=True
+        self.p["_reveal"]=lambda c,key,on: (None,) if on else ()
+        self.p["design"].SETTING_STEP=48
+        c.dry=True
         seen.clear()
         self.p["_picture_tab"](c,self.settings,self.context)
-        self.assertEqual([label for section,label in seen if section=="settings" and isinstance(label,str)],
-                         ["Interface Scale","Preview","Compare Grip Magnet","Show Clipping",
-                          "Light Passes","Transmission","Working Space","View Transform","Cryptomatte"])
+        self.p["_editor_settings"](c,self.settings,self.context)
+        self.assertEqual([label for section,label in seen if section in
+                          ("preferences","render_passes","color_management") and isinstance(label,str)],
+                         ["Interface Scale","Animation Speed","Compare Magnet","Show Tooltips","Reduce Motion",
+                          "UV Pass","Light Passes","Shadow Catcher","Mask Source","Minimum Mask Size",
+                          "View Transform","Show Clipping"])
         self.assertEqual([label for section,label in seen if section=="effects" and isinstance(label,str)],
-                         ["Vignette","Size","Feather","Grain","Bloom"])
+                         ["Grain","Vignette","Strength","Size","Feather","Bloom"])
 
     def test_context_actions_match_add_effect_and_stay_inside_card(self):
         actions = {}

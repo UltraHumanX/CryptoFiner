@@ -56,6 +56,26 @@ class RunNames(unittest.TestCase):
                 save(out/(BACKEND+"-tabs.json"), dict(ok=True, **result))
                 self.assertEqual(summarize(out), expected)
 
+    def test_current_render_cleanup_preserves_user_files(self):
+        with tempfile.TemporaryDirectory() as folder:
+            out = Path(folder).resolve()
+            root = out / "Manual output"
+            frame = root / "Current/Render-2026-12-26-12.13.14-CryptoFiner/render.exr"
+            mask = root / "Current/masks/cf-2026-12-26-12.13.15-CryptoFiner/000_Card.png"
+            for path in (frame, mask):
+                path.parent.mkdir(parents=True)
+                path.write_bytes(b"test")
+            (root/"Previous").mkdir()
+            save(out/"advanced.json", {"initial_render": {
+                path.relative_to(root).as_posix(): [4, path.stat().st_mtime_ns] for path in (frame, mask)}})
+            image = root/"Current/artwork.png"
+            image.touch()
+            retire_manual_render(out)
+            self.assertTrue(image.exists() and frame.exists() and mask.exists())
+            image.unlink()
+            retire_manual_render(out)
+            self.assertFalse(root.exists())
+
     def test_only_the_untouched_manual_render_expires(self):
         with tempfile.TemporaryDirectory() as folder:
             out = Path(folder).resolve()

@@ -15,7 +15,7 @@ class ReviewControls(unittest.TestCase):
         source=(ROOT/"panel.py").read_text(encoding="utf-8")
         selected={"CCB_OT_inspect","CCB_OT_image_key","CCB_OT_enter_hex","CCB_OT_add_swatch",
                   "_wheel_active","_image_key","_preset_confirmation",
-                  "_selection_mask_path","_tag","_message_text","_notice_lines","_light_tip","_tip_tick","_line_opacity"}
+                  "_selection_mask_path","_tag","_message_text","_notice_lines","_light_tip","_tip_tick","_line_opacity","_reveal"}
         nodes=[n for n in ast.parse(source).body if getattr(n,"name",None) in selected]
         cls.code=compile(ast.Module(nodes,[]),"panel.py","exec")
 
@@ -134,6 +134,29 @@ class ReviewControls(unittest.TestCase):
             self.assertEqual(opacity(c,90*u,14),0.)
             self.assertEqual(opacity(c,52*u,14),1.)
             self.assertGreater(opacity(c,29*u,14),opacity(c,26*u,14))
+
+    def test_notice_detail_reaches_full_opacity_before_disclosure_retires(self):
+        self.env.update(motion=NS(smooth_unit=lambda t:max(0.,min(1.,t))),
+                        design=NS(TEXT_FADE=8),gpu=NS(state=Mock()))
+        self.env["gpu"].state.scissor_get.return_value=(0,0,640,480)
+        reveal, opacity = self.env["_reveal"], self.env["_line_opacity"]
+        for u in (.7,1.,1.25,2.):
+            c=NS(u=u,width=640*u,alpha=1.,squeeze=0.,dry=False,clip=None)
+            alphas=[]
+            for frame in range(80,101):
+                c.y=100*u
+                c.ranges={"pass_notice":[frame/100,48*u]}
+                for _ in reveal(c,"pass_notice"):
+                    alphas.append(c.alpha*opacity(c,c.y-43*u,14))
+                self.assertIsNone(c.clip)
+            self.assertEqual(alphas,sorted(alphas))
+            self.assertGreater(alphas[-2],.98)
+            # A real viewport cut must still suppress the same line.
+            c.y=100*u
+            c.clip=(55*u,150*u)
+            c.ranges={"pass_notice":[.999,48*u]}
+            for _ in reveal(c,"pass_notice"):
+                self.assertEqual(opacity(c,c.y-43*u,14),0.)
 
 
 if __name__=="__main__":

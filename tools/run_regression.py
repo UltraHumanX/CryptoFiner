@@ -69,7 +69,7 @@ def new_folder(parent, stem):
 def report_folder(args):
     """Reserve a human-readable name atomically, including concurrent launches."""
     if args.advanced_ui:
-        title = "Edit Lighting - Manual"
+        title = "Settings - Manual" if getattr(args, "settings_ui", False) else "Edit Lighting - Manual"
     elif args.light_stress:
         title = "Light Passes - Stress"
     elif args.cases == DEFAULT_CASES:
@@ -126,10 +126,13 @@ def retire_manual_render(out):
         if path.resolve() != path or getattr(path.lstat(), "st_reparse_tag", 0):
             return
         name = path.relative_to(root).as_posix()
-        if path.is_dir() and re.fullmatch(r"masks(?:/cf-[0-9.\-]+-CryptoFiner)?", name):
+        if path.is_dir() and re.fullmatch(
+                r"Current|Previous|Current/Render-[0-9.\-]+-CryptoFiner|"
+                r"(?:Current/)?masks(?:/cf-[0-9.\-]+-CryptoFiner)?", name):
             folders.append(path)
-        elif path.is_file() and (name in {"render.exr", "beauty.png", "beauty_acescct.png"}
-                or re.fullmatch(r"masks/cf-[0-9.\-]+-CryptoFiner/\d{3,}_[\w.\-]+\.png", name)):
+        elif path.is_file() and re.fullmatch(
+                r"(?:Current/Render-[0-9.\-]+-CryptoFiner/)?(?:render\.exr|beauty(?:_acescct)?\.png)|"
+                r"(?:Current/)?masks/cf-[0-9.\-]+-CryptoFiner/\d{3,}_[\w.\-]+\.png", name):
             files[name] = [path.stat().st_size, path.stat().st_mtime_ns]
         else:
             return
@@ -221,6 +224,8 @@ def workspace(out, args):
             raise RuntimeError("Test directory changed, leaving it untouched")
         # A Ctrl-S during a manual session can turn the private copy into user work.
         if not args.advanced_ui or (source.is_file() and digest(source)==original
+                                    and not (work/"Exports").exists()
+                                    and not (work/"CryptoFiner").exists()
                                     and not any(p != source for p in work.glob("*.blend*"))):
             shutil.rmtree(work)
 
@@ -474,7 +479,11 @@ def main():
                         help="Exercise just the Cycles light controls with long smooth gestures")
     parser.add_argument("--advanced-ui", action="store_true",
                         help="Open the private Edit Lighting scene for manual use until Blender closes")
+    parser.add_argument("--settings-ui", action="store_true",
+                        help="Open the same 512-sample private scene on Global > Settings")
     args = parser.parse_args()
+    if args.settings_ui:
+        args.advanced_ui = True
     if args.advanced_ui or args.light_stress:
         args.cases = ["advanced"]
     if len(set(args.cases)) != len(args.cases) or args.timeout <= 0:
@@ -567,7 +576,8 @@ def execute(args, out):
         key = BACKEND
         if args.advanced_ui:
             env.update(CF_CASE="advanced", CF_SCRIPT=CASES["advanced"], CF_TEST_INTERACTIVE="1",
-                       CF_TEST_OUTPUT=str(out/"Manual output"))
+                       CF_TEST_EXPORT=str(args.scene.parent / "Exports"),
+                       CF_TEST_OUTPUT=str(out/"Manual output"), CF_TEST_SETTINGS=str(int(args.settings_ui)))
             with (out / "advanced.log").open("wb") as log:
                 options = dict(env=env, stdout=log, stderr=sp.STDOUT, check=True)
                 base = ["--disable-autoexec", "--offline-mode", "--python-exit-code", "1"]
@@ -577,7 +587,7 @@ def execute(args, out):
                 sp.run([args.blender, *base, "-P", TEST / "blender_probe.py", "--", work / key / "cfprobe",
                         source, out / "advanced.json"], **options)
             if not (out / "advanced.json").exists() or not json.loads((out / "advanced.json").read_text("utf8")).get("ready"):
-                raise RuntimeError("Edit Lighting did not open. See advanced.log and advanced.json")
+                raise RuntimeError("Manual editor did not open. See advanced.log and advanced.json")
             return 0
         check(
             key + "-native",

@@ -137,7 +137,7 @@ class LightSolo(unittest.TestCase):
             self.assertIn("100% original", help_text)
         self.assertIsNone(tip(("slider", "picture", "contrast")))
 
-    def test_preparing_status_tracks_pending_resident_planes(self):
+    def test_warm_next_primes_one_resident_plane_per_step(self):
         box = (0, 0, 2, 2)
         inputs = OrderedDict()
         cache = {}
@@ -148,9 +148,11 @@ class LightSolo(unittest.TestCase):
                            _crop=lambda *_: box, warm=warm)["warm_next"]
         keys = ("glossy_direct", "emission", "diffuse_direct")
         self.assertTrue(step({}, cache, self.session, 1, keys))
-        self.assertEqual(cache["light_warming"], (id(self.session), 1))
+        self.assertIn((keys[0], box), inputs)
+        self.assertNotIn((keys[1], box), inputs)
         self.assertTrue(step({}, cache, self.session, 1, keys))
-        self.assertNotIn("light_warming", cache)
+        self.assertIn((keys[1], box), inputs)
+        self.assertNotIn((keys[2], box), inputs)
         self.assertFalse(step({}, cache, self.session, 1, keys))
 
     def test_shared_upload_matches_solo_reference_and_preserves_combined(self):

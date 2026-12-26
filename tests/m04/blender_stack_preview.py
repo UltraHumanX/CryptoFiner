@@ -16,7 +16,7 @@ def check_outputs(scene, image, item):
     bpy, ops, p = f.bpy, f.ops, f.p
     from importlib import import_module
     clip = import_module(f.addon.__name__+".clipboard_image")
-    folder = Path(ops.out_dir(f.settings))
+    folder = Path(ops.working_root(f.settings))
     tree = f.grade.tree_of(scene)
     links = [n for n in tree.nodes if n.type=="IMAGE" and n.image==image]
     assert len(links)>=len(item.layers), len(links)
@@ -50,7 +50,7 @@ def check_outputs(scene, image, item):
     finally:
         ops.run_in_photoshop=original
     assert len(sent)==1 and sent[0].is_file()
-    captured=[digest(saved),digest(folder/"graded.png")]
+    captured=[digest(saved),digest(sent[0].parent/"graded.png")]
     if sys.platform=="win32":
         viewer=ops.graded_image()
         assert p._raw_viewer(scene,viewer) and not f.addon.output.active(scene)
@@ -72,9 +72,9 @@ def check_outputs(scene, image, item):
             assert time.monotonic()<deadline
             yield .05
     viewer=ops.graded_image()
-    for path,fast in ((saved,True),(folder/"graded.png",False)):
+    for path,fast in ((saved,True),(sent[0].parent/"graded.png",False)):
         ops._save_render(viewer,scene,str(path),"PNG16",fast=fast)
-    assert captured==[digest(saved),digest(folder/"graded.png")]
+    assert captured==[digest(saved),digest(sent[0].parent/"graded.png")]
     if sys.platform=="win32":
         pixels=np.empty(len(viewer.pixels),np.float32)
         viewer.pixels.foreach_get(pixels)

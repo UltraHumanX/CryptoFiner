@@ -34,6 +34,18 @@ created = tmp.stat()
 try:
     work = tmp / "source"
     shutil.copytree(folder / "source", work)
+    if sys.argv[2:] == ["--build-addon"]:
+        sp.run([sys.executable, "-B", "tools/package_macos.py"], cwd=work, check=True)
+        sp.run([sys.executable, "-B", "tests/m01/test_native.py", "--deferred"],
+               cwd=work, check=True)
+        archive, = (work / "dist").glob("CryptoFiner-*-macOS-arm64.zip")
+        target = folder / archive.name
+        data = archive.read_bytes()
+        if not target.exists() or target.read_bytes() != data:
+            with target.open("xb") as output:
+                output.write(data)
+        print("Install from Disk in Blender:", target)
+        sys.exit(0)
     # The encoding suite enumerates indexed source paths. Keep the index private.
     sp.run(["git", "init", "-q"], cwd=work, check=True)
     sp.run(["git", "add", "-f", "."], cwd=work, check=True)

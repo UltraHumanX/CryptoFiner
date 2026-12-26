@@ -18,7 +18,8 @@ from . import grade, ops, props
 DEFAULT_FOLDER = os.path.expanduser("~/Desktop/Development/color presets")
 LOOK_VALUES = ("grain","g_exposure", "g_temperature", "g_tint", "g_brightness", "g_contrast", "g_gamma",
                "g_offset", "g_hue", "g_saturation", "g_highlights", "g_shadows", "g_whites", "g_blacks",
-               "level_black", "level_white", "level_middle", "vignette", "vignette_size", "vignette_soft",
+               "level_black", "level_white", "level_middle", "vignette_enabled",
+               "vignette", "vignette_size", "vignette_soft",
                "glare", "glare_strength", "glare_threshold", "glare_size", "glare_saturation", "glare_tint",
                "curves")
 
@@ -294,6 +295,8 @@ class CCB_OT_apply_preset(bpy.types.Operator):
             _validate(values, self.kind == "LOOK")
             if self.kind == "LOOK":
                 values.setdefault("grain",0.)
+                if "vignette" in values:
+                    values.setdefault("vignette_enabled", values["vignette"] != 0)
                 curves = values.pop("curves", "")
                 snapshots.append((settings, dict(_plain(_look_values(settings)), look=settings.look)))
                 ops._set_mask_values(settings, values)

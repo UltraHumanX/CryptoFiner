@@ -17,7 +17,7 @@ def capture(name, delay=.55):
     assert path.is_file() and path.stat().st_size
     record = dict(shot=path.name, tab=ui.tab, folded=ui.folded, scale=ui.overlay_scale,
                   hits=sorted({key[0] for key,*_ in ui.hits}), scroll=ui.scroll,
-                  scroll_max=ui.scroll_max, boxes=[ui.box,ui.side_box,ui.advanced_box,ui.sheet_box])
+                  scroll_max=ui.scroll_max, boxes=[ui.box,ui.side_box,ui.advanced_box,ui.settings_box,ui.sheet_box])
     states.append(record)
     with f.output.with_suffix(".ux.jsonl").open("a",encoding="utf8") as file:
         file.write(json.dumps(record,default=str)+"\n")
@@ -187,9 +187,11 @@ def exercise():
     ui.list_top=max(0,i-1)
     p._select_mask(st,i)
 
+    settings_groups=("preferences","render_passes","color_management","storage")
+
     def section(*keys):
-        for key in ("light","gradients","levels","effects","settings","background",
-                    "mask_tune","mask_selection","mask_levels"):
+        for key in ("light","gradients","levels","effects","background",
+                    *settings_groups,"mask_tune","mask_selection","mask_levels"):
             ui.open[key]=key in keys
         ui.scroll=0.
 
@@ -279,15 +281,35 @@ def exercise():
     yield .6
     f.check_divider_gap(("addlayer","picture"),"levels")
     bpy.ops.screen.screenshot(filepath=str(f.output.with_suffix(".global-layers.png")))
-    for key in ("light","levels","effects","settings","background"):
-        section(key)
+    for key in ("light","levels","effects","settings",*settings_groups,"background"):
+        if key=="settings":
+            section()
+            yield from capture("settings-button")
+            action("open_settings")
+        elif key in settings_groups:
+            section(key)
+            ui.settings_reveal=key
+        else:
+            if ui.settings_open:
+                action("close_settings")
+            section(key)
         yield from capture("global-"+key)
         if key=="effects" and not st.glare:
             f.check_divider_gap(("glare",),"background",p.design.SWITCH_INSET)
-        if ui.scroll_max>1:
+        if key=="storage":
+            ui.settings_scroll=ui.settings_scroll_max
+            yield from capture("global-storage-end")
+            last=("clear_unused",) if ui.storage_snapshot and ui.storage_snapshot[1] else ("refresh_storage",)
+            f.hit(last)
+            bottom=next(y for k,x,y,*_ in ui.hits if k==last)
+            gap=(bottom-ui.settings_box[1])/ui.overlay_scale
+            assert abs(gap-p.design.SECTION_BOTTOM)<.1,gap
+            f.result["scroll_end_gap"]=round(gap,2)
+        elif not ui.settings_open and ui.scroll_max>1:
             ui.scroll=ui.scroll_max
             yield from capture("global-"+key+"-end")
-        for first,second in {"settings":[("compare_magnet","clip"),("light_setup","light_transmission")],
+        for first,second in {"preferences":[("compare_magnet","show_tooltips"),("show_tooltips","reduce_motion")],
+                             "render_passes":[("uv_pass","light_setup"),("light_setup","shadow_pass")],
                              "background":[("bg_enable","bg_output")]}.get(key,()):
             positions={k[0]:y for k,x,y,*_ in ui.hits}
             delta=(positions[first]-positions[second])/ui.overlay_scale

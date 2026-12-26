@@ -46,7 +46,6 @@ assert any(device.use for device in prefs.devices), f"{prefs.compute_device_type
 f.scene.render.engine = "CYCLES"
 f.scene.cycles.device = "GPU"
 f.settings.light_pass = True
-f.settings.light_transmission = True
 f.scene.cycles.seed = 42
 f.scene.cycles.use_animated_seed = False
 if case in ("pixels", "uv", "layers"):
@@ -55,7 +54,8 @@ if case in ("pixels", "uv", "layers"):
     shared = scene.parent / (case + "-reference.exr")
     f.scene.cycles.device = "CPU"
     f.scene.render.threads_mode = "FIXED"
-    f.scene.render.threads = 12
+    # Avoid different CPU tile schedules between the two Mac reference runs.
+    f.scene.render.threads = 1 if mac and case in ("uv", "pixels") else 12
     save_render = f.ops._save_render
 
     def freeze_render(image, scene, path, kind, *args, **kwargs):
@@ -428,6 +428,13 @@ def stress():
     f.area.tag_redraw()
     maxima["setup.request_elapsed"] = round(1000 * (time.perf_counter() - setup_start), 2)
     yield 0.8
+    # The floating inspector can cover the upper gradient handle on Retina.
+    # Move the test window without altering image coordinates or measured input.
+    if mac and ui.side_box and case != "motion":
+        _, bottom, width, height = ui.side_box
+        p._place_window(("side_drag",), 8*ui.overlay_scale, bottom, width, height, ui.overlay_scale)
+        f.area.tag_redraw()
+        yield .45
     if case == "motion":
         try:
             yield from controls(layer, path)

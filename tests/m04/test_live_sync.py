@@ -39,6 +39,7 @@ class LiveSync(unittest.TestCase):
                                   "CCB_OT_masks", "CCB_OT_send_graded", "CCB_OT_ps_tag", "CCB_OT_ps_export"},
                        os=os, time=time, bpy=cls.bpy, photoshop=cls.photoshop, run_in_photoshop=cls.launch,
                        GROUP_NAME="Blender Colors", MASK_GROUP="Blender Masks", out_dir=lambda _: "shared",
+                       _photoshop_dir=lambda _: "shared/Photoshop", _photoshop_inputs=Mock(),
                        script_items=lambda s:list(s.items), _call=lambda *_:{"FINISHED"},
                        _png_size=lambda _: (5, 6), graded_image=object, _save_render=Mock(),
                        colorspace=NS(icc_profile=lambda _:"sRGB", ICC_FOR_DISPLAY={"sRGB":"sRGB"}),

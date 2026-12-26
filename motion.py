@@ -3,6 +3,8 @@ import math
 import time
 from typing import NamedTuple
 
+ANIMATION_SPEEDS=(.5,.75,1.,1.25,1.5,2.)
+
 TRAVEL = (21.6, .78)
 FOLLOW = (96., 1.)
 SLIDER_TRAVEL = (39., .82)
@@ -195,7 +197,7 @@ FOLD_BODY=("fold","body")
 # Duration-based channels share these values across draw, input and pulses.
 DURATIONS={
     "checked":.175, "mixed":.14, "enabled":.18, "reverse":.185,
-    "swap":.095, "turn":.145, "highlight":.145, "wheel":.145,
+    "swap":.095, "turn":.145, "eye":.050, "highlight":.145, "wheel":.145,
     "action":ACTION_TIME, "collapse":FOLD_TIME, "reveal":REVEAL_TIME,
 }
 CONTROL_CHANNELS=frozenset(("press","pressed","lift","hot","over","handle","switch",
@@ -551,6 +553,9 @@ class Runtime:
         self.curves=curves
         self.wake=wake
         self.clock=clock
+        self.reduced=False
+        self.speed=1.
+        self._real_origin=self._motion_origin=0.
         self.reset()
 
     def reset(self):
@@ -558,6 +563,7 @@ class Runtime:
         self.controls={}
         self.hovered=set()
         self.bubbles={}
+        self.swatch_tap=None
         self.resizing=False
         self.fold_at=0.
         self.pills={}
@@ -568,21 +574,51 @@ class Runtime:
         self.deadline=0.
         self.generation=0
         self.timed_until=0.
+        self.motion_until=0.
 
     def now(self):
+        """Real seconds for input, frame presentation and Blender timers."""
         return self.clock() if self.frame_time is None else self.frame_time
+
+    def motion_time(self):
+        """Continuous visual seconds, including across live speed changes."""
+        return self._motion_origin+(self.now()-self._real_origin)*self.speed
+
+    def set_speed(self,speed):
+        speed=float(speed)
+        if speed not in ANIMATION_SPEEDS:raise ValueError("Unsupported animation speed")
+        if speed==self.speed:return
+        now=self.now()
+        self._motion_origin+=(now-self._real_origin)*self.speed
+        self._real_origin=now
+        self.speed=speed
+        if self.motion_until>self._motion_origin:
+            self.request_motion(self.motion_until)
+
+    def request_motion(self,end):
+        """Translate an absolute visual deadline to the real redraw clock."""
+        self.motion_until=max(self.motion_until,end)
+        self.request(self._real_origin+(end-self._motion_origin)/self.speed,sampled=True)
 
     def begin(self):
         self.frame_time=self.clock()
+        self.deadline=0.
+        if self.reduced:
+            self.bubbles.clear()
+            self.swatch_tap=None
+        # A quick tap can fall entirely between paints. Start the radial
+        # response on the first frame that can actually show it.
+        if self.swatch_tap is not None:
+            self.kick(("tap",self.swatch_tap),42.,ROUND_PRESETS[CAPTURE_RELEASE])
+            self.swatch_tap=None
         # Layout reads the sampled reveal positions without advancing a spring.
         for key,(_,spring) in self.controls.items():
-            if key[1]=="reveal":spring.sample(self.frame_time)
-        self.deadline=0.
+            if key[1]=="reveal":spring.sample(self.motion_time())
 
     def settled(self):
         """End-of-layout only. A sampled spring stops requesting frames at rest."""
         return (self.frame_time is not None and not self.deadline
-                and self.frame_time>=self.timed_until)
+                and self.frame_time>=self.timed_until and self.motion_time()>=self.motion_until)
 
     def request(self, end, *, sampled=False):
         if not sampled:self.timed_until=max(self.timed_until,end)
@@ -603,11 +639,16 @@ class Runtime:
         self.controls.pop(key,None)
         self.states.pop(key,None)
 
+    def _state_time(self,key):
+        if isinstance(key,tuple) and len(key)>1 and key[1]=="wheel":return self.now()
+        return self.motion_time()
+
     def snap(self,key,value,now=None):
         if len(self.states)>=512 and key not in self.states:
             self.discard(min(self.states,key=lambda k:self.states[k][2]))
         self.controls.pop(key,None)
-        self.states[key]=(value,value,self.now() if now is None else now)
+        if now is None:now=self._state_time(key)
+        self.states[key]=(value,value,now)
 
     def slider_position(self,key,target):
         """Only rail clicks travel. External edits and drags take effect immediately."""
@@ -621,7 +662,7 @@ class Runtime:
     def track(self,key,target,preset,*,initial=None,pool=None):
         """Drive a named scalar; the caller owns the semantic value and bounds."""
         if pool is None:pool=self.channels
-        now=self.now()
+        now=self.motion_time()
         spring=pool.get(key)
         if spring is None:
             spring=pool[key]=Spring(target if initial is None else initial,now,preset)
@@ -629,9 +670,21 @@ class Runtime:
 
     def drive(self,spring,target,preset,now):
         """Use for springs with a component-owned lifetime, such as a retiring row."""
-        value=spring.aim(target,now,preset)
-        if spring.moving:self.request(now+WAKE_INTERVAL,sampled=True)
+        if self.reduced:
+            spring.x=spring.target=target
+            spring.v=0.
+            spring.at,spring.preset=now,preset
+            return target
+        value=spring.aim(target,now,self._tracking_preset(preset))
+        if spring.moving:self.request(self.now()+WAKE_INTERVAL,sampled=True)
         return value
+
+    def _tracking_preset(self,preset):
+        # Compensate only while following the pointer. The spring keeps one
+        # time domain when a released control resumes animated travel.
+        if self.speed!=1. and preset in (FOLLOW,PICK_FOLLOW,COMPARE_FOLLOW):
+            return preset[0]/self.speed,preset[1]
+        return preset
 
     def visibility(self,key,visible,profile,*,restart=False,opening=None,initial=None):
         """Restart for new content only. Reversals keep the current velocity."""
@@ -652,7 +705,7 @@ class Runtime:
         if last and not live and phase<NOTICE_VISIBLE and spring.v<=0.:
             spring.x=spring.v=0.
             return 0.
-        if spring.moving:self.request(now+WAKE_INTERVAL,sampled=True)
+        if spring.moving:self.request(self.now()+WAKE_INTERVAL,sampled=True)
         return phase
 
     def button(self,region,key,hovered,pressed,profile=Button.PRIMARY):
@@ -670,16 +723,17 @@ class Runtime:
 
     def start_fold(self,closing=True):
         """Let the panel travel first, then sample the impulse from its scheduled start."""
+        if self.reduced:return
         # Carry the visible position through a re-grab, including the fading tail.
         position=self.fold_rebound()
         self.kick(FOLD_BODY,(36. if closing else 20.)*FOLD_SPEED,FOLD_BUBBLE)
         spring=self.bubbles[FOLD_BODY]
         spring.x=position
-        self.fold_at=spring.at=self.now()+FOLD_DELAY
+        self.fold_at=spring.at=self.motion_time()+FOLD_DELAY
 
     def fold_rebound(self):
         if FOLD_BODY not in self.bubbles:return 0.
-        elapsed=self.now()-self.fold_at
+        elapsed=self.motion_time()-self.fold_at
         if elapsed>=FOLD_END:
             self.bubbles.pop(FOLD_BODY)
             return 0.
@@ -705,10 +759,14 @@ class Runtime:
         return t,x,y,w,h,cx-kw/2,y+(h-kh)/2,kw,kh
 
     def capture(self,region,key,held):
-        return max(-.18,min(1.15,self.ease((region,"tab_capture",key),float(held))))
+        pressure=self.ease((region,"tab_capture",key),float(held))
+        if key[0]=="selection_swatch":
+            pressure+=self.bubble(("tap",key))*(1.-min(1.,max(0.,pressure)))
+        return max(-.18,min(1.15,pressure))
 
     def kick(self,key,velocity=64.,preset=BUBBLE):
-        now=self.now()
+        if self.reduced:return
+        now=self.motion_time()
         pool=self.bubbles
         for token,spring in tuple(pool.items()):
             if now-spring.at>1.:
@@ -722,18 +780,19 @@ class Runtime:
         spring=pool.get(key)
         if spring is None:spring=pool[key]=Spring(0.,now,preset)
         spring.impulse(velocity*rate,now,limit=72.*rate)
-        self.request(now+WAKE_INTERVAL,sampled=True)
+        self.request(self.now()+WAKE_INTERVAL,sampled=True)
 
     def bubble(self,key):
         spring=self.bubbles.get(key)
         if spring is None:return 0.
-        now=self.now()
+        now=self.motion_time()
         value=spring.sample(now)
-        if spring.moving:self.request(now+WAKE_INTERVAL,sampled=True)
+        if spring.moving:self.request(self.now()+WAKE_INTERVAL,sampled=True)
         else:self.bubbles.pop(key,None)
         return max(-1.2,min(1.2,value))
 
     def pulse(self,key,duration=None):
+        if self.reduced:return 0.
         item=self.controls.get(key)
         if item:
             spring=item[1]
@@ -742,12 +801,15 @@ class Runtime:
         if not state or state[0]==state[1]:return 0.
         if key[1]=="lift" and state[1]<=0:return 0.
         if duration is None:duration=DURATIONS.get(key[1],.16)
-        t=min(1.,(self.now()-state[2])/duration)
+        t=min(1.,(self._state_time(key)-state[2])/duration)
         return math.sin(t*math.tau)*(1.-t)**2*(1.+2.*t)
 
     def ease(self,key,target,duration=None,*,scale=1.,dragging=False):
         channel=key[1]
-        now=self.now()
+        now=self._state_time(key)
+        if self.reduced:
+            self.snap(key,target,now)
+            return target
         if key not in self.states:
             initial=0. if channel in ("button","tab_capture") else target
             self.snap(key,initial,now)
@@ -783,7 +845,8 @@ class Runtime:
         if end!=target:
             self.states[key]=(value,target,now)
             if channel=="height":duration=resize_time((target-value)/scale)
-            self.request(now+duration)
+            if channel=="wheel":self.request(now+duration)
+            else:self.request_motion(now+duration)
         return value
 
     def _control(self,key,start,end,at,target,now,dragging):
@@ -802,7 +865,7 @@ class Runtime:
                 preset=BUTTON_CLICK_IN if target>end else BUTTON_CLICK_OUT
             else:preset=BUTTON_IN if target>end else BUTTON_OUT
         elif channel=="switch":
-            preset=FOLLOW if dragging else SWITCH
+            preset=self._tracking_preset(FOLLOW) if dragging else SWITCH
         elif channel=="slider_track":preset=SLIDER_TRAVEL
         elif channel=="reveal":preset=REVEAL
         elif channel=="enter":preset=POP
@@ -821,7 +884,7 @@ class Runtime:
             self.states[key]=(value,target,at)
         if spring.moving:
             pool[key]=(at,spring)
-            self.request(now+WAKE_INTERVAL,sampled=True)
+            self.request(self.now()+WAKE_INTERVAL,sampled=True)
         else:
             pool.pop(key,None)
             self.states[key]=(target,target,at)
@@ -888,18 +951,21 @@ class Runtime:
     def aim_tab(self,target,dragging=False):
         spring=self.pills.get(("tab",))
         if spring:
-            now=self.now()
-            spring.aim(target,now,FOLLOW if dragging else INSPECTOR_OPEN)
-            self.request(now+.035)
+            preset=self._tracking_preset(FOLLOW) if dragging else INSPECTOR_OPEN
+            spring.aim(target,self.motion_time(),preset)
+            self.request(self.now()+.035)
 
     def pill(self,key,dest,active,last,dragging):
         travel=INSPECTOR_OPEN if key==("tab",) else TRAVEL
+        # Bound the target only. The painted capsule can rebound past either end.
+        dest=max(0.,min(last,dest))
         position=self.track(key,dest,FOLLOW if dragging else travel,initial=active,pool=self.pills)
-        return max(0.,min(last,position)),self.pills[key].strain(.25,.12)
+        return position,self.pills[key].strain(.25,.12)
 
     def fold_height(self,region,main_h,compact_h,fold,rise,u):
+        if self.reduced:return main_h+(compact_h-main_h)*fold
         _,end,at=self.states[(region,"collapse")]
-        phase=(self.now()-at)/FOLD_TIME
+        phase=(self.motion_time()-at)/FOLD_TIME
         delta=(compact_h-main_h)*(1 if end else -1)
         return main_h+(compact_h-main_h)*fold+height_pulse(delta,phase,u)+2*rise
 
@@ -913,6 +979,9 @@ class Runtime:
 
     def measure_reveal(self,channel,target,pending):
         """Read the frame position. Keep retargets local to the measuring canvas."""
+        if self.reduced:
+            pending.append((channel,target))
+            return target
         state=self.states.get(channel)
         item=self.controls.get(channel)
         if state is None or state[1]!=target or item is not None:
@@ -932,13 +1001,13 @@ class Runtime:
         return self.track(key,wanted,INSPECTOR_OPEN)
 
     def landing(self,start):
-        phase=(self.now()-start)/RELEASE_TIME
+        phase=(self.motion_time()-start)/RELEASE_TIME
         return 0. if phase>=1. else 1.-self.curves.motion(phase)
 
     def sweep(self):
-        now=self.now()
-        self.request(now+SHIMMER)
+        now=self.motion_time()
+        self.request_motion(now+SHIMMER)
         return now
 
     def sweep_phase(self,start):
-        return (self.now()-start)/SHIMMER
+        return (self.motion_time()-start)/SHIMMER

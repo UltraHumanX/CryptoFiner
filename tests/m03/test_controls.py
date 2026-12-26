@@ -19,6 +19,7 @@ import selection_colors
 
 class Canvas:
     dry = False
+    alpha = 1.
     progress = 1.
     wave = .25
     add = False
@@ -55,8 +56,8 @@ class Canvas:
 
 def panel_functions(source):
     names = set("""
-    _action_atom _text_button _circle_action _button_motion _elastic _hover _ease _gap _footer _tool_alpha _resolve_notices _line_opacity
-    _act _retire_hits _inspector_progress _show_inspector _inspector_window _draw_advanced _floating_tools _reset_visible
+    _action_atom _tool_button _text_button _circle_action _button_motion _elastic _hover _ease _gap _footer _tool_alpha _resolve_notices _line_opacity
+    _act _open_settings _retire_hits _inspector_progress _show_inspector _inspector_window _draw_advanced _floating_tools _reset_visible
     _free_window _wheel_slot _place_window _wheel_active _window_release
     _window_position _visible_windows _inside _inspector_at _wheel_open
     _section _reveal _sliders _selection_controls _selection_palette _light_notice _selection_mask_path _mask_detail _mask_tab _marked
@@ -88,7 +89,9 @@ def panel_functions(source):
 def view_for(env):
     view = SimpleNamespace(anim=motion.Runtime(native, lambda _: None, lambda: view.time),
                            time=1., region=1, tab="mask", wipe=None, press=None, hover=None, hits=[],
-                           advanced_folded=False, adjustments=True, sheet=None, box=None, side_box=None, advanced_box=None, sheet_box=None, gesture=None)
+                           advanced=None, advanced_folded=False, adjustments=True, sheet=None, box=None, side_box=None, advanced_box=None, sheet_box=None, gesture=None,
+                           settings_folded=False, settings_open=False, closing_settings=False, settings_box=None,
+                           settings_position=None, settings_hits=None, tool_order=("inspector","advanced","settings"))
     env["ui"] = view
     return view
 
@@ -158,13 +161,15 @@ class ControlTests(unittest.TestCase):
         self.assertEqual(frame(False),([("eye",1.,0.)],design.PILL))
         for closed in (True,False):
             frame(closed)
-            ui.time+=motion.DURATIONS["checked"]/2
+            start=ui.time
+            ui.time=start+.025
             icons,fill=frame(closed)
             self.assertEqual(len(icons),2)
+            self.assertAlmostEqual(icons[0][1],.5)
             self.assertGreater(icons[0][2],.5)
             self.assertAlmostEqual(sum(i[1] for i in icons),1.)
             self.assertNotIn(fill,(design.PILL,design.FILLED))
-            ui.time+=.2
+            ui.time=start+.050
             name="eye_closed" if closed else "eye"
             self.assertEqual(frame(closed),([(name,1.,0.)],design.FILLED if closed else design.PILL))
 
@@ -179,10 +184,10 @@ class ControlTests(unittest.TestCase):
                 for _ in self.p._inspector_window(c,channel,"Title",(400,800),360,height,1.,False):
                     shown=ui.anim.channels[(channel,"height")].x
                     self.assertAlmostEqual(c.clip[0],c.y+design.TOOL_HEADER_HEIGHT-shown)
-            box=ui.advanced_box if channel=="advanced" else ui.side_box
+            box={"advanced":ui.advanced_box,"settings":ui.settings_box,"inspector":ui.side_box}[channel]
             self.assertAlmostEqual(box[1]+box[3],800.)
             return box[3]
-        for name,other in (("advanced","inspector"),("inspector","advanced")):
+        for name,other in (("advanced","inspector"),("inspector","advanced"),("settings","advanced")):
             ui.anim.reset()
             self.assertEqual(draw(name,220),220)
             for start,end in ((220,520),(520,220)):
@@ -304,6 +309,28 @@ class ControlTests(unittest.TestCase):
                 self.assertAlmostEqual(poses[-1][1],1.)
                 self.assertAlmostEqual(poses[-1][2],design.SWATCH_ACTIVE)
 
+    def test_selection_tap_between_frames_expands_even_on_reselection(self):
+        ui,c = self.ui,self.c
+        key = ("selection_swatch","layer","Object",(.25,.5,.75))
+        def draw():
+            ui.anim.begin()
+            c.calls.clear()
+            self.p._color_chip(c,key,key[-1],20.,40.,20.,selected=True)
+            ui.anim.finish(True)
+            x,y,w,h = c.calls[0][1][:4]
+            self.assertAlmostEqual(x+w/2,30.)
+            self.assertAlmostEqual(y+h/2,50.)
+            return min(w,h)
+        rest = draw()
+        for _ in range(2):
+            ui.anim.swatch_tap = key
+            ui.time += .3
+            draw()
+            ui.time += .05
+            self.assertGreater(draw(),rest+2.)
+            ui.time += .75
+            self.assertAlmostEqual(draw(),rest)
+
     def test_window_lag_preserves_resting_capture_and_header_priority(self):
         from unittest.mock import patch
         for u in (.65, 1., 1.35):
@@ -357,13 +384,16 @@ class ControlTests(unittest.TestCase):
         self.ui.press = self.ui.entry = None
         self.ui.side_box = (20,20,360,400)
         self.ui.advanced_box = (50,20,360,400)
+        self.ui.settings_box=(55,20,360,400)
+        self.ui.settings_open=True
         with patch.dict(self.env,_draw_inspector=lambda *_:order.append("inspector"),
+                        _draw_settings=lambda *_:order.append("settings"),
                         _draw_advanced=lambda *_:order.append("advanced")):
-            for channel in ("advanced","inspector","advanced"):
+            for channel in ("advanced","inspector","settings","advanced"):
                 self.p._show_inspector(channel,None)
                 self.p._floating_tools(self.c,None,1100,750)
                 self.assertEqual(order[-1],channel)
-                front = self.ui.side_box if channel=="inspector" else self.ui.advanced_box
+                front = {"inspector":self.ui.side_box,"advanced":self.ui.advanced_box,"settings":self.ui.settings_box}[channel]
                 self.assertIs(self.p._inspector_at(60,40),front)
                 self.assertIs(self.p._inspector_at(30,40),self.ui.side_box)
 
@@ -411,6 +441,21 @@ class ControlTests(unittest.TestCase):
         for _ in range(90):self.assertEqual(frame(),before)
         ui.sheet = None
         for _ in range(90):self.assertEqual(frame(),before)
+
+    def test_picker_retargets_immediately_without_reopening(self):
+        from unittest.mock import Mock, patch
+        ui = self.ui
+        owner = SimpleNamespace(red=(1.,0.,0.), blue=(0.,0.,.5), white=(1.,1.,1.))
+        state = dict(hsv=(0.,1.,1.),rgb=owner.red,target=(("light",),"red"))
+        ui.sheet = (("colorwheel","red"),"Color",[],state,(20,30,16,16))
+        with patch.dict(self.env,_owner=lambda *_:owner,_redraw=Mock()):
+            for name in ("blue","white","red"):
+                self.p._wheel_open(None,(name,),(("light",),name))
+                rgb = getattr(owner,name)
+                self.assertIs(ui.sheet[3],state)
+                self.assertEqual(ui.sheet[4],(20,30,16,16))
+                self.assertEqual(state["rgb"],rgb)
+                self.assertEqual(state["hsv"],colorsys.rgb_to_hsv(*rgb))
 
     def test_auto_picker_and_inspector_avoid_manual_window_on_open(self):
         import colorsys
@@ -491,6 +536,17 @@ class ControlTests(unittest.TestCase):
     def test_advanced_position_preserves_wider_header(self):
         self.p._place_window(("advanced_drag",),476,260,372,504,1.)
         self.assertEqual(self.ui.advanced_position,(476,764))
+
+    def test_folded_lighting_drag_keeps_the_grabbed_header_in_place(self):
+        for u in (.65,1.,1.35,2.):
+            full = self.ui.advanced_width = (design.LIGHT_WIDTH+9)*u
+            width = 324*u
+            height = design.HEADER_HEIGHT*u
+            for left in (100*u,101*u,180*u):
+                self.p._place_window(("advanced_drag",),left,260*u,width,height,u)
+                x,top = self.ui.advanced_position
+                self.assertAlmostEqual(x+full-width,left)
+                self.assertAlmostEqual(top-height,260*u)
 
     def test_folded_picker_uses_actual_height_for_manual_drag(self):
         c,ui = self.c,self.ui
@@ -682,6 +738,7 @@ class ControlTests(unittest.TestCase):
                 c = Canvas(u,ui)
                 c.x0,c.x1 = 20*u,340*u
                 c.dry,c.sections,c.ranges = True,{},{}
+                c.lighting = None
                 c.owner = lambda path: item
                 for phase in (0.,.5,1.):
                     c.calls.clear()
@@ -698,6 +755,31 @@ class ControlTests(unittest.TestCase):
                         # The heading is fixed, only the body animates.
                         extra = 12*phase if i<2 else 0.
                         self.assertAlmostEqual(y-c.y,((3-i)*54-2+extra)*u)
+
+    def test_selection_section_follows_diffuse_support(self):
+        from unittest.mock import Mock, patch
+        ui = self.ui
+        ui.open = {"mask_selection":True}
+        item = SimpleNamespace(name="Object", selections=[])
+        settings = SimpleNamespace(layer="layer", items=[item], index=0, id_data=None)
+        profile = SimpleNamespace(main={"glossy_direct"}, available={"diffuse_indirect"})
+        session = SimpleNamespace(profiles=[profile])
+        target = (settings.layer,item.name)
+        section = Mock(return_value=())
+        with patch.dict(self.env, _section=section):
+            for dry in (True,False):
+                c = Canvas(1.,ui)
+                c.dry,c.y,c.lighting = dry,100.,session
+                ui.all_passes = None
+                self.p._selection_controls(c,settings)
+                self.assertEqual((c.y,c.calls,ui.hits),(100.,[],[]))
+            section.assert_not_called()
+            self.assertTrue(ui.open["mask_selection"])
+            for expanded,saved in ((target,[]),(None,[object()])):
+                ui.all_passes,item.selections = expanded,saved
+                self.p._selection_controls(c,settings)
+                section.assert_called_once_with(c,"mask_selection","Selection Colors",reset=bool(saved))
+                section.reset_mock()
 
     def test_open_selection_palette_gutters_and_hit_rows(self):
         from unittest.mock import Mock, patch
@@ -768,6 +850,48 @@ class ControlTests(unittest.TestCase):
                         baseline = texts["Choose a swatch or sample the object"]
                         self.assertAlmostEqual(y+h/2-baseline,46*u)
                         self.assertAlmostEqual(baseline-bottom,22*u)
+
+    def test_selection_detail_opens_and_reverses_without_accessing_deleted_rule(self):
+        from unittest.mock import patch
+        ui = self.ui
+        ui.open,ui.all_passes = {"mask_selection":True},None
+        rgb = (.1,.2,.3)
+        item = SimpleNamespace(name="Card",selection_index=0,selections=[])
+        st = SimpleNamespace(items=[item],index=0,layer="layer",id_data=None)
+        diffuse = {"diffuse_direct"}
+        session = SimpleNamespace(mixer=SimpleNamespace(palettes=[[rgb]]),
+                                  profiles=[SimpleNamespace(main=diffuse,available=diffuse)])
+        def measure():
+            c = Canvas(1.,ui)
+            c.x0,c.x1,c.dry,c.lighting,c.ranges = 20.,340.,True,session,{}
+            pending = []
+            def reveal(key,on):
+                t = ui.anim.measure_reveal((ui.region,"reveal",key),float(on),pending)
+                c.ranges[key]=[t,0.]
+            c.measure_reveal = reveal
+            self.p._selection_controls(c,st)
+            ui.anim.commit_reveals(pending)
+            ui.time += 1/120
+            return 520.-c.y
+        with patch.dict(self.env,selection_colors=selection_colors,_SELECTION_SLIDERS=()):
+            start=measure()
+            item.selections.append(SimpleNamespace(source_color=rgb,replacement=rgb))
+            opened=[measure() for _ in range(90)]
+            self.assertAlmostEqual(opened[0],start)
+            self.assertGreater(opened[-1],start)
+            self.assertTrue(any(start<h<opened[-1] for h in opened))
+            item.selections.clear()
+            closed=[measure() for _ in range(90)]
+            self.assertAlmostEqual(closed[0],opened[-1])
+            self.assertAlmostEqual(closed[-1],start)
+            self.assertTrue(any(start<h<opened[-1] for h in closed))
+
+    def test_clipped_switch_does_not_leave_an_orphan_thumb(self):
+        c=self.c
+        c.x0,c.x1=20.,340.
+        c.clip=(c.y-4,c.y+100)
+        self.p._switch(c,"Bloom",("glare",),True)
+        self.assertEqual(c.calls,[])
 
     def test_notice_copy_and_wrapping(self):
         camera='No camera found in scene "Scene" (used in compositor)'
@@ -1112,17 +1236,17 @@ class ControlTests(unittest.TestCase):
             c = Canvas(u, self.ui)
             c.x0, c.x1 = 20*u, 340*u
             c.dry = True
-            key = ("preview",)
-            self.p._setting_row(c, "Preview", "Live", key)
+            key = ("view",)
+            self.p._setting_row(c, "View Transform", "ACES 2.0", key)
             self.assertAlmostEqual(c.y, 520-48*u)
             self.assertFalse(c.calls)
             c.dry = False
-            self.p._setting_row(c, "Preview", "Live", key)
+            self.p._setting_row(c, "View Transform", "ACES 2.0", key)
             self.assertAlmostEqual(c.y, 520-96*u)
-            self.assertEqual(c.calls[0][1][:3], (20*u, c.y+19*u, "Preview"))
+            self.assertEqual(c.calls[0][1][:3], (20*u, c.y+19*u, "View Transform"))
             self.assertEqual(c.calls[-1], ("hit", (key, c.x1-170*u, c.y+4*u, 170*u, 40*u)))
             c.calls.clear()
-            self.p._setting_row(c, "Working Space", "Scene Linear")
+            self.p._setting_row(c, "Storage Used", "2.0 GB")
             self.assertEqual([op for op, *_ in c.calls], ["text", "text"])
             y = c.y
             self.p._setting_field(c, 344*u, 60*u, "HSV", ("wheel_mode",))
@@ -1196,7 +1320,7 @@ class ControlTests(unittest.TestCase):
     def test_lighting_notices_offer_actions_only_when_available(self):
         from unittest.mock import patch
         settings=SimpleNamespace(id_data=SimpleNamespace(render=SimpleNamespace(engine="CYCLES")),
-                                 light_pass=False,light_transmission=True)
+                                 light_pass=False)
         ops=SimpleNamespace(reading=False,rendering=lambda:False,
                             lighting_unavailable=lambda scene:"Return to rendered frame 3")
         with patch.dict(self.env,ops=ops):
@@ -1218,7 +1342,7 @@ class ControlTests(unittest.TestCase):
         from unittest.mock import patch
         self.env["_draw_input"] = lambda c, e, box, size: c.calls.append(("input", box, size))
         for kind, h, inset, size in (("amount", 40, 4, 14), ("slider_number", 26, 0, 13),
-                                     ("area_px", 44, 3, 14), ("wheel_channel", 38, 0, 14)):
+                                     ("area_px", 40, 0, 14), ("wheel_channel", 38, 0, 14)):
             key = (kind,)
             self.ui.hits = [(key, 10., 50., 64., h, None)]
             entry = dict(confirm=False, key=key, error="Invalid number")

@@ -163,8 +163,9 @@ with tempfile.TemporaryDirectory() as folder:
         if turn != ops._read_turn:
             raise InterruptedError
 
+    exr = Path(ops.out_dir(settings)) / "render.exr"
     thread, box = ops._aside(lambda: ops.crypto.decode(
-        str(Path(folder)/"render.exr"), settings.layer, check=check))
+        str(exr), settings.layer, check=check))
     assert ready.wait(5)
     ops._on_render_start(scene)
     resume.set()

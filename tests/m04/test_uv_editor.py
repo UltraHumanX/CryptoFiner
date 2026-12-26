@@ -36,7 +36,7 @@ class UVEditor(unittest.TestCase):
         self.ctx = NS(scene=NS(as_pointer=lambda: 3), view_layer=NS(use_pass_uv=True))
         self.path = ("mask", 0, "layer:0")
         self.ui = NS(inspector=self.path, image_move=self.path, overlay_scale=1.5,
-                     uv_layer=42, press_version=5, box=None, side_box=None, advanced_box=None, sheet_box=None,
+                     uv_layer=42, press_version=5, box=None, side_box=None, advanced_box=None, settings_box=None, sheet_box=None,
                      hits=[], size_hidden=False, sheet=None, line=None)
         self.screen = (-13., 27., 787., 507.)
         env = dict(np=np, math=math, ops=self.ops, ui=self.ui, props=NS(muted=False, mute_updates=nullcontext),
@@ -193,12 +193,12 @@ class UVEditor(unittest.TestCase):
         initial = draw()
         self.assertEqual(len(initial),6)
         np.testing.assert_allclose(initial[0][1:],(896.,468.))
-        for field in ("box","side_box","advanced_box","sheet_box"):
+        for field in ("box","side_box","advanced_box","settings_box","sheet_box"):
             for key,x,y in initial:
                 # Move a window over each grip, then reveal it again.
                 setattr(self.ui,field,(x-60,y-40,120,80))
                 self.ui.presented = NS(**{k:getattr(self.ui,k) for k in
-                                          ("box","side_box","advanced_box","sheet_box")})
+                                          ("box","side_box","advanced_box","settings_box","sheet_box")})
                 self.assertEqual(draw(),initial)
                 self.assertIsNone(self.p._find(x,y)[0])
                 self.ui.hits.append((("slider","window"),x-20,y-12,40,24,None))

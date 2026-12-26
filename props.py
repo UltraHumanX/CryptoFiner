@@ -76,6 +76,12 @@ def _grade_update(self, context):
         grade.request(self.id_data)
 
 
+def _vignette_enabled(self, value, is_set):
+    # Older scenes used the amount alone. Keep that behavior until the first
+    # explicit switch edit, including when the amount is animated.
+    return value if is_set else self.vignette != 0
+
+
 def _configure_light_pass(self, context):
     if not muted:
         from . import ops
@@ -296,7 +302,6 @@ VIEWS = [(v, v, "") for v in ("AgX", "ACES 2.0", "ACES 1.3", "Filmic", "Khronos 
 
 class CCB_Settings(bpy.types.PropertyGroup):
     light_pass: BoolProperty(name="Cycles Light Passes", default=False, update=_configure_light_pass)
-    light_transmission: BoolProperty(name="Transmission", default=False, update=_configure_light_pass)
     # Persistent graph ownership survives disable/re-enable and file reloads.
     grade_initialized: BoolProperty(default=False, options={"HIDDEN"})
     grade_view: EnumProperty(name="View Transform", items=VIEWS, default="ACES 2.0", update=_grade_update,
@@ -306,8 +311,6 @@ class CCB_Settings(bpy.types.PropertyGroup):
     scene_gamma: FloatProperty(default=1.0)
     scene_device: StringProperty()
     scene_viewports: StringProperty()
-    compare: BoolProperty(name="Before / After", update=_grade_update,
-                          description="Bypass grading")
     status: StringProperty()
     look: StringProperty()  # the look last applied
     g_exposure: FloatProperty(name="Exposure", soft_min=-3.0, soft_max=3.0, update=_grade_update,
@@ -339,6 +342,8 @@ class CCB_Settings(bpy.types.PropertyGroup):
                                 description="Values above one brighten the image")
     curves: StringProperty()  # the curve while its node is gone: points of the four curves, as JSON
     grain: FloatProperty(name="Grain",min=0,max=100,default=0,update=_grade_update)
+    vignette_enabled: BoolProperty(name="Vignette", default=False, get_transform=_vignette_enabled,
+                                   update=_grade_update)
     vignette: FloatProperty(name="Vignette", min=-100.0, max=100.0, update=_grade_update,
                             description="Negative values darken the edges")
     vignette_size: FloatProperty(name="Size", default=60.0, min=0.0, max=140.0, update=_grade_update,
@@ -379,10 +384,13 @@ class CCB_Settings(bpy.types.PropertyGroup):
         items=[("PNG", "PNG", "Lossless with transparency"),
                ("JPEG", "JPEG", "JPEG quality 11")],
         default="PNG")
-    out_dir: StringProperty(name="Output Directory", subtype="DIR_PATH", default="//ps_color/",
-                            description="Destination for the render, masks and PSD")
-    min_pixels: IntProperty(name="Minimum Area", default=64, min=1,
+    out_dir: StringProperty(name="Working Files", subtype="DIR_PATH", default="//CryptoFiner/",
+                            description="Render data and masks, separate from saved images")
+    previous_count: IntProperty(name="Keep Previous Renders", default=1, min=0, max=2)
+    export_dir: StringProperty(name="Last Export Folder", subtype="DIR_PATH", options={"HIDDEN"})
+    min_pixels: IntProperty(name="Minimum Mask Size", default=1, min=1,
                             description="Exclude masks below this pixel count")
+    mask_read_size: IntProperty(default=1, min=1, options={"HIDDEN","SKIP_SAVE"})
     opacity: FloatProperty(name="Fill Opacity", default=100.0, min=0.0, max=100.0,
                            subtype="PERCENTAGE", description="Solid Color layer opacity")
     tolerance: FloatProperty(name="Tolerance", default=0.3, min=0.0, max=1.0,

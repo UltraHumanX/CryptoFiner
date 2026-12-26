@@ -20,6 +20,10 @@ class CCB_Preferences(bpy.types.AddonPreferences):
 
     dismissed_version: bpy.props.StringProperty(default="", options={"HIDDEN"})
     compare_magnet: bpy.props.BoolProperty(name="Compare Grip Magnet", default=True)
+    show_tooltips: bpy.props.BoolProperty(name="Show Tooltips", default=True)
+    reduce_motion: bpy.props.BoolProperty(name="Reduce Motion", default=False)
+    animation_speed: bpy.props.EnumProperty(
+        name="Animation Speed", items=[(value,label,"") for value,label in panel.SPEED_OPTIONS], default="1")
     interface_scale: bpy.props.IntProperty(
         name="Interface Scale", default=panel.DEFAULT_SCALE,
         min=min(panel.SCALE_OPTIONS), max=max(panel.SCALE_OPTIONS), subtype="PERCENTAGE")

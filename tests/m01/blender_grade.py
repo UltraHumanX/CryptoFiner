@@ -107,7 +107,7 @@ def check_light_splice():
             setattr(item, "light_" + key, 100.)
             setattr(item, "light_color_" + key, (1.,) * 3)
         item.light_diffuse_direct = 125.
-        single = SimpleNamespace(id_data=scene, light_pass=True, compare=False, glare=False, items=[item])
+        single = SimpleNamespace(id_data=scene, light_pass=True, glare=False, items=[item])
         prefix = grade._LIGHT + "0 diffuse_direct "
 
         def update():
@@ -152,11 +152,11 @@ def check_light_splice():
                                tolerance=5, softness=10, strength=100,
                                hue_shift=0, chroma=0, lightness=0)
         obj = SimpleNamespace(enabled=True, light_enabled=False, selections=[rule])
-        masks = SimpleNamespace(light_pass=True, compare=False, items=[obj, obj])
+        masks = SimpleNamespace(light_pass=True, items=[obj, obj])
         both = grade.light_edits(masks)
         assert [(i, key) for i, key, _ in both] == [(0, "selection"), (1, "selection")]
         masks.compare = True
-        assert not grade.light_edits(masks)
+        assert grade.light_edits(masks) == both
         with patch.dict(grade.LIGHT_PASSES, diffuse_indirect=("Image", "Image")):
             apply(*both, second)
             root = tree.nodes[grade._LIGHT + "selection root"]
@@ -240,7 +240,9 @@ with tempfile.TemporaryDirectory() as tmp:
         owner.layers.clear()
         grade.rebuild(scene)
     np.testing.assert_array_equal(base, pixels(tmp, "reset_stack"))
+    assert not settings.vignette_enabled
     settings.vignette = -60
+    assert settings.vignette_enabled  # Legacy scene without a stored switch.
     settings.vignette_size = 30
     hard_soft = (10, 90)
     frames = []
@@ -257,6 +259,22 @@ with tempfile.TemporaryDirectory() as tmp:
         frames.append(result)
     print('FEATHER', delta(*frames), flush=True)
     assert delta(*frames) > .1
+    with patch.object(grade, "rebuild", wraps=grade.rebuild) as rebuild:
+        settings.vignette_enabled = False
+        assert not addon.presets._look_values(settings)["vignette_enabled"]
+        np.testing.assert_array_equal(base, pixels(tmp, "vignette_off"))
+        assert (settings.vignette, settings.vignette_size, settings.vignette_soft) == (-60, 30, 90)
+        settings.vignette_enabled = True
+        np.testing.assert_array_equal(frames[-1], pixels(tmp, "vignette_on"))
+        rebuild.assert_not_called()
+    settings.vignette_enabled = False
+    with patch.object(addon.presets, "path_of", return_value=str(Path(tmp) / "vignette.json")) as path_of:
+        for values, expected in (({"vignette": -60}, True),
+                                 ({"vignette": -60, "vignette_enabled": False}, False)):
+            addon.presets._write(path_of.return_value, values)
+            assert bpy.ops.crypto_color.apply_preset(kind="LOOK", name="vignette") == {"FINISHED"}
+            assert settings.vignette_enabled == expected
+    print("VIGNETTE SWITCH PASS", flush=True)
     settings.vignette = 0
     # Legacy values are preserved but never update the graph. Old look and recipe
     # fields are accepted without being emitted in newly saved presets.
@@ -293,16 +311,20 @@ with tempfile.TemporaryDirectory() as tmp:
         previous = old.outputs[0]
     tree.links.new(previous, vignette)
     assert delta(base, pixels(tmp, 'legacy_connected')) > .05
+    settings.vignette = -60
     old_file = str(Path(tmp) / 'legacy.blend')
     bpy.ops.wm.save_as_mainfile(filepath=old_file)
     bpy.ops.wm.open_mainfile(filepath=old_file)
     scene = bpy.context.scene
     settings = scene.crypto_color
     item = settings.items['patch0']
+    assert not settings.vignette_enabled and settings.vignette == -60
     assert settings.g_vibrance == 80 and item.vibrance == -80
     assert not any(n.name.startswith(grade.PREFIX + 'Vibrance') for n in grade.tree_of(scene).nodes)
     assert delta(base, pixels(tmp, 'legacy_migrated')) < 4e-5
     print('LEGACY VIBRANCE BYPASS PASS', flush=True)
+    settings.vignette = 0
+    settings.vignette_enabled = True
     controls = {
         'g_exposure': 0.5, 'g_contrast': 35, 'g_brightness': 35,
         'g_gamma': 1.4, 'g_offset': .06, 'g_highlights': 35,
@@ -358,9 +380,35 @@ with tempfile.TemporaryDirectory() as tmp:
     grade.rebuild(scene)
     assert item.curves == stored and grade._curve_points(grade.curve_node(scene, 0)) == points
     np.testing.assert_array_equal(sharp, pixels(tmp, "object_levels_rebuilt"))
-    settings.compare = True
+    # Revision 16 could be saved showing Original. Recover the edits on load
+    # without removing an unrelated artist node in the same compositor.
+    tree = grade.tree_of(scene)
+    artist = tree.nodes.new("ShaderNodeValue")
+    artist.name = "Artist value"
+    artist.outputs[0].default_value = .375
+    gamma = tree.nodes[grade.PREFIX + "Scene Gamma"]
+    exposure = tree.nodes[grade.PREFIX + "Scene Exposure"]
+    before = grade._view_node(tree, "Before", settings, exposure.outputs[0])
+    mix, a, b, out = grade._mix(tree)
+    mix.name = grade.PREFIX + "Compare"
+    mix.parent = before.parent = tree.nodes[grade.FRAME]
+    mix.inputs[0].default_value = 1.
+    tree.links.new(gamma.inputs[0].links[0].from_socket, a)
+    tree.links.new(before.outputs[0], b)
+    tree.links.new(out, gamma.inputs[0])
+    tree["cf_graph_revision"] = 16
     np.testing.assert_allclose(base, pixels(tmp, "object_levels_compare"), atol=4e-5)
-    settings.compare = False
+    preview_file = str(Path(tmp) / 'legacy_preview.blend')
+    bpy.ops.wm.save_as_mainfile(filepath=preview_file)
+    bpy.ops.wm.open_mainfile(filepath=preview_file)
+    scene = bpy.context.scene
+    settings = scene.crypto_color
+    item = settings.items['patch0']
+    tree = grade.tree_of(scene)
+    assert tree["cf_graph_revision"] == grade.GRAPH_REVISION
+    assert tree.nodes["Artist value"].outputs[0].default_value == .375
+    assert all(grade.PREFIX + name not in tree.nodes for name in ("Before", "Compare"))
+    np.testing.assert_array_equal(sharp, pixels(tmp, "object_levels_restored"))
     item.enabled = False
     assert not grade._tones_in_use(settings)
     np.testing.assert_allclose(base, pixels(tmp, "object_levels_disabled"), atol=4e-5)
@@ -408,7 +456,8 @@ with tempfile.TemporaryDirectory() as tmp:
     settings.glare = False
     settings.g_exposure = .5
     settings.vignette = -60
-    addon.panel._reset(scene, settings, ('g_exposure', 'vignette', 'vignette_size', 'vignette_soft'))
+    addon.panel._reset(scene, settings, ('g_exposure', 'vignette_enabled', 'vignette', 'vignette_size', 'vignette_soft'))
+    assert not settings.vignette_enabled
     assert delta(base, pixels(tmp, 'reset')) < 4e-5
     print('RESET PASS', flush=True)
 

@@ -2,9 +2,20 @@
 
 ## Unreleased
 
+- Gradient guides and stop outlines in the Viewer are thicker and easier to see against bright and dark areas.
+- Preview warmup follows the active Viewer. Reloading a project or disabling the extension clears cached mask and lighting textures.
+- Sliders hold zero and centered defaults a little longer. Drag with Shift for precise adjustments without snapping.
+- **Settings → Interface → Animation Speed** offers six speeds from 0.5× to 2×. The default is 1×. Dragging, long presses and scrolling retain their usual timing.
+- Settings follows its sections as they expand and collapse. Closing a section in Global no longer flashes a scroll gradient over the Settings button when the content fits.
+- The full-width **Settings** button in Global opens a floating window with Interface, Render & Passes, Color Management and Files & Storage. Move, collapse or close it independently. Shift+J toggles clipping in the editor. Compare keeps its existing wipe control.
+- **Save** opens Blender's file browser with format options for PNG, JPEG, WebP, TIFF, OpenEXR, Radiance HDR, Targa and BMP. PNG defaults to 16-bit RGBA. If Include in Output is on, saving a scene-linear EXR or HDR requires confirming that this export omits the display background.
+- **Vignette** and **Bloom** each have a switch and expand to show their own controls. Turning Vignette off retains its settings. Existing projects with a nonzero vignette keep their original appearance.
+- Light Passes includes transmission automatically. UV Pass and Shadow Catcher use the active render layer. Minimum Mask Size defaults to All Objects for new projects and can filter small masks without rendering again.
+- Working files and finished images have separate locations. By default, CryptoFiner stores render data beside the project in CryptoFiner and saves PNGs in Exports. Save remembers your last export folder. Files & Storage can keep up to two previous renders and shows how much confirmed cleanup would free.
 - **Edit Lighting** replaces Advanced Edit in Objects. Use the eye to hide or restore lighting edits on the selected object. Reset and collapse are available in the window header.
-- The eye animates when toggled, and Reset stays available as you drag a light slider through 100%. The lighting and fill windows resize smoothly when their contents change.
-- **Selection Colors** shows the original and replacement colors on opposite sides of each edited swatch. Selection Colors, Global Layers and Effects now share the same spacing above dividers.
+- The eye opens or closes in 50 ms, and Reset stays available as you drag a light slider through 100%. The lighting and fill windows resize smoothly when their contents change.
+- **Selection Colors** hides when the selected object has no applicable diffuse lighting. Selecting the first swatch smoothly reveals the editing controls. Removing the last color collapses them. Modified swatches show the original and replacement colors side by side.
+- Selection Colors, Global Layers and Effects share the same spacing above dividers. Scrolling to the end of Global settings leaves the last field clear of the fade.
 - Related switches stay together in Global settings. Inline notices use the same icon, two lines of text and an optional action in the main editor and floating windows.
 - **Curves & Levels** shows the selected point’s In and Out values side by side. Drag a value or click to enter a number. Black, Midtone and White share a separate row.
 - The editor uses larger headings, consistent slider spacing and equal-width action buttons.

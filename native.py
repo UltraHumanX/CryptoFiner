@@ -156,7 +156,7 @@ def drag(value,lo,hi,width,fine=False):
     if lib:return lib.cf_drag(value,lo,hi,width,int(fine))
     x=min(hi,max(lo,value))
     if fine or not lo<0<hi or abs(hi+lo)>1e-6:return x
-    t=min(1.,max(0.,(abs(x)*width/(hi-lo)-2.5)/3))
+    t=min(1.,max(0.,(abs(x)*width/(hi-lo)-4.)/5.))
     return x*t*t*(3-2*t)
 
 def spring(t):

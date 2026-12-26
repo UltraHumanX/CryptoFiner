@@ -53,7 +53,7 @@ class LightMute(unittest.TestCase):
             setattr(self.item, "light_" + key, 100.)
             setattr(self.item, "light_color_" + key, (1.,)*3)
         self.settings = NS(items=[NS(**dict(vars(self.item), selections=[])), self.item], light_pass=True,
-                           compare=False, id_data=object())
+                           id_data=object())
 
     def edits(self):
         return self.grade.light_edits(self.settings)
@@ -80,7 +80,9 @@ class LightMute(unittest.TestCase):
         self.item.light_muted_transmission_direct = True
         key = "transmission_direct"
         self.assertEqual(self.edits(), ((1, key, (-1.,)*3),))
-        for owner, attr, value in ((self.settings, "compare", True), (self.settings, "light_pass", False),
+        self.settings.compare = True  # Legacy saved value must be inert.
+        self.assertEqual(self.edits(), ((1, key, (-1.,)*3),))
+        for owner, attr, value in ((self.settings, "light_pass", False),
                                    (self.item, "enabled", False), (self.session, "transmission", False)):
             with patch.object(owner, attr, value):
                 self.assertFalse(self.edits())

@@ -1,5 +1,6 @@
 import os
 from pathlib import Path
+from contextlib import contextmanager
 import re
 import struct
 import tempfile
@@ -15,7 +16,7 @@ from . import native, managed_files
 from bpy.app.handlers import persistent
 from mathutils import Color
 
-from . import colorspace, crypto, grade, gradient_mask, light_mix, photoshop, props, tokens
+from . import colorspace, crypto, grade, gradient_mask, light_mix, photoshop, props
 
 PASS_PROPS = {"CryptoObject": "use_pass_cryptomatte_object",
               "CryptoMaterial": "use_pass_cryptomatte_material",
@@ -26,13 +27,122 @@ ACES2_VIEW = "ACES 2.0"
 ACESCG = "ACEScg"
 
 
+_current_renders = {}
+_unsaved_session = os.urandom(16).hex()
+
+
+def working_root(settings, project=None):
+    project = bpy.data.filepath if project is None else project
+    path = settings.out_dir or "//CryptoFiner/"
+    if path.startswith("//"):
+        if not project:
+            return os.path.join(tempfile.gettempdir(), "CryptoFiner", "Unsaved")
+        return os.path.abspath(os.path.join(os.path.dirname(project), path[2:]))
+    return os.path.abspath(bpy.path.abspath(path))
+
+
 def out_dir(settings):
-    path = settings.out_dir
-    if path.startswith("//") and not bpy.data.filepath:
-        path = os.path.join(tempfile.gettempdir(), "crypto_color_bridge")
-    path = bpy.path.abspath(path)
-    os.makedirs(path, exist_ok=True)
-    return path
+    """Resolve the scene's published render without allocating a folder on redraw."""
+    root = working_root(settings)
+    return _current_renders.get((root, settings.id_data.session_uid),
+                                os.path.join(root, "Current"))
+
+
+def _photoshop_dir(settings):
+    parent = managed_files.working_folder(working_root(settings), "Photoshop")
+    return str(managed_files._allocate(parent, "Job"))
+
+
+def _photoshop_inputs(folder, data):
+    """Keep asynchronous Photoshop imports independent of future mask reads."""
+    folder = Path(folder)
+    beauty = Path(data["beauty"])
+    if beauty.parent != folder:
+        target = folder / beauty.name
+        managed_files._copy_new(target, beauty)
+        data["beauty"] = target.as_posix()
+    for i, item in enumerate(data["items"]):
+        source = Path(item["mask"])
+        target = folder / f"{i:03d}-{source.name}"
+        managed_files._copy_new(target, source)
+        item["mask"] = target.as_posix()
+
+
+def working_protected(exclude=None):
+    """Snapshot Blender references before handing paths to a filesystem worker."""
+    paths = {Path(bpy.path.abspath(image.filepath, library=image.library)).parent
+             for image in bpy.data.images if image.filepath}
+    for scene in bpy.data.scenes:
+        if scene != exclude:
+            paths.update(Path(bpy.path.abspath(item.mask_file, library=scene.library)).parent
+                         for item in scene.crypto_color.items if item.mask_file)
+    return frozenset(paths)
+
+
+def working_owner(settings):
+    scene = settings.id_data
+    scope = ((bpy.data.filepath, scene.name) if bpy.data.filepath else
+             (_unsaved_session, scene.session_uid))
+    return managed_files._journal_key(scope, Path(working_root(settings)))
+
+
+def storage_snapshot(root, protected, owner):
+    return managed_files.working_size(root), managed_files.render_preview(root, protected, owner)
+
+
+class _RenderFiles:
+    """An incomplete or superseded read cannot replace the last usable render."""
+    def __init__(self, settings):
+        self.root = working_root(settings)
+        self.folder = managed_files.new_render(self.root)
+        self.files = {}
+        self.published = False
+
+    def write(self, name, writer):
+        path = self.folder / name
+        if os.path.lexists(path):
+            raise FileExistsError(path)
+        try:
+            writer(str(path))
+        except Exception:
+            # A failed Blender encoder can leave a partial EXR behind.
+            try:
+                stamp = managed_files._identity(path)
+                if stamp:
+                    self.files[path] = stamp
+            except OSError:
+                pass
+            raise
+        stamp = managed_files._identity(path)
+        if not stamp or not stamp[2]:
+            raise OSError("Invalid render file")
+        self.files[path] = stamp
+        return str(path)
+
+    def discard(self):
+        if not self.published:
+            for path, stamp in self.files.items():
+                try:
+                    if managed_files._identity(path) == stamp:
+                        path.unlink()
+                except OSError:
+                    pass
+            try:
+                self.folder.rmdir()
+            except OSError:
+                pass
+
+    def publish(self, scene):
+        self.published = True
+        _current_renders[self.root, scene.session_uid] = str(self.folder)
+        _temporary_render.clear()
+        if not bpy.data.filepath and scene.crypto_color.out_dir.startswith("//"):
+            _temporary_render.update(self.files)
+        try:
+            managed_files.publish_render(working_owner(scene.crypto_color), self.folder, self.files,
+                                         scene.crypto_color.previous_count, working_protected())
+        except OSError as exc:
+            print("CryptoFiner render retention deferred:", exc)
 
 
 def photoshop_path(context):
@@ -96,18 +206,29 @@ def run_in_photoshop(context, jsx, what, *, build=None):
     bpy.app.timers.register(tick, first_interval=0.5)
 
 
-def _save_render(image, scene, path, kind, packed=True, *, fast=False):
-    """Write the Render Result with temporary output settings. `packed` False is
-    for a PNG nobody keeps: without compression it is written twice as fast."""
+@contextmanager
+def _image_format(scene):
+    """Apply encoder settings only during the write, never in the browser."""
     s = scene.render.image_settings
     keys = ("media_type", "file_format", "color_mode", "color_depth", "exr_codec", "compression",
-            "color_management")
+            "quality", "tiff_codec", "color_management")
     saved = {k: getattr(s, k) for k in keys if hasattr(s, k)}
     try:
-        # Our files must be in the working space / scene view, whatever the
-        # user's output override says (e.g. EXR set to ACEScg).
+        # Use the grading view regardless of the scene's file output override.
         if hasattr(s, "color_management"):
             s.color_management = "FOLLOW_SCENE"
+        yield s
+    finally:
+        for k, v in saved.items():
+            try:
+                setattr(s, k, v)
+            except (TypeError, AttributeError):
+                pass
+
+
+def _save_render(image, scene, path, kind, packed=True, *, fast=False):
+    """Keep the internal mask, preview and Photoshop encoders independent of Save."""
+    with _image_format(scene) as s:
         if kind == "EXR":
             if hasattr(s, "media_type"):  # Blender 5+
                 s.media_type = "MULTI_LAYER_IMAGE"
@@ -125,12 +246,6 @@ def _save_render(image, scene, path, kind, packed=True, *, fast=False):
             elif fast:
                 s.compression = min(s.compression, 10)
         image.save_render(path, scene=scene)
-    finally:
-        for k, v in saved.items():
-            try:
-                setattr(s, k, v)
-            except (TypeError, AttributeError):
-                pass
 
 
 def _write_acescct_beauty(path, combined):
@@ -359,12 +474,12 @@ def script_items(settings):
 _LIGHT_FLAGS = {"Diffuse Direct": "use_pass_diffuse_direct", "Diffuse Indirect": "use_pass_diffuse_indirect",
                 "Diffuse Color": "use_pass_diffuse_color", "Glossy Direct": "use_pass_glossy_direct",
                 "Glossy Indirect": "use_pass_glossy_indirect", "Glossy Color": "use_pass_glossy_color",
-                "Emission": "use_pass_emit"}
-_TRANSMISSION_FLAGS = {"Transmission Direct": "use_pass_transmission_direct",
-                       "Transmission Indirect": "use_pass_transmission_indirect",
-                       "Transmission Color": "use_pass_transmission_color"}
+                "Emission": "use_pass_emit",
+                "Transmission Direct": "use_pass_transmission_direct",
+                "Transmission Indirect": "use_pass_transmission_indirect",
+                "Transmission Color": "use_pass_transmission_color"}
 _BASE_FLAGS = {"Combined": "use_pass_combined", **PASS_PROPS, "UV": "use_pass_uv"}
-_PASS_FLAGS = {**_BASE_FLAGS, **_LIGHT_FLAGS, **_TRANSMISSION_FLAGS}
+_PASS_FLAGS = {**_BASE_FLAGS, **_LIGHT_FLAGS}
 _render_config = None
 _pass_data = None
 
@@ -393,8 +508,6 @@ def _pass_requirements(context, uv=False, *, missing_only=False):
         required.append("UV")
     if _wants_lighting(scene):
         required.extend(_LIGHT_FLAGS)
-        if getattr(settings, "light_transmission", False):
-            required.extend(_TRANSMISSION_FLAGS)
     for kind in required:
         if kind not in _PASS_FLAGS or not hasattr(layer, _PASS_FLAGS[kind]):
             return (), kind + " unavailable on this engine"
@@ -674,12 +787,25 @@ def no_render(scene):
     return not has_render(scene) and not bpy.app.is_job_running("RENDER")
 
 
+def export_folder(scene):
+    """Keep the destination of a finished image independent of the working files."""
+    saved = scene.crypto_color.export_dir
+    if saved and os.path.isdir(bpy.path.abspath(saved)):
+        return bpy.path.abspath(saved)
+    if bpy.data.filepath:
+        return os.path.join(os.path.dirname(bpy.data.filepath), "Exports")
+    return os.path.expanduser("~")
+
+
 def _graded_path(scene):
-    """A new PNG next to the render, or in the add-on's folder without a render path."""
-    folder = os.path.dirname(bpy.path.abspath(tokens.resolve(scene.render.filepath, scene)))
-    if os.path.normpath(folder or ".").replace(os.sep, "/") in (".", "/tmp"):
-        folder = out_dir(scene.crypto_color)
-    return os.path.join(folder, _render_stem() + time.strftime("_%H%M%S.png"))
+    folder = export_folder(scene)
+    stem = _render_stem() + time.strftime("_%H%M%S")
+    path = os.path.join(folder, stem + ".png")
+    suffix = 2
+    while os.path.lexists(path):
+        path = os.path.join(folder, f"{stem} {suffix}.png")
+        suffix += 1
+    return path
 
 
 def _render_stem():
@@ -694,13 +820,84 @@ def _output_display(scene, image):
         return _load_display(path)
 
 
-def _save_output(scene, image, path):
+# A finished frame has one image, irrespective of how many passes were captured.
+EXPORT_EXTENSIONS = {"PNG": ".png", "JPEG": ".jpg", "WEBP": ".webp", "TIFF": ".tif",
+                     "OPEN_EXR": ".exr", "HDR": ".hdr", "TARGA": ".tga", "BMP": ".bmp"}
+LINEAR_FORMATS = {"OPEN_EXR", "HDR"}
+
+
+def export_path(path, file_format):
+    stem, suffix = os.path.splitext(path)
+    ext = EXPORT_EXTENSIONS[file_format]
+    if suffix.lower() == ext or (file_format, suffix.lower()) in {("JPEG", ".jpeg"), ("TIFF", ".tiff")}:
+        return path
+    if suffix.lower() in EXPORT_EXTENSIONS.values() or suffix.lower() in {".jpeg", ".tiff"}:
+        path = stem
+    return path + ext
+
+
+def _encode_image(scene, image, path, options):
+    with _image_format(scene) as settings:
+        if hasattr(settings, "media_type"):
+            settings.media_type = "IMAGE"
+        settings.file_format = options.file_format
+        settings.color_mode = options.color_mode
+        settings.color_depth = options.color_depth
+        if options.file_format == "PNG":
+            settings.compression = options.compression
+        elif options.file_format in {"JPEG", "WEBP"}:
+            settings.quality = options.quality
+        elif options.file_format == "TIFF":
+            settings.tiff_codec = options.tiff_codec
+        elif options.file_format == "OPEN_EXR":
+            settings.exr_codec = options.exr_codec
+        image.save_render(path, scene=scene)
+
+
+def _save_output(scene, image, path, options=None):
     from . import output
     if not output.active(scene):
-        return _save_render(image, scene, path, "PNG16", fast=True)
+        if options is None:
+            return _save_render(image, scene, path, "PNG16", fast=True)
+        return _encode_image(scene, image, path, options)
+    if options and options.file_format in LINEAR_FORMATS:
+        if not options.omit_background:
+            raise ValueError("Confirm saving without BG Override for a scene-linear file")
+        return _encode_image(scene, image, path, options)
     rgba = _output_display(scene, image)
     output.composite(rgba, scene.ccb_preview)
-    crypto.write_png(path, crypto.quantize(rgba, 16))
+    if options is None:
+        return crypto.write_png(path, crypto.quantize(rgba, 16))
+    # The display transform has already run. Blender's float buffer stores
+    # associated alpha from the bottom row up, including for straight PNGs.
+    h, w = rgba.shape[:2]
+    buf = bpy.data.images.new("CryptoFiner Export", width=w, height=h, alpha=True, float_buffer=True)
+    try:
+        buf.colorspace_settings.name = "Non-Color"
+        buf.alpha_mode = "PREMUL"
+        rgba[..., :3] *= rgba[..., 3:]
+        buf.pixels.foreach_set(np.ascontiguousarray(rgba[::-1]).ravel())
+        _encode_image(scene, buf, path, options)
+    finally:
+        bpy.data.images.remove(buf)
+
+
+def save_graded(scene, filepath, options=None):
+    global last_saved
+    result = graded_image()
+    if result is None or not result.has_data:
+        raise ValueError("Render first (F12)")
+    path = bpy.path.abspath(filepath) if filepath else _graded_path(scene)
+    path = export_path(path, options.file_format if options else "PNG")
+    root = Path(working_root(scene.crypto_color)).resolve()
+    destination = Path(path).resolve()
+    if any(destination.is_relative_to(root / part) for part in ("Current", "Previous", "Photoshop")):
+        raise ValueError("Choose a folder outside CryptoFiner's working files")
+    os.makedirs(os.path.dirname(path), exist_ok=True)
+    _save_output(scene, result, path, options)
+    last_saved = path
+    scene.crypto_color.export_dir = os.path.dirname(path)
+    return path
 
 
 class CCB_OT_save_graded(bpy.types.Operator):
@@ -710,24 +907,11 @@ class CCB_OT_save_graded(bpy.types.Operator):
     filepath: bpy.props.StringProperty(subtype="FILE_PATH", options={"SKIP_SAVE"})
 
     def execute(self, context):
-        scene = context.scene
-        result = graded_image()
-        if result is None:
-            self.report({"ERROR"}, "Render first (F12)")
-            return {"CANCELLED"}
-        path = (bpy.path.ensure_ext(bpy.path.abspath(self.filepath), ".png")
-                if self.filepath else _graded_path(scene))
         try:
-            os.makedirs(os.path.dirname(path), exist_ok=True)
-            _save_output(scene, result, path)
-        except RuntimeError:  # after opening the file the Render Result is empty
-            self.report({"ERROR"}, "Render first (F12)")
-            return {"CANCELLED"}
-        except (OSError, ValueError, MemoryError) as e:
+            path = save_graded(context.scene, self.filepath)
+        except (RuntimeError, OSError, TypeError, ValueError, MemoryError) as e:
             self.report({"ERROR"}, "Save failed: %s" % e)
             return {"CANCELLED"}
-        global last_saved
-        last_saved = path
         self.report({"INFO"}, "Saved %s" % path)
         return {"FINISHED"}
 
@@ -909,7 +1093,9 @@ def masks_written(batch=None, *, discard=False):
     if discard:
         managed_files._retire(directory, files)
         return
-    managed_files.publish_batch(scope, directory, files)
+    scene = next((s for s in bpy.data.scenes if
+                  (s.name if scope[0] else s.session_uid) == scope[1]), None)
+    managed_files.publish_batch(scope, directory, files, protected=working_protected(scene))
     return directory
 
 
@@ -932,7 +1118,8 @@ def _write_masks(scope, directory, jobs, *, staged=False):
 
 def _mask_jobs(scene, folder, masks, *, staged=False):
     project = bpy.data.filepath
-    directory = managed_files.generation(Path(project).parent if project else folder)
+    current = managed_files.working_folder(working_root(scene.crypto_color), "Current")
+    directory = managed_files.generation(current)
     scope = (managed_files.working_scope(project, scene.name) if project else
              (None if scene.crypto_color.out_dir.startswith("//") else "", scene.session_uid))
     jobs = []
@@ -1017,12 +1204,9 @@ def configure_lighting(context):
     if not _wants_lighting(context.scene) or rendering():
         return False
     layer = grade.view_layer(context.scene, context.view_layer)
-    flags = _LIGHT_FLAGS
-    if getattr(context.scene.crypto_color, "light_transmission", False):
-        flags = {**flags, **_TRANSMISSION_FLAGS}
-    if not all(hasattr(layer, prop) for prop in flags.values()):
+    if not all(hasattr(layer, prop) for prop in _LIGHT_FLAGS.values()):
         return False
-    _enable_flags(layer, flags.values())
+    _enable_flags(layer, _LIGHT_FLAGS.values())
     # A toggle changes the next render's flags, never the existing EXR.
     # Reinstate only data still matching this mask generation and source.
     lighting = _matching_lighting(context.scene, _retained_lighting)
@@ -1200,7 +1384,7 @@ class CCB_OT_read(bpy.types.Operator):
     bl_options = {"UNDO"}  # or Ctrl+Z after a click on this would take the new masks away with it
 
     def execute(self, context):
-        global _read_turn, reading, _pass_data
+        global _read_turn, reading
         scene = context.scene
         if not _can_read(scene):
             self.report({"INFO"}, "Wait for a complete render of this scene")
@@ -1214,12 +1398,22 @@ class CCB_OT_read(bpy.types.Operator):
         _read_turn += 1
         reading = ""
         _store_mask_map([])
-        folder = out_dir(settings)
-        exr_path = os.path.join(folder, "render.exr")
+        try:
+            folder = _RenderFiles(settings)
+        except OSError as exc:
+            self.report({"ERROR"}, str(exc))
+            return {"CANCELLED"}
+        try:
+            return self._extract(context, scene, settings, result, folder)
+        finally:
+            folder.discard()
+
+    def _extract(self, context, scene, settings, result, folder):
+        global _pass_data
         t0 = time.time()
         try:
             try:
-                _save_render(result, scene, exr_path, "EXR")
+                exr_path = folder.write("render.exr", lambda path: _save_render(result, scene, path, "EXR"))
             except RuntimeError:
                 self.report({"ERROR"}, "Render first (F12)")
                 return {"CANCELLED"}
@@ -1249,6 +1443,7 @@ class CCB_OT_read(bpy.types.Operator):
             settings.status = "Could not write masks: %s" % exc
             self.report({"ERROR"}, settings.status)
             return {"CANCELLED"}
+        settings.mask_read_size = args[3]
         matched = _apply_masks(scene, folder, masks, measured, jobs, combined=combined, display=display,
                                session=session)
         settings.status=""
@@ -1268,13 +1463,15 @@ def _display_of(scene, result, combined, folder):
     settings = scene.crypto_color
     in_blender = grade.is_on(scene)
     if settings.color_mode == "ACES" and not in_blender:
-        _write_acescct_beauty(os.path.join(folder, "beauty_acescct.png"), combined)
-    display_png = os.path.join(folder, "beauty.png")
-    if in_blender:
-        _save_clean_display(scene, settings, combined, display_png)
-    else:
-        _save_render(result, scene, display_png, "PNG16")
-    return _load_display(display_png)
+        folder.write("beauty_acescct.png", lambda path: _write_acescct_beauty(path, combined))
+
+    def write_display(path):
+        if in_blender:
+            _save_clean_display(scene, settings, combined, path)
+        else:
+            _save_render(result, scene, path, "PNG16")
+
+    return _load_display(folder.write("beauty.png", write_display))
 
 
 def _measure(masks, combined, display,check=lambda:None):
@@ -1327,18 +1524,7 @@ def _apply_masks(scene, folder, masks, measured, jobs, owners=None, combined=Non
             gone = settings.stash.add()
             gone.name = name
             _set_mask_values(gone, old[name])
-    # Only the private temporary output can be shared by unrelated unsaved scenes.
-    project = bpy.data.filepath
-    _temporary_render.clear()
-    if not project and settings.out_dir.startswith("//"):
-        project = None
-        if settings.out_dir == "//ps_color/":
-            for name in ("beauty.png", "render.exr"):
-                path = Path(folder) / name
-                try:
-                    _temporary_render[path] = managed_files._identity(path)
-                except OSError:
-                    pass
+    folder.publish(scene)
     matched = 0
     # In Blender a new mask starts without corrections, Match is by hand.
     if settings.auto_match and not grade.is_on(scene):
@@ -1413,11 +1599,11 @@ class CCB_OT_send(bpy.types.Operator):
         settings = context.scene.crypto_color
         if not _prepare_masks(self, settings, reread=self.reread):
             return {"CANCELLED"}
-        folder = out_dir(settings)
-        psd = os.path.join(folder, _render_stem() + "_color.psd")
         if context.scene.session_uid in _psd_builds:
             self.report({"WARNING"}, "Wait for Photoshop to finish saving")
             return {"CANCELLED"}
+        folder = _photoshop_dir(settings)
+        psd = os.path.join(folder, _render_stem() + "_color.psd")
         scene = context.scene
         aces = settings.color_mode == "ACES"
         lut = ""
@@ -1429,7 +1615,7 @@ class CCB_OT_send(bpy.types.Operator):
                 self.report({"ERROR"}, "View LUT bake failed: %s" % e)
                 return {"CANCELLED"}
         data = {
-            "beauty": _beauty_file(settings, folder),
+            "beauty": _beauty_file(settings, out_dir(settings)),
             "beautyName": _beauty_name(settings),
             "profile": colorspace.icc_profile(scene),
             "lut": lut.replace("\\", "/"),
@@ -1442,6 +1628,7 @@ class CCB_OT_send(bpy.types.Operator):
         }
         work = tempfile.TemporaryDirectory(prefix="CryptoFiner-PSD-")
         try:
+            _photoshop_inputs(folder, data)
             jsx = os.path.join(work.name, "build.jsx")
             data["receipt"] = (Path(work.name) / "saved.txt").as_posix()
             photoshop.build_script(jsx, data)
@@ -1492,7 +1679,8 @@ class CCB_OT_append(bpy.types.Operator):
             "opacity": settings.opacity,
             "items": script_items(settings),
         }
-        jsx = os.path.join(folder, "append.jsx")
+        jsx = os.path.join(_photoshop_dir(settings), "append.jsx")
+        _photoshop_inputs(os.path.dirname(jsx), data)
         photoshop.append_script(jsx, data)
         return _launch_script(self, context, jsx, "new render",
                               "Sent the render and new masks to Photoshop")
@@ -1525,7 +1713,8 @@ class CCB_OT_masks(bpy.types.Operator):
             "group": MASK_GROUP,
             "items": script_items(settings),
         }
-        jsx = os.path.join(folder, "masks.jsx")
+        jsx = os.path.join(_photoshop_dir(settings), "masks.jsx")
+        _photoshop_inputs(os.path.dirname(jsx), data)
         photoshop.masks_script(jsx, data)
         return _launch_script(self, context, jsx, "masks",
                               "Sent %d masks to Photoshop" % len(settings.items))
@@ -1543,7 +1732,7 @@ class CCB_OT_send_graded(bpy.types.Operator):
         if result is None or not settings.items:
             self.report({"ERROR"}, "Render first (F12)")
             return {"CANCELLED"}
-        folder = out_dir(settings)
+        folder = _photoshop_dir(settings)
         picture = os.path.join(folder, "graded.png")
         try:
             _save_render(result, scene, picture, "PNG16")
@@ -1565,6 +1754,7 @@ class CCB_OT_send_graded(bpy.types.Operator):
             "items": script_items(settings),
         }
         jsx = os.path.join(folder, "graded.jsx")
+        _photoshop_inputs(folder, data)
         photoshop.masks_script(jsx, data)
         return _launch_script(self, context, jsx, "graded image", "Sent to Photoshop")
 
@@ -1577,7 +1767,7 @@ def update_photoshop(scene, context, operator=None):
     # Photoshop opens the script asynchronously. Two live scenes may share
     # an output folder, including its Windows .vbs launcher.
     name = "update.jsx" if operator is not None else f"live-{scene.session_uid}.jsx"
-    jsx = os.path.join(out_dir(settings), name)
+    jsx = os.path.join(_photoshop_dir(settings), name)
     photoshop.update_script(jsx, data)
     return _launch_script(operator, context, jsx, "color update")
 
@@ -1601,7 +1791,7 @@ class CCB_OT_ps_tag(bpy.types.Operator):
     bl_description = ("Assign the current profile to an untagged document")
 
     def execute(self, context):
-        jsx = os.path.join(out_dir(context.scene.crypto_color), "tag.jsx")
+        jsx = os.path.join(_photoshop_dir(context.scene.crypto_color), "tag.jsx")
         photoshop.tag_script(jsx, {"profile": colorspace.ICC_FOR_DISPLAY["sRGB"]})
         return _launch_script(self, context, jsx, "document profile")
 
@@ -1613,7 +1803,7 @@ class CCB_OT_ps_export(bpy.types.Operator):
 
     def execute(self, context):
         settings = context.scene.crypto_color
-        jsx = os.path.join(out_dir(settings), "export.jsx")
+        jsx = os.path.join(_photoshop_dir(settings), "export.jsx")
         photoshop.export_script(jsx, {"profile": colorspace.ICC_FOR_DISPLAY["sRGB"],
                                       "format": settings.export_format})
         return _launch_script(self, context, jsx, "sRGB export")
@@ -1738,10 +1928,13 @@ class CCB_OT_palette_default(bpy.types.Operator):
 class CCB_OT_open_folder(bpy.types.Operator):
     bl_idname = "crypto_color.open_folder"
     bl_label = "Open Folder"
-    bl_description = "Show the render, masks and PSD"
+    bl_description = "Open the last saved image folder"
 
     def execute(self, context):
-        bpy.ops.wm.path_open(filepath=out_dir(context.scene.crypto_color))
+        folder = export_folder(context.scene)
+        if not os.path.isdir(folder):
+            folder = os.path.dirname(folder)
+        bpy.ops.wm.path_open(filepath=folder)
         return {"FINISHED"}
 
 
@@ -1802,11 +1995,11 @@ def _read_steps(name, turn, retry=False):
     show_live(scene)
     reading = name
     _redraw_panels()
+    folder = None
     try:
-        folder = out_dir(settings)
-        exr_path = os.path.join(folder, "render.exr")
+        folder = _RenderFiles(settings)
         result = bpy.data.images["Render Result"]
-        _save_render(result, scene, exr_path, "EXR")
+        exr_path = folder.write("render.exr", lambda path: _save_render(result, scene, path, "EXR"))
         source = _source_key(scene)
         args = _decode_args(scene, window.view_layer, exr_path)
         origin, passes = _pass_source(scene), []
@@ -1832,7 +2025,7 @@ def _read_steps(name, turn, retry=False):
             yield 0.02
         if turn!=_read_turn:return
         measured, owners = _waited(box)
-        if (not _can_read(scene) or source != _source_key(scene)
+        if (not _can_read(scene) or source != _source_key(scene) or folder.root != working_root(settings)
                 or args[-1] != grade.view_layer(scene, window.view_layer).name):
             return
         project = bpy.data.filepath
@@ -1840,6 +2033,7 @@ def _read_steps(name, turn, retry=False):
         while batch[2].is_alive():
             yield 0.02
         if (turn != _read_turn or project != bpy.data.filepath or not _can_read(scene)
+                or folder.root != working_root(settings)
                 or source != _source_key(scene) or scene.name != name or origin != _pass_source(scene)
                 or args[-1] != grade.view_layer(scene, window.view_layer).name):
             masks_written(batch, discard=True)
@@ -1850,6 +2044,7 @@ def _read_steps(name, turn, retry=False):
             settings.status = "Could not write masks: %s" % exc
             return
         with bpy.context.temp_override(window=window):
+            settings.mask_read_size = args[3]
             _apply_masks(scene, folder, masks, measured, jobs, owners, combined, display, session)
             # Without its own step, Ctrl+Z after a colour would take the masks away too.
             bpy.ops.ed.undo_push(message="Crypto Color Masks")
@@ -1872,6 +2067,8 @@ def _read_steps(name, turn, retry=False):
     except Exception as e:  # noqa: BLE001 - it has to reach the panel, not the console
         settings.status = str(e)
     finally:
+        if folder:
+            folder.discard()
         if turn == _read_turn:
             reading = ""
         _redraw_panels()
@@ -1912,7 +2109,7 @@ def _prefix_signature(scene):
     global_keys = ('grade_view','grade_look','scene_exposure','g_temperature','g_tint',
                    'g_exposure','g_hue','g_saturation','g_brightness','g_contrast','g_gamma','g_offset',
                    'g_highlights','g_shadows','g_whites','g_blacks','level_black','level_white','level_middle',
-                   'vignette','vignette_size','vignette_soft','glare','glare_strength','glare_threshold',
+                   'vignette_enabled','vignette','vignette_size','vignette_soft','glare','glare_strength','glare_threshold',
                    'glare_size','glare_saturation')
     curve = grade.curve_node(scene)
     items = []
@@ -2129,23 +2326,33 @@ def _save_masks(filepath, *_):
         items = list(settings.items)
         original = [it.mask_file for it in items]
         sources = [Path(bpy.path.abspath(name)) for name in original]
-        local = all(p.parent.parent == target.parent / "masks" for p in sources)
+        root = Path(working_root(settings, filepath))
+        local = all(p.parent.parent == root / "Current" / "masks" for p in sources)
         try:
             promoted = False
+            if old == target and all(name.startswith("//") for name in original):
+                continue  # Including legacy project-local references.
             if old == target and local:
-                if all(name.startswith("//") for name in original):
-                    continue
                 batch = managed_files.protect_masks(filepath, scene.name, sources)
                 promoted = batch is not None
                 paths = sources
             else:
-                batch = managed_files.stage_masks(target.parent, sources)
+                current = managed_files.working_folder(root, "Current")
+                batch = managed_files.stage_masks(current, sources)
                 paths = [batch[0] / p.name for p in sources]
             temp = not old and settings.out_dir.startswith("//")
             _pending_masks.append((scene, items, original, sources, batch, temp, promoted))
             for it, path in zip(items, paths):
-                it.mask_file = "//" + path.relative_to(target.parent).as_posix()
+                it.mask_file = ("//" + path.relative_to(target.parent).as_posix()
+                                if path.is_relative_to(target.parent) else str(path))
         except (OSError, ValueError) as exc:
+            if old and old != target and any(name.startswith("//") for name in original):
+                # Save As changes Blender's relative base. A legacy or edited
+                # mask that cannot be staged must still point at its source.
+                _pending_masks.append((scene, items, original, sources, None, False, False))
+                for it, name, source in zip(items, original, sources):
+                    if name.startswith("//"):
+                        it.mask_file = str(source)
             settings.status = "Could not move masks. Original paths retained."
             print("CryptoFiner mask transfer:", exc)
 
@@ -2163,23 +2370,31 @@ def _finish_masks(filepath, success):
         try:
             if not success:
                 if promoted:
-                    managed_files.commit_masks(managed_files.working_scope(filepath, scene.name), *batch)
+                    managed_files.commit_masks(managed_files.working_scope(filepath, scene.name),
+                                               *batch, collect=False)
                 else:
                     managed_files._retire(*batch)
                 continue
-            # Blender may retain the prior project as .blend1. Its mask
-            # references are still live, even though Save just succeeded.
-            managed_files.commit_masks((filepath, scene.name), *batch,
-                                       collect=not Path(str(filepath) + "1").exists())
+            # Copies, linked scenes and numbered backups can all outlive this save.
+            managed_files.commit_masks((filepath, scene.name), *batch, collect=False)
         except OSError as exc:
             # A successful Blender save may already refer to these PNGs.
             scene.crypto_color.status = "Mask cleanup deferred: %s" % exc
             continue
         if saved and temp:
-            managed_files.release_temp(scene.session_uid, sources)
-            if _temporary_render and _mask_source == _source_key(scene):
-                managed_files.transfer_render(_temporary_render, Path(filepath).parent / "ps_color")
-                _temporary_render.clear()
+            try:
+                if sources[0].parent not in working_protected():
+                    managed_files.release_temp(scene.session_uid, sources)
+                if _temporary_render and _mask_source == _source_key(scene):
+                    render = _RenderFiles(scene.crypto_color)
+                    render.files = managed_files.transfer_render(_temporary_render, render.folder)
+                    if render.files:
+                        render.publish(scene)
+                    else:
+                        render.discard()
+                    _temporary_render.clear()
+            except OSError as exc:
+                print("CryptoFiner temporary transfer deferred:", exc)
 
 
 @persistent
@@ -2198,6 +2413,8 @@ def _on_load(*_):
     _psd_builds.clear()
     _migrate_saved_fills()
     _temporary_render.clear()
+    _current_renders.clear()
+    managed_files.release_renders()
     _reset_render()
     scene = bpy.context.scene
     if scene and grade.is_on(scene):
@@ -2231,6 +2448,8 @@ def register():
 
 def unregister():
     _psd_builds.clear()
+    _current_renders.clear()
+    managed_files.release_renders()
     if bpy.app.timers.is_registered(_migrate_saved_fills):
         bpy.app.timers.unregister(_migrate_saved_fills)
     bpy.app.handlers.load_post.remove(_on_load)

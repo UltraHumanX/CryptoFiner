@@ -650,7 +650,12 @@ def pass_list_check(session, index):
         yield .45
         assert ui.advanced == target
         main = check_pass_rows(target, profile.visible(settings.items[i], False))
-        checked[name] = dict(main=main, additional=sorted(profile.available-set(main)))
+        diffuse = not profile.main.isdisjoint(("diffuse_direct","diffuse_indirect"))
+        f.hit(("section","mask_selection" if diffuse else "mask_tune"))
+        if not diffuse:
+            assert not any(key==("section","mask_selection") for key,*_ in ui.hits),target
+        checked[name] = dict(main=main, additional=sorted(profile.available-set(main)),
+                             selection_colors=diffuse)
         if profile.main != profile.available:
             def toggle():
                 f.click(("light_list", *target))
@@ -698,7 +703,7 @@ def solo_check(item, keys):
     solo = f.hit(button)
     assert tint[0]<number[0]<solo[0] and abs(solo[1]-tint[1])<=1
     def snapshot():
-        return (settings.index, settings.compare, settings.light_pass, item.enabled,
+        return (settings.index, ui.wipe, settings.light_pass, item.enabled,
                 tuple(tuple(getattr(item, name)) if name.startswith("light_color_")
                       else getattr(item, name) for name in f.grade.LIGHT_FIELDS),
                 f.grade.light_edits(settings))
@@ -840,8 +845,24 @@ def selection_check(session, index):
     f.click(("selection_remove", *target, 0, sample))
     yield from settle()
     report["pick_exact"] = True
-    f.click(("selection_swatch", *target, source))
-    yield .75
+    swatch = ("selection_swatch", *target, source)
+    grip = p._grip_box
+    diameters = []
+    def trace(c,key,*args,**kwargs):
+        box = grip(c,key,*args,**kwargs)
+        if key==swatch and not c.dry:
+            diameters.append(sum(box[2:])/(2*c.u))
+        return box
+    p._grip_box = trace
+    try:
+        for action in ("tap","retap"):
+            diameters.clear()
+            f.click(swatch)
+            yield .75
+            assert diameters and max(diameters)-diameters[-1]>1.,(action,diameters)
+            report[action+"_expansion"] = round(max(diameters)-diameters[-1],2)
+    finally:
+        p._grip_box = grip
     assert len(item.selections) == 1 and not f.grade.light_edits(settings)
     assert np.array_equal(base, viewer())
     path = (*target, 0, source)
@@ -1222,9 +1243,53 @@ def curves_after_light(index):
     yield .6
 
 
+def open_settings(p, ui):
+    p._act(f.ctx, ("close_advanced",))
+    p._act(f.ctx, ("tab", 0))
+    ui.open.update(light=False, levels=False, gradients=False, effects=True, background=False)
+    f.area.tag_redraw()
+    yield .65
+    main = ui.box
+    width = next((w/ui.overlay_scale for k,x,y,w,*_ in ui.hits if k==("open_settings",)), 0)
+    p._act(f.ctx, ("open_settings",))
+    f.area.tag_redraw()
+    yield .55
+    info = f.result["settings_window"] = dict(button_width=round(width,2), open=bool(ui.settings_box))
+    if ui.settings_box:
+        info["closed_sections_height"] = round(ui.settings_box[3]/ui.overlay_scale,2)
+        p._act(f.ctx, ("settings_fold",))
+        f.area.tag_redraw()
+        yield .55
+        info["folded_height"] = round(ui.settings_box[3]/ui.overlay_scale,2)
+        p._act(f.ctx, ("settings_fold",))
+        f.area.tag_redraw()
+        yield .55
+    previous = None
+    visits = f.result["settings"] = {}
+    for key, control in (("color_management", "view"), ("storage", "dir_text"),
+                         ("render_passes", "mask_size"), ("preferences", "animation_speed")):
+        if previous:
+            p._set_section_open(previous, False)
+        p._set_section_open(key, True)
+        f.area.tag_redraw()
+        yield .55
+        visits[key] = any(k == (control,) for k, *_ in ui.hits)
+        if key == "preferences":
+            info["interface_scale"] = any(k == ("interface_scale",) for k, *_ in ui.hits)
+            info["speed"] = ui.anim.speed
+        bpy.ops.screen.screenshot(filepath=str(f.output.with_suffix(f".settings-{key}.png")))
+        previous = key
+    info["main_stationary"] = bool(np.allclose(main,ui.box,atol=.5))
+
+
 def exercise():
     p, ui, scene, settings = f.p, f.p.ui, f.scene, f.settings
     interactive = os.environ.get("CF_TEST_INTERACTIVE") == "1"
+    if interactive and os.environ.get("CF_TEST_EXPORT"):
+        # Manual scenes live in scratch. Save user images beside the original project.
+        exports = f.Path(os.environ["CF_TEST_EXPORT"])
+        exports.mkdir(exist_ok=True)
+        settings.export_dir = str(exports)
     scene.render.engine = "CYCLES"
     scene.cycles.samples = 512
     if os.environ.get("CF_SELECTION_PRECISION") == "FULL":
@@ -1236,7 +1301,6 @@ def exercise():
     layer.use_pass_cryptomatte_object = True
     settings.layer = "CryptoObject"
     settings.light_pass = True
-    settings.light_transmission = True
     glass = glass_accent(scene)
     layer.update_render_passes()
     bpy.ops.render.render()
@@ -1252,11 +1316,13 @@ def exercise():
     ui.folded = False
     if interactive:
         ui.open.update(mask_tune=False, mask_selection=True, mask_levels=False)
-    f.area.tag_redraw()
-    yield .45
-    if ui.tab != "mask":
-        f.click(("tab", 1))
-        yield .55
+        p._act(f.ctx, ("tab", 1))
+    else:
+        f.area.tag_redraw()
+        yield .45
+        if ui.tab != "mask":
+            f.click(("tab", 1))
+            yield .55
     influence = dict(zip(session.names, session.influence))
     f.result.update(influence=influence, samples=scene.cycles.samples, masks=len(settings.items),
                     transmission=session.transmission, stress=stress)
@@ -1280,30 +1346,44 @@ def exercise():
     if interactive and available:item = settings.items[glass]
     index = settings.items.find(item.name)
     ui.list_top = max(0, index - 1)
-    f.area.tag_redraw()
-    yield .5
-    f.click(("mask", index))
-    yield .45
-    if stress:
-        yield from curves_after_light(index)
     target = settings.layer, item.name
-    buttons = [h for h in ui.hits if h[0][0] == "advanced"]
-    assert len(buttons) == 1 and buttons[0][0] == ("advanced", *target), buttons
-    button = buttons[0]
-    feather = next(h for h in ui.hits if h[0][-1] == "feather" and h[0][0] == "slider")
-    assert button[2] > feather[2] and button[3] >= (p.WIDTH-2*p.design.HEADER_INSET-1)*ui.overlay_scale
-    f.click(("advanced", *target))
-    yield .6
-    assert ui.advanced == target and ui.advanced_box
-    assert not any(h[0] == ("side_fold",) for h in ui.hits)
-    f.hit(("close_advanced",))
     profile = profiles[item.name]
-    keys = check_pass_rows(target, profile.visible(item, False))
     path = ("light", *target)
-    for k in keys:
-        f.hit(("slider", *path, "light_" + k))
-        f.hit(("light_color", *target, k))
+    if interactive:
+        # Manual launch must not depend on the row being visible, uncovered
+        # or painted before a fixed timer expires. Use the same click actions.
+        p._act(f.ctx, ("mask", index))
+        p._act(f.ctx, ("advanced", *target))
+        deadline = time.monotonic()+30
+        while not ui.advanced_box or not ui.advanced_hits:
+            assert time.monotonic()<deadline, "Edit Lighting has not drawn yet"
+            f.area.tag_redraw()
+            yield .05
+        keys = [k for k,_ in p._LIGHT_LABELS if k in profile.visible(item, False)]
+    else:
+        f.area.tag_redraw()
+        yield .5
+        f.click(("mask", index))
+        yield .45
+        if stress:
+            yield from curves_after_light(index)
+        buttons = [h for h in ui.hits if h[0][0] == "advanced"]
+        assert len(buttons) == 1 and buttons[0][0] == ("advanced", *target), buttons
+        button = buttons[0]
+        feather = next(h for h in ui.hits if h[0][-1] == "feather" and h[0][0] == "slider")
+        assert button[2] > feather[2] and button[3] >= (p.WIDTH-2*p.design.HEADER_INSET-1)*ui.overlay_scale
+        f.click(("advanced", *target))
+        yield .6
+        assert ui.advanced == target and ui.advanced_box
+        assert not any(h[0] == ("side_fold",) for h in ui.hits)
+        f.hit(("close_advanced",))
+        keys = check_pass_rows(target, profile.visible(item, False))
+        for k in keys:
+            f.hit(("slider", *path, "light_" + k))
+            f.hit(("light_color", *target, k))
     f.result.update(target=item.name, controls=keys, ready=True)
+    if interactive and os.environ.get("CF_TEST_SETTINGS") == "1":
+        yield from open_settings(p, ui)
     bpy.ops.screen.screenshot(filepath=str(f.output.with_suffix(".open.png")))
     if not interactive:
         before=ui.advanced_box
@@ -1425,6 +1505,20 @@ def exercise():
     yield .5
     assert p._wheel_active(ui)
     wheel = ui.sheet[3]
+    original_box = ui.sheet_box
+    for channel in (chosen,chosen,*keys,chosen):
+        key = ("light_color", *target, channel)
+        previous = ui.sheet
+        f.g.invoke(None,f.ctx,f.event(*f.hit(key)))
+        assert ui.sheet is previous, "Swatch press closed the picker"
+        f.g.exit(None,f.ctx,False)
+        if previous[0][1:]==key:
+            assert ui.sheet is previous, "Same swatch reopened the picker"
+        assert ui.sheet[3] is wheel and wheel["target"]==(path,"light_color_"+channel)
+        assert tuple(wheel["rgb"])==tuple(getattr(item,"light_color_"+channel))
+        yield .04
+        assert np.allclose(ui.sheet_box,original_box,atol=.5) and not ui.fading_sheet
+    f.result["picker_retarget"]=True
     wheel_generation = f.grade._compositing["started"]
     wheel_draws = preview.draws
     w = f.hit(("wheel_channel", 1), .15)

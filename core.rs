@@ -418,7 +418,7 @@ pub extern "C" fn panel_motion(t: f64) -> f64 {
     1. - (1. - t).powi(4) * (1. + 4. * t)
 }
 
-// 1:1 pointer tracking with a soft detent, zero dead travel at either limit.
+// Distance in logical track pixels. Keep the release gradual outside the grip.
 #[no_mangle]
 pub extern "C" fn cf_drag(value: f64, lo: f64, hi: f64, width: f64, fine: u8) -> f64 {
     if ![value, lo, hi, width].iter().all(|v| v.is_finite()) || lo > hi || width < 0. {
@@ -429,7 +429,7 @@ pub extern "C" fn cf_drag(value: f64, lo: f64, hi: f64, width: f64, fine: u8) ->
         return x;
     }
     let d = x.abs() * width / (hi - lo);
-    let t = ((d - 2.5) / 3.).clamp(0., 1.);
+    let t = ((d - 4.) / 5.).clamp(0., 1.);
     x * t * t * (3. - 2. * t)
 }
 // Damped travel for the segmented control. Never used for color or opacity.

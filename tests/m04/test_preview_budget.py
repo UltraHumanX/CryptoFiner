@@ -193,9 +193,22 @@ class ObjectCurveReplay(unittest.TestCase):
                                    g_highlights=0, g_shadows=0, g_whites=0, g_blacks=0, g_temperature=0,
                                    g_tint=0, g_brightness=0, g_contrast=0, g_gamma=1, g_offset=0, grain=0,
                                    level_black=0, level_white=100, level_middle=1, vignette=0,
-                                   vignette_size=0, vignette_soft=1)
+                                   vignette_enabled=False, vignette_size=0, vignette_soft=1)
         self.scene = SimpleNamespace(crypto_color=settings)
         self.state = dict(colorspace=(), raw_masks=[(it.name, (2, 1, 0, 0), (3, 4)) for it in items])
+
+    def test_vignette_switch_preserves_raw_parameters(self):
+        s = self.scene.crypto_color
+        s.vignette, s.vignette_size, s.vignette_soft = -50., 75., 25.
+        self.state.update(curve_rows={})
+        def vignette():
+            return tuple(self.env["parameters"](self.scene, self.state)[7, 0, :3])
+        self.assertEqual(vignette()[0], 0.)
+        s.vignette_enabled = True
+        self.assertEqual(vignette(), (-.5, .75, 4.))
+        s.vignette_enabled = False
+        self.assertEqual(vignette()[0], 0.)
+        self.assertEqual((s.vignette, s.vignette_size, s.vignette_soft), (-50., 75., 25.))
 
     def test_ordered_levels_skip_neutral_and_disabled_masks(self):
         a, b, c, d = self.scene.crypto_color.items

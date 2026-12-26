@@ -120,7 +120,7 @@ class LightBypass(unittest.TestCase):
         item = SimpleNamespace(enabled=True, light_enabled=False, light_diffuse_direct=125.,
                                light_color_diffuse_direct=(1.,)*3, light_transmission_direct=100.,
                                light_color_transmission_direct=(1., .5, 1.))
-        settings = SimpleNamespace(light_pass=True, compare=False, items=[item], id_data=object())
+        settings = SimpleNamespace(light_pass=True, items=[item], id_data=object())
         render = SimpleNamespace(outputs={name: SimpleNamespace(enabled=True)
                                           for names in passes.values() for name in names})
         session = SimpleNamespace(transmission=True)
@@ -135,7 +135,9 @@ class LightBypass(unittest.TestCase):
             self.assertEqual(candidate(retained), retained)
             self.assertFalse(candidate(repr([(0, "selection", 1)])))
             self.assertFalse(candidate(repr([(0, "diffuse_direct"), (1, "transmission_direct")])))
-            for target, attr, value in ((settings, "compare", True), (settings, "light_pass", False),
+            settings.compare = True  # Legacy saved value must be inert.
+            self.assertEqual(candidate(retained), retained)
+            for target, attr, value in ((settings, "light_pass", False),
                                         (item, "enabled", False), (item, "light_enabled", True),
                                         (item, "light_diffuse_direct", 100.), (session, "transmission", False),
                                         (render.outputs["Tint"], "enabled", False)):

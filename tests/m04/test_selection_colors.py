@@ -118,3 +118,22 @@ class SelectionColors(unittest.TestCase):
         rule.strength = 0.
         self.assertIsNone(colors.active_color(rule,source))
         self.assertFalse(colors.edit(SimpleNamespace(selections=[rule])))
+
+
+class CroppedInfluence(unittest.TestCase):
+    def test_offset_sparse_coverage_and_fallback(self):
+        shape = (7, 13)
+        ones = np.ones(shape, np.float32)
+        value = np.arange(ones.size, dtype=np.float32).reshape(shape)
+        planes = dict.fromkeys(mix.REQUIRED, (ones,)*3)
+        planes["Diffuse Direct"] = (value,)*3
+        mixer = mix.Mixer(SimpleNamespace(combined=(ones,)*4, passes=planes))
+        mixer._rows = 2
+        box = slice(1,6), slice(3,12)
+        mask = np.zeros((5,9), np.float32)
+        mask[0,3] = mask[4,5] = 1.
+        mask[3,7] = .5
+        a,b,c = mixer.influence([(mask,box), (mask*.5,box), (mask*0,box)])
+        self.assertEqual(a["diffuse_direct"], value[box][mask==1].mean(dtype=np.float64))
+        self.assertEqual(b["diffuse_direct"], value[box][mask>0].mean(dtype=np.float64))
+        self.assertFalse(any(c.values()))

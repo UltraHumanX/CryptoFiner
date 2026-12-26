@@ -66,6 +66,11 @@ def exercise():
         assert abs(sizes[-1][2]-rest)<.05,(ratio,rest,sizes[-1][2],p.ui.hover)
         for distance,low,high in ((1220,-2,2),(1040,2,7),(618,35,45),(32,76,84)):
             near=x-round(distance*ratio)
+            # On Retina the 16px sample can be inside the divider itself.
+            # Check both the grip and an actual outside point at this zoom.
+            if x-near < 13*u-.5:
+                assert p._find(near,y)[0]==key
+                near=x-round(13*u+3)
             g.test_select(None,ctx,(near,y))
             assert p.ui.hover!=key and p._find(near,y)[0]!=key
             yield .18
@@ -131,6 +136,12 @@ def exercise():
     p._inspect(f.settings,path)
     f.area.tag_redraw()
     yield .7
+    # A two-card panel may occlude the wipe in a compact Image Editor.
+    if p._inside(p.ui.side_box,x0+(x1-x0)*target,centers[-1]):
+        _,bottom,width,height=p.ui.side_box
+        p._place_window(("side_drag",),8*u,bottom,width,height,u)
+        f.area.tag_redraw()
+        yield .45
     x,y=f.hit(key)
     point=(x-100,y+90)
     p.ui.keep_hover=f.time.perf_counter()+1.

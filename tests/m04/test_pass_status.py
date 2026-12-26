@@ -37,7 +37,7 @@ class PassStatus(unittest.TestCase):
         self.images = Images({"Render Result": self.image})
         self.env = dict(bpy=NS(data=NS(images=self.images)), rendering=Mock(return_value=False),
                         _render_failed=False, re=re, grade=NS(view_layer=lambda scene, layer: layer))
-        load(self.env, "ops.py", {"_BASE_FLAGS", "_LIGHT_FLAGS", "_TRANSMISSION_FLAGS", "_PASS_FLAGS",
+        load(self.env, "ops.py", {"_BASE_FLAGS", "_LIGHT_FLAGS", "_PASS_FLAGS",
                                  "lighting", "_retained_lighting", "PASS_PROPS", "_render_config", "_pass_data",
                                  "NO_RENDER", "_pass_source", "_needs_uv", "_pass_requirements",
                                  "_enable_flags", "enable_required", "missing_passes", "pass_status",
@@ -153,26 +153,22 @@ class PassStatus(unittest.TestCase):
         self.env["_can_read"] = lambda scene: False
         self.assertIsNone(current(self.scene))
 
-    def test_transmission_flags_are_separate_and_toggles_preserve_valid_data(self):
+    def test_light_passes_include_transmission_and_preserve_valid_data(self):
         configure = self.env["configure_lighting"]
-        base = self.env["_LIGHT_FLAGS"]
-        glass = self.env["_TRANSMISSION_FLAGS"]
-        self.layer.use_pass_shadow_catcher = False
-        for prop in (*base.values(), *glass.values()):
+        flags = self.env["_LIGHT_FLAGS"]
+        glass = [name for name in flags if name.startswith("Transmission ")]
+        self.assertEqual(len(glass), 3)
+        base = [name for name in flags if name not in glass]
+        self.layer.cycles = NS(use_pass_shadow_catcher=False)
+        for prop in flags.values():
             setattr(self.layer, prop, False)
-        self.settings.light_transmission = True
         self.assertFalse(configure(self.context))
         self.assertTrue(self.enable())
-        self.assertFalse(any(getattr(self.layer, p) for p in (*base.values(), *glass.values())))
+        self.assertFalse(any(getattr(self.layer, p) for p in flags.values()))
         self.settings.light_pass = True
-        self.settings.light_transmission = False
         self.assertTrue(configure(self.context))
-        self.assertFalse(any(getattr(self.layer, p) for p in glass.values()))
-        self.settings.light_transmission = True
-        self.assertEqual(self.env["missing_passes"](self.context), list(glass))
-        self.assertTrue(configure(self.context))
-        self.assertTrue(all(getattr(self.layer, p) for p in glass.values()))
-        self.assertFalse(self.layer.use_pass_shadow_catcher)
+        self.assertTrue(all(getattr(self.layer, p) for p in flags.values()))
+        self.assertFalse(self.layer.cycles.use_pass_shadow_catcher)
         self.data(*("Beauty." + name for name in base))
         self.assertEqual(self.state(), "STALE")
         self.data(*("Beauty." + name for name in (*base, *glass)))

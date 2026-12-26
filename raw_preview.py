@@ -202,7 +202,8 @@ def parameters(scene,state):
     level_scale=1./max((s.level_white-s.level_black)/100.,.01)
     p[5,0]=(s.g_brightness,2.**(s.g_contrast/50.),level_scale,-s.level_black/100.*level_scale)
     p[6,0]=(s.g_gamma,s.g_offset*grade.LIFT,s.level_middle,s.grain/100.)
-    p[7,0]=(s.vignette/100.,s.vignette_size/100.,100./s.vignette_soft,0.)
+    if s.vignette_enabled:
+        p[7,0]=(s.vignette/100.,s.vignette_size/100.,100./s.vignette_soft,0.)
     rows=state['curve_rows']
     p[8,0]=(log_scale,log_shift,0.,float(None in rows))
     bloom=bloom_values(s)

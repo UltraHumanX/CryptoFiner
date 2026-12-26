@@ -1,6 +1,7 @@
 """BG Override array tests. Also run this file with Blender -b --factory-startup -P."""
 from pathlib import Path
 from types import SimpleNamespace
+from unittest.mock import patch
 import sys
 import tempfile
 import unittest
@@ -103,7 +104,34 @@ def blender_checks():
                     if selection and kind == "SOLID":
                         np.testing.assert_array_equal(copied[0, 0], [0, 0, 1, 1])
             assert source.pixels[:] == original
+        # Use the same operator as the file browser. A format change must
+        # neither leave a doubled suffix nor modify the scene's render output.
+        config = scene.render.image_settings
+        keys = ("file_format", "color_depth", "color_mode", "compression", "quality",
+                "tiff_codec", "exr_codec", "color_management")
+        previous = tuple(getattr(config, k) for k in keys)
+        bg.paint = "SOLID"
         bg.image = None
+        with patch.object(ops, "graded_image", return_value=source):
+            for kind, suffix in ops.EXPORT_EXTENSIONS.items():
+                bg.include_output = kind not in ops.LINEAR_FORMATS
+                dest = Path(folder) / (kind + ".png")
+                path = dest.with_suffix(suffix)
+                assert bpy.ops.crypto_color.save_as(filepath=str(dest),file_format=kind)=={"FINISHED"}, (kind,addon.panel.ui.feedback)
+                assert Path(ops.last_saved)==path and path.is_file(), (kind,ops.last_saved)
+                assert path == dest or not dest.exists()
+                assert tuple(getattr(config, k) for k in keys)==previous
+                assert source.pixels[:]==original
+                saved = ops._load_display(str(path))
+                assert saved.shape == (1, 3, 4)
+                if kind=="OPEN_EXR":
+                    np.testing.assert_array_equal(saved[0,0], [2, .25, 0, 1])
+                if kind in {"PNG","TIFF"}:
+                    np.testing.assert_allclose(saved[0,2],[0,0,1,1],atol=2/65535)
+                    np.testing.assert_allclose(saved[0,0],baseline[0,0],atol=2/65535)
+            assert not any(image.name.startswith("CryptoFiner Export") for image in bpy.data.images)
+            assert ops.export_path("frame.jpg","OPEN_EXR")=="frame.exr"
+            assert ops.export_path("frame.v03","JPEG")=="frame.v03.jpg"
         bpy.data.images.remove(source)
         blend = str(Path(folder) / "output.blend")
         for enabled in (True, False):

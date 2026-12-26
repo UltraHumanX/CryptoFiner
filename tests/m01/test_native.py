@@ -206,6 +206,19 @@ for actual, fallback in zip(native_result,fallback_result):
 assert native.drag(1,2,1,100) == 0
 for backend in (None,lib):
     native.lib = backend
+    for sign in (-1.,1.):
+        samples=[]
+        for quarter in range(249):
+            distance=quarter*.25
+            x=sign*distance/62.
+            value=native.drag(x,-1.,1.,124.)
+            assert value==lib.cf_drag(x,-1.,1.,124.,0)
+            assert native.drag(x,-1.,1.,124.,True)==x
+            if distance<=4.:assert value==0.
+            elif distance<9.:assert 0.<abs(value)<abs(x)
+            else:assert value==x
+            samples.append(abs(value))
+        assert samples==sorted(samples)
     try:
         native.masks({"i":np.zeros(1,np.float32),"a":np.zeros(1,np.float32)},
                      [("i","a")],{},1,counted)

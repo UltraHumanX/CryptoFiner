@@ -11,7 +11,8 @@ def exercise():
     f.area.spaces.active.image=f.bpy.data.images["Render Result"]
     ui.tab="picture"
     ui.open["light"]=False
-    ui.open["settings"]=True
+    p._act(ctx,("open_settings",))
+    p._set_section_open("preferences",True)
     f.area.tag_redraw()
     yield .7
     key=("interface_scale",)
@@ -35,6 +36,9 @@ def exercise():
     entry.module=p.__package__
     try:
         assert entry.preferences.interface_scale==default
+        assert entry.preferences.animation_speed=="1"
+        p._set_preference(ctx,"animation_speed","1.25")
+        assert entry.preferences.animation_speed=="1.25" and ui.anim.speed==1.25
         f.click(("compare_magnet",))
         yield .2
         assert not entry.preferences.compare_magnet
@@ -42,8 +46,9 @@ def exercise():
         assert all(k[0]!="magnet_distance" for k,*_ in p.ui.hits)
         p._set_scale(ctx,110)
         assert entry.preferences.interface_scale==110 and p._scale_percent(ctx)==110
-        p._act(ctx,("reset","settings"))
+        p._act(ctx,("reset","preferences"))
         assert entry.preferences.interface_scale==default
+        assert entry.preferences.animation_speed=="1" and ui.anim.speed==1.
         assert entry.preferences.compare_magnet
     finally:
         ctx.preferences.addons.remove(entry)

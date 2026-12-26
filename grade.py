@@ -60,7 +60,7 @@ EFFECT_NAME = "Crypto Color"
 EFFECT_KEY = "ccb_effect"  # Blender 5.3+: the node tree is our own effect in the scene's stack
 GROUP_KEY = "ccb_generated_group"
 SLOT_KEY = "ccb_effect_slot"
-GRAPH_REVISION = 16
+GRAPH_REVISION = 17  # Rebuild saved graphs without the old Original preview branch.
 # Blender 5.3 composites with a stack of effects, each a node tree fed by the one
 # before it (the first by the render); 5.2 has one node tree per scene.
 EFFECTS = "compositor_effects" in bpy.types.Scene.bl_rna.properties
@@ -753,7 +753,7 @@ def light_gain(item, key):
 
 
 def light_edits(settings):
-    if not getattr(settings, "light_pass", False) or settings.compare:
+    if not getattr(settings, "light_pass", False):
         return ()
     from . import selection_colors
     edits = []
@@ -917,7 +917,7 @@ def _set_light_weight(socket, delta):
 
 def _bypassed_light_stack(settings, render, old):
     """Keep only an exact single-object chain disabled by its Light toggle."""
-    if not settings.light_pass or settings.compare:
+    if not settings.light_pass:
         return ""
     terms = [(i, key) for i, item in enumerate(settings.items) if item.enabled and not item.light_enabled
              for key in LIGHT_PASSES if getattr(item, "light_muted_" + key, False)
@@ -1051,7 +1051,7 @@ def _sync_lighting(tree, nodes, render, settings):
     add = nodes[PREFIX + "Glare Add"]
     connect(source, glare.inputs["Image"])
     connect(source, next(s for s in add.inputs if s.name == "A" and s.type == "RGBA"))
-    if not _glowing(settings):
+    if not settings.glare:
         connect(source, nodes[PREFIX + "Straight"].inputs[0])
     # While bypassed the original source feeds Glare and Straight directly.
     # A reset, changed pass set or invalid session retires the disconnected nodes.
@@ -1162,10 +1162,6 @@ def set_curve(scene, stored, *, refresh=True, index=None):
         # A global curve can finish Reset All. Only a single object's
         # curve is independent of the other grading and lighting controls.
         request(scene, ("curve", index) if index is not None else None)
-
-
-def _glowing(settings):
-    return settings.glare and not settings.compare  # Before shows the render as it was
 
 
 def _add_glare(tree, source, render):
@@ -1610,8 +1606,8 @@ def rebuild(scene):
     # must not rebuild masks, curves and all object effects.
     glow, glow_alpha = _add_glare(tree, source, render)
     tree.pop("cf_light_stack", None)
-    tree["cf_bloom_connected"] = _glowing(settings)
-    if _glowing(settings):
+    tree["cf_bloom_connected"] = settings.glare
+    if settings.glare:
         source, picture_alpha = glow, glow_alpha
     straight = _alpha_convert(tree, "Straight", "To Straight", source)
     # Alpha 1 all the way to «Alpha», which puts the render's back. In Blender 5.3 a soft
@@ -1743,14 +1739,9 @@ def rebuild(scene):
     last=grain_out
     tree["cf_stack"]=_stack_key(settings,render)
     tree["cf_graph_revision"] = GRAPH_REVISION
-    clean = _view_node(tree, "Before", settings, scene_exposure.outputs[0])
-    compare, a, b, out = _mix(tree)
-    compare.name = PREFIX + "Compare"
-    tree.links.new(last, a)
-    tree.links.new(clean.outputs[0], b)
     scene_gamma = tree.nodes.new("ShaderNodeGamma")
     scene_gamma.name = PREFIX + "Scene Gamma"
-    tree.links.new(out, scene_gamma.inputs[0])
+    tree.links.new(last, scene_gamma.inputs[0])
     alpha = tree.nodes.new("CompositorNodeSetAlpha")
     alpha.name = PREFIX + "Alpha"
     alpha.inputs["Type"].default_value = "Replace Alpha"
@@ -1866,7 +1857,7 @@ def _sync_tones(node, highlights, shadows, whites=0.0, blacks=0.0, middle=0.0, a
 
 
 def _sync_vignette(node, settings):
-    _mute(node, settings.vignette == 0)
+    _mute(node, not settings.vignette_enabled or settings.vignette == 0)
     if not node.mute:
         amount = 1.0 + settings.vignette / 100.0
         _put(node.inputs["Tint"], (amount, amount, amount, 1.0))
@@ -1911,7 +1902,7 @@ def _sync_glare(nodes, settings):
     global _writes
     glare = nodes[PREFIX + "Glare"]
     tree = glare.id_data
-    enabled = _glowing(settings)
+    enabled = settings.glare
     if tree.get("cf_bloom_connected") != enabled:
         if enabled:
             source = nodes[PREFIX + "Glare Picture"].outputs[0]
@@ -1968,8 +1959,10 @@ def sync(scene, removed=(), *, moved=None):
     wanted += ["Fill %d" % i for i in range(len(settings.items))]
     wanted += [f"{name} {i}" for i in range(len(settings.items))
                for name in ("Levels", "Levels Middle", "Curves", "Levels Mix")]
-    wanted += ["Grain","Exposure", "Compare", "Picture grad2", "Tones", "Curves", "Vignette", "Log Out"]
-    if _legacy_vibrance(nodes) or any(PREFIX + name not in nodes for name in wanted) or any(PREFIX + name not in nodes for name in ("Glare", "Glare Picture", "Glare Alpha", "Straight", "Alpha")):
+    wanted += ["Grain","Exposure", "Scene Gamma", "Picture grad2", "Tones", "Curves", "Vignette", "Log Out"]
+    if (tree.get("cf_graph_revision") != GRAPH_REVISION or _legacy_vibrance(nodes)
+            or any(PREFIX + name not in nodes for name in wanted)
+            or any(PREFIX + name not in nodes for name in ("Glare", "Glare Picture", "Glare Alpha", "Straight", "Alpha"))):
         rebuild(scene)
         return
 
@@ -2007,8 +2000,7 @@ def sync(scene, removed=(), *, moved=None):
     _mute(balance, settings.g_temperature == 0 and settings.g_tint == 0)
     _put(nodes[PREFIX + "Exposure"].inputs["Exposure"], settings.g_exposure)
 
-    for name in ("View", "Before"):
-        _set_view(nodes[PREFIX + name], settings)
+    _set_view(nodes[PREFIX + "View"], settings)
     for node in _raw_group().nodes:
         if node.bl_idname == "CompositorNodeConvertToDisplay":
             _set_view(node, settings)
@@ -2073,9 +2065,6 @@ def sync(scene, removed=(), *, moved=None):
     grain=nodes[PREFIX+"Grain"]
     _put(grain.inputs[0],settings.grain/100.)
     _mute(grain,settings.grain==0.)
-    compare = nodes[PREFIX + "Compare"]
-    _put(compare.inputs[0], 1.0)
-    _mute(compare, not settings.compare)  # muted, the clean branch isn't computed at all
 
 
 def set_viewports(mode):

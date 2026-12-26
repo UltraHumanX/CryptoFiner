@@ -179,3 +179,45 @@ class LightWarmup(unittest.TestCase):
         next_value = float(np.nextafter(np.float32(.1), np.float32(1)))
         write(weight, (next_value, .2, .3))
         self.assertEqual(weight.default_value[0], next_value)
+
+    def test_background_editor_does_not_upload_competing_light_planes(self):
+        viewer = object()
+        settings = SimpleNamespace(glare=False)
+        ctx = SimpleNamespace(scene=SimpleNamespace(crypto_color=settings),
+                              space_data=SimpleNamespace(image=viewer))
+        ui = SimpleNamespace(press=None, tab="mask", advanced=("CryptoObject", "card"))
+        warm = Mock(return_value=True)
+        key = object()
+        env = functions("drag_preview.py", {"warmup"}, __package__="warm_fixture",
+                        grade=SimpleNamespace(busy=lambda: False),
+                        ops=SimpleNamespace(raw_preview_source=True, rendering=lambda: False,
+                                            viewer_image=lambda: viewer),
+                        _check_viewer=Mock(), _reuse=None, _picked_fill=None, _deleted_fill=None,
+                        _retain_siblings=Mock(), _refresh_global_gradient=Mock(), _prune_ready=Mock(),
+                        _ready={"global": (key, {})}, _ready_key=Mock(return_value=key),
+                        _ready_slot=Mock(return_value="global"), _needs_warm=Mock(return_value=False),
+                        _warm_target=Mock(return_value=None), _object_warm_target=Mock(),
+                        _layer_warm_target=Mock(), _global_layer_warm_target=Mock(), _warm_lighting=warm)
+        package = SimpleNamespace(raw_preview=SimpleNamespace(key=lambda _: "test"))
+        cache = {("drag_raw", False, "test"): True}
+        with patch.dict("sys.modules", warm_fixture=package):
+            env["warmup"](ctx, ui, cache, global_only=True)
+            env["warmup"](ctx, ui, cache, blend_path=("picture",))
+            warm.assert_not_called()
+            self.assertTrue(env["warmup"](ctx, ui, cache))
+            warm.assert_called_once()
+
+    def test_focus_returns_when_previous_viewer_closes(self):
+        viewer = object()
+        view = SimpleNamespace(region=42, anim=SimpleNamespace(settled=lambda: True))
+        region = SimpleNamespace(type="WINDOW", as_pointer=lambda: 42)
+        area = SimpleNamespace(type="IMAGE_EDITOR", regions=[region],
+                               spaces=SimpleNamespace(active=SimpleNamespace(image=viewer)))
+        window = SimpleNamespace(screen=SimpleNamespace(areas=[area]))
+        ctx = SimpleNamespace(space_data=area.spaces.active,
+                              window_manager=SimpleNamespace(windows=[window]))
+        env = functions("panel.py", {"_preview_can_warm"}, ops=SimpleNamespace(viewer_image=lambda: viewer),
+                        _views={}, _active_regions=set(), _preview_focus_region=99,
+                        _tab_motion_active=lambda _: False)
+        self.assertTrue(env["_preview_can_warm"](ctx, view))
+        self.assertEqual(env["_preview_focus_region"], 42)

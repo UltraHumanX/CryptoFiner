@@ -268,7 +268,6 @@ def _targets(work, count):
 
 def warm_next(state, cache, session, index, keys):
     """Prime one missing plane in the largest resident priority prefix."""
-    cache.pop("light_warming", None)
     pool, work = _resources(state, cache, session)
     box = _crop(state, session, index)
     if box is None:
@@ -280,19 +279,14 @@ def warm_next(state, cache, session, index, keys):
     capacity = (_INPUT_BYTES // pixels - 4) // 16
     inputs = pool["inputs"]
     missing = None
-    pending = 0
     for key in keys[:max(0, capacity)]:
-        if not work["targets"] or (index, box) not in inputs or (key, box) not in inputs:
-            pending += 1
-            if missing is None:
-                missing = key
+        if missing is None and (not work["targets"] or (index, box) not in inputs or (key, box) not in inputs):
+            missing = key
         if (key, box) in inputs:
             inputs.move_to_end((key, box))
     if missing is None:
         return False
     warm(state, cache, session, index, missing)
-    if pending > 1:
-        cache["light_warming"] = id(session), index
     return True
 
 
