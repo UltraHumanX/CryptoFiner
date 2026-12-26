@@ -96,7 +96,7 @@ def edit(item):
         rgb = replacement(rule)
         if rgb == display(source) or max(source) <= .001:
             continue
-        from .grade import _linear
+        from .grade import _linear, light_gain
         target = tuple(_linear(v) for v in rgb)
         rules.append((source, target, *bounds(rule), rule.strength*.01))
         if len(rules) == LIMIT:
@@ -105,7 +105,7 @@ def edit(item):
         def gains(key):
             if not item.light_enabled:
                 return (1., 1., 1.)
-            gain = getattr(item, "light_diffuse_" + key)*.01
+            gain = light_gain(item, "diffuse_" + key)*.01
             return tuple(_linear(v)*gain for v in getattr(item, "light_color_diffuse_" + key))
         return gains("direct"), gains("indirect"), tuple(rules)
     return ()

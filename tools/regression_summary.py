@@ -293,6 +293,13 @@ def summarize(folder):
                     errors[key + "-advanced"] = "Missing object lighting checks"
                 motion = data.get("light_motion", {})
                 summary["advanced"].update(pass_drags=data.get("pass_drags"), raw_max=data.get("raw_max"))
+                if data.get("mute") and data.get("solo") and data.get("window_drag"):
+                    mute, solo, windows = data["mute"], data["solo"], data["window_drag"]
+                    summary["advanced"].update(mute=mute, solo=solo, window_drag=windows)
+                    drift = max(row["neighbor_px"] for row in windows.values())
+                    lines.append(f"Mute restored exact pixels: {mute['restored']}, "
+                                 f"Solo: {len(solo['scrub'])} pass changes, "
+                                 f"{len(windows)} window drags, largest neighbor shift {drift:.2f} px")
                 switches = data.get("switch_ms")
                 if switches:
                     summary["advanced"]["switch_ms"] = switches

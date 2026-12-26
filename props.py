@@ -152,6 +152,13 @@ class CCB_Mask(bpy.types.PropertyGroup):
                                 description="Values above one brighten the image")
     curves: StringProperty()  # Four RGB mapping curves, carried with the object across mask reordering.
     light_enabled: BoolProperty(name="Light Pass", default=True, update=_grade_update)
+    light_muted_diffuse_direct: BoolProperty(name="Mute Direct Light", default=False, update=_grade_update)
+    light_muted_diffuse_indirect: BoolProperty(name="Mute Bounce Light", default=False, update=_grade_update)
+    light_muted_glossy_direct: BoolProperty(name="Mute Highlights", default=False, update=_grade_update)
+    light_muted_glossy_indirect: BoolProperty(name="Mute Reflections", default=False, update=_grade_update)
+    light_muted_transmission_direct: BoolProperty(name="Mute Transmission Direct", default=False, update=_grade_update)
+    light_muted_transmission_indirect: BoolProperty(name="Mute Transmission Indirect", default=False, update=_grade_update)
+    light_muted_emission: BoolProperty(name="Mute Emission", default=False, update=_grade_update)
     light_diffuse_direct: _light_gain("Direct Light")
     light_diffuse_indirect: _light_gain("Bounce Light")
     light_glossy_direct: _light_gain("Highlights")

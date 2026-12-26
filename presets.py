@@ -179,6 +179,11 @@ def _validate(values, look):
         raise ValueError("Expected a preset object")
     values.pop("g_vibrance", None)
     values.pop("vibrance", None)
+    if not look:
+        # Older recipes supplied gains without a separate mute flag.
+        for key in grade.LIGHT_PASSES:
+            if "light_" + key in values:
+                values.setdefault("light_muted_" + key, False)
     owner = props.CCB_Settings if look else props.CCB_Mask
     gradients = []
     for key, value in values.items():

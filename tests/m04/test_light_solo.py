@@ -16,9 +16,74 @@ ROOT = Path(__file__).resolve().parents[2]
 def definitions(filename, names, **env):
     source = ROOT / filename
     body = [node for node in ast.parse(source.read_text(encoding="utf-8")).body
-            if isinstance(node, ast.FunctionDef) and node.name in names]
+            if isinstance(node, (ast.FunctionDef, ast.ClassDef)) and node.name in names]
     exec(compile(ast.Module(body=body, type_ignores=[]), str(source), "exec"), env)
     return env
+
+
+class PassGesture(unittest.TestCase):
+    def setUp(self):
+        self.item = SimpleNamespace(light_muted_emission=False, as_pointer=lambda: 17)
+        self.scene = SimpleNamespace(crypto_color=object(), session_uid=88, is_editable=True)
+        self.context = SimpleNamespace(scene=self.scene)
+        self.key = ("light_solo", "CryptoObject", "card", "emission")
+        self.other = (*self.key[:-1], "diffuse_indirect")
+        self.session = object()
+        data = (3, id(self.session))
+        self.view = SimpleNamespace(advanced=self.key[1:3], press=self.key, press_data=data,
+                                    press_version=3, size_hidden=False, mouse=(15,20),
+                                    hits=[(self.key, 5,10,20,20,data), (self.other, 5,70,20,20,data),
+                                          (("light_color", *self.key[1:]), 5,40,20,20,data)])
+        self.clock = Mock(return_value=10.)
+        self.ops = SimpleNamespace(rendering=lambda:False, reading="", mask_map_version=3,
+                                   lighting_for=lambda _:self.session)
+        self.env = definitions("panel.py", {"_PassGesture", "_pass_hold_tick"}, ui=self.view,
+                               _views={1:self.view}, ops=self.ops, _owner=lambda *_:self.item,
+                               time=SimpleNamespace(perf_counter=self.clock), motion=SimpleNamespace(HOLD_DELAY=.28),
+                               _kick_bubble=Mock(), _undo_step=Mock(), _redraw=Mock(),
+                               _find=Mock(return_value=(self.key,data)))
+        self.gesture = self.view.pass_gesture = self.env["_PassGesture"](self.view,self.scene,self.key)
+
+    def test_short_click_is_one_undoable_change(self):
+        self.gesture.release(self.context,self.key,False)
+        self.assertTrue(self.item.light_muted_emission)
+        self.env["_undo_step"].assert_called_once_with()
+        self.env["_kick_bubble"].assert_called_once_with(self.key)
+
+    def test_stationary_hold_and_delayed_timer_never_mute(self):
+        tick = self.env["_pass_hold_tick"]
+        self.assertAlmostEqual(tick(),.28)
+        self.assertFalse(self.gesture.solo)
+        self.clock.return_value = 10.29
+        self.gesture.release(self.context,self.key,False)
+        self.assertIsNone(tick())
+        self.assertTrue(self.gesture.solo)
+        self.assertIsNone(tick())
+        self.env["_redraw"].assert_called_once_with()
+        self.env["_undo_step"].assert_not_called()
+        self.assertFalse(self.item.light_muted_emission)
+
+    def test_scrub_latches_on_crossing_and_skips_unrelated_controls(self):
+        for y,key in ((25,self.key),(52,self.other),(300,self.other),(-50,self.key)):
+            self.gesture.move(self.view,y)
+            self.assertEqual(self.view.press,key)
+        self.assertTrue(self.gesture.solo)
+        self.gesture.release(self.context,self.key,False)
+        self.env["_undo_step"].assert_not_called()
+
+    def test_cancel_stale_or_outside_release_cannot_edit(self):
+        self.gesture.release(self.context,self.key,True)
+        with patch.object(self.env["_find"],"return_value",(None,None)):
+            self.gesture.release(self.context,self.key,False)
+        for owner,field,value in ((self.view,"advanced",("CryptoObject","glass")),
+                                  (self.scene,"session_uid",89), (self.scene,"is_editable",False),
+                                  (self.ops,"reading","updating"), (self.ops,"mask_map_version",4),
+                                  (self.ops,"rendering",lambda:True), (self.item,"as_pointer",lambda:18),
+                                  (self,"session",object())):
+            with self.subTest(field=field), patch.object(owner,field,value):
+                self.gesture.release(self.context,self.key,False)
+                self.assertFalse(self.item.light_muted_emission)
+        self.env["_undo_step"].assert_not_called()
 
 
 class LightSolo(unittest.TestCase):

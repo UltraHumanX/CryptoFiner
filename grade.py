@@ -737,9 +737,14 @@ LIGHT_PASSES = {
     "transmission_indirect": ("Transmission Indirect", "Transmission Color"),
     "emission": ("Emission", None),
 }
-LIGHT_FIELDS = ("light_enabled", *(prefix + key for prefix in ("light_", "light_color_")
+LIGHT_FIELDS = ("light_enabled", *(prefix + key for prefix in ("light_", "light_color_", "light_muted_")
                                    for key in LIGHT_PASSES))
 _LIGHT = PREFIX + "Light Pass "
+
+
+def light_gain(item, key):
+    """Effective pass percentage. Keep the artist's gain and tint intact while muted."""
+    return 0. if getattr(item, "light_muted_" + key, False) else getattr(item, "light_" + key)
 
 
 def light_edits(settings):
@@ -752,7 +757,7 @@ def light_edits(settings):
         if not item.enabled:
             continue
         for key in LIGHT_PASSES if item.light_enabled else ():
-            gain = getattr(item, "light_" + key) / 100.
+            gain = light_gain(item, key) / 100.
             tint = tuple(getattr(item, "light_color_" + key))
             if gain != 1. or tint != (1., 1., 1.):
                 if key.startswith("transmission_"):
@@ -910,7 +915,8 @@ def _bypassed_light_stack(settings, render, old):
     if not settings.light_pass or settings.compare:
         return ""
     terms = [(i, key) for i, item in enumerate(settings.items) if item.enabled and not item.light_enabled
-             for key in LIGHT_PASSES if getattr(item, "light_" + key) != 100.
+             for key in LIGHT_PASSES if getattr(item, "light_muted_" + key, False)
+             or getattr(item, "light_" + key) != 100.
              or tuple(getattr(item, "light_color_" + key)) != (1., 1., 1.)]
     if not terms or terms[0][0] != terms[-1][0]:
         return ""

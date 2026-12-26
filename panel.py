@@ -172,6 +172,7 @@ class State:
     slider_grab=None
     slider_owner=None
     row_drag=None
+    pass_gesture=None
     no_active=False
     clear_selection=False
     unmatched=()
@@ -1066,8 +1067,9 @@ def _find(x, y):
             continue
         if hx <= x <= hx + hw and hy <= y <= hy + hh and not (inside and key[0] in HANDLES):
             # A second press may arrive before the first redraw after a pick.
-            if (key[0] in {"slider","number","slider_number"} and key[1:2]==("light",)
-                    and key[2:4]!=ui.advanced):
+            if ((key[0] in {"slider","number","slider_number"} and key[1:2]==("light",)
+                    and key[2:4]!=ui.advanced) or
+                    (key[0] in {"light_solo","light_color"} and key[1:3]!=ui.advanced)):
                 return ("background",),None
             if key==("wipe",) and data=="grip":
                 if ((x-hx)*2/hw-1)**2+((y-hy)*2/hh-1)**2>1:continue
@@ -4720,7 +4722,7 @@ def _control_tip(key,settings):
                                     "Absolute RGB difference on black · Amplified 4×")[key[1]]
     if kind in {"slider","slider_number"} and key[-1]=="g_offset":
         return "Add the same amount to all RGB channels, including shadows"
-    return _light_tip(key) or _TIPS.get(kind)
+    return _light_tip(key,settings) or _TIPS.get(kind)
 
 
 def _tip_tick():
@@ -5415,6 +5417,10 @@ def _window_release(area,key):
     tx,ty=_window_bounds(area,u,x+rx,y+ry,w,h)
     _place_window(key,tx,ty,w,h,u)
     if wheel:ui.color_position=state["position"]
+    elif _wheel_active(ui):
+        # A manual drop may overlap any tool. Only this picker session
+        # needs to remember that packing no longer owns the destination.
+        ui.sheet[3].setdefault("placed",set()).add(key)
     # Settle the pointer lag separately from the free flight.
     dx=motion.Spring(box[0]-x,now,motion.REVEAL)
     dy=motion.Spring(box[1]-y,now,motion.REVEAL)
@@ -5443,7 +5449,7 @@ def _free_window(c,x,y,w,h,slots):
 
 
 def _window_shift(c,key,x,y,w,h,home,dragging):
-    slots=getattr(c,"window_slots",None)
+    slots=getattr(c,"window_slots",None) if key!=("wheel_drag",) else None
     grab=getattr(ui,"window_grab",None)
     resume=grab and grab[0]==key
     if resume:ui.window_grab=None
@@ -5453,8 +5459,15 @@ def _window_shift(c,key,x,y,w,h,home,dragging):
     if not (slots or resume or returning or dragging or
             ("window_shift",key,0) in ui.anim.channels or ("window_shift",key,1) in ui.anim.channels):
         return natural
-    if slots and not dragging:x,y=_free_window(c,x,y,w,h,slots)
-    if slots:slots.append((x,y,w,h))
+    if slots:
+        # Neighbours keep the space reserved before the grab, including
+        # during flight. A picker opened later packs the new locations.
+        state=ui.sheet[3] if _wheel_active(ui) else {}
+        reserved=state.setdefault("reserved",{})
+        if key not in reserved or not (dragging or key in state.get("placed",())):
+            if not dragging:x,y=_free_window(c,x,y,w,h,slots)
+            reserved[key]=(x,y,w,h)
+        slots.append(reserved[key])
     unit=WIDTH*c.u
     def axis(i,destination):
         channel=("window_shift",key,i)
@@ -5484,9 +5497,8 @@ def _window_pose(c,key,x,y,w,h,home=None):
     flights=getattr(ui,"window_flights",None)
     flight=flights and flights.get(key)
     held=gesture and gesture.key==key and gesture.held
-    if key!=("wheel_drag",):
-        if held and len(ui.window_samples)==1:x,y=ui.window_samples[0][1:]
-        x,y=_window_shift(c,key,x,y,w,h,home,flight or held)
+    if held and len(ui.window_samples)==1:x,y=ui.window_samples[0][1:]
+    x,y=_window_shift(c,key,x,y,w,h,home,flight or held)
     target=(x,y,w,h,u)
     if flight:
         now=ui.anim.now()
@@ -5506,7 +5518,7 @@ def _window_pose(c,key,x,y,w,h,home=None):
     elif held:
         dx,dy=_window_trail(ui.window_samples,ui.anim.now(),u)
         x,y=_window_bounds(c,u,x-dx,y-dy,w,h)
-        if key!=("wheel_drag",) and ui.press==key:ui.window_grab=(key,(x,y))
+        if ui.press==key:ui.window_grab=(key,(x,y))
     return (x,y,w,h),x,target
 
 
@@ -5643,6 +5655,7 @@ def _inspector_progress(channel,visible):
     if not visible and not ui.anim.moving(channel):
         ui.anim.discard((ui.region,"tool_fade",channel))
         drag=("advanced_drag",) if channel=="advanced" else ("side_drag",)
+        if channel=="inspector":ui.side_layout_origin=None
         for axis in (0,1):ui.anim.reset_track(("window_shift",drag,axis))
         return None
     return progress
@@ -5666,11 +5679,13 @@ def _inspector_window(c,channel,title,origin,w,full_h,progress,closing,*,folded=
     if not advanced:
         # Layout follows the retiring fill until its last drawn frame. Input
         # bounds disappear as soon as the user closes it.
-        # Feed the unshifted fill into automatic layout. The packing pass
-        # already reserves the displaced fill for the following window.
-        left,low=_window_bounds(c,u,x0+trim,t0-h-bend,w-trim,h) if (
-            getattr(c,"window_slots",None) or ui.anim.moving(("window_shift",drag,0)) or
-            ui.anim.moving(("window_shift",drag,1))) else (x,bottom)
+        # A dragged fill can cross the stack threshold freely. Keep the
+        # automatic row anchored until this fill has finished closing.
+        if getattr(ui,"side_position",None) is None or not getattr(ui,"side_layout_origin",None):
+            ui.side_layout_origin=origin
+        left,anchor=ui.side_layout_origin
+        if anchor!=origin[1]:t0=_fold_geometry(c,anchor,full_h,fold)[0]
+        left,low=_window_bounds(c,u,left+trim,t0-h-bend,w-trim,h)
         c.side_layout=(left,low,left-trim,motion.header_scale(progress))
     head=design.TOOL_HEADER_HEIGHT*u
     c.px,c.pw=x-trim,w
@@ -5716,7 +5731,7 @@ def _advanced_origin(c,px,top,w):
     return home+(left-px)*scale,top
 
 
-def _light_tip(key):
+def _light_tip(key,settings=None):
     if not key:return None
     if key[0] in {"slider","slider_number"} and key[1:2]==("light",):
         k=key[-1].removeprefix("light_")
@@ -5725,9 +5740,69 @@ def _light_tip(key):
     else:return None
     if k not in grade.LIGHT_PASSES:return None
     source=" × ".join(filter(None,grade.LIGHT_PASSES[k]))
-    if key[0]=="light_solo":return f"Hold to solo · {source}"
+    if key[0]=="light_solo":
+        item=_owner(settings,("light",*key[1:3])) if settings is not None else None
+        action="unmute" if getattr(item,"light_muted_"+k,False) else "mute"
+        return f"Click to {action} · Hold to solo and drag across passes"
     if key[0]=="light_color":return f"{source} · White keeps the original color"
     return f"{source} · 0% off · 100% original · 200% double"
+
+
+class _PassGesture:
+    """Capture one visible stack. Only a short release on its anchor edits the grade."""
+    def __init__(self,view,scene,key):
+        self.anchor=key
+        self.scene=scene.session_uid
+        item=_owner(scene.crypto_color,("light",*key[1:3]))
+        self.owner=item.as_pointer() if item is not None else None
+        self.due=time.perf_counter()+motion.HOLD_DELAY
+        self.solo=False
+        # Capture centers once. Like the layer checkboxes, follow Y even when
+        # the mouse drifts horizontally, and skip passes absent on this object.
+        self.rows=tuple((y+h/2,k) for k,_,y,_,h,data in view.hits
+                        if k[:-1]==key[:-1] and data==view.press_data)
+
+    def move(self,view,y):
+        if not self.rows:return
+        _,key=min(self.rows,key=lambda row:abs(row[0]-y))
+        if key!=self.anchor:self.solo=True
+        if key!=view.press:
+            view.press=view.hover=key
+
+    def valid(self,view,scene):
+        if (scene.session_uid!=self.scene or self.anchor[1:3]!=view.advanced
+                or view.size_hidden or ops.rendering() or ops.reading
+                or view.press_version!=ops.mask_map_version):return False
+        session=ops.lighting_for(scene)
+        if session is None or view.press_data!=(ops.mask_map_version,id(session)):return False
+        item=_owner(scene.crypto_color,("light",*view.advanced))
+        return item is not None and item.as_pointer()==self.owner
+
+    def release(self,context,key,cancel):
+        scene=context.scene
+        if (cancel or self.solo or key!=self.anchor or time.perf_counter()>=self.due
+                or not scene.is_editable or not self.valid(ui,scene) or _find(*ui.mouse)[0]!=key):
+            return
+        item=_owner(scene.crypto_color,("light",*ui.advanced))
+        prop="light_muted_"+key[-1]
+        setattr(item,prop,not getattr(item,prop))
+        _kick_bubble(key)
+        _undo_step()
+
+
+def _pass_hold_tick():
+    # Wake a stationary press without redrawing continuously during the delay.
+    now=time.perf_counter()
+    waiting=[]
+    for view in _views.values():
+        gesture=view.pass_gesture
+        if not gesture or gesture.solo or view.press!=gesture.anchor:continue
+        if gesture.due>now:
+            waiting.append(gesture.due-now)
+        else:
+            gesture.solo=True
+            _redraw()
+    return min(waiting) if waiting else None
 
 
 def _solo_pass(settings,session):
@@ -5752,7 +5827,9 @@ def _draw_light_solo(c,context,settings):
     # The press owns this diagnostic. Never write into a grade, Viewer or
     # replay texture, even when Compare or another overlay was already on.
     ui.solo_status=None
-    if not ui.press or ui.press[0]!="light_solo":return False
+    gesture=ui.pass_gesture
+    if (not gesture or not gesture.solo or not ui.press or ui.press[0]!="light_solo"
+            or not gesture.valid(ui,context.scene)):return False
     session=ops.lighting_for(context.scene)
     held=_solo_pass(settings,session)
     if not held:return False
@@ -5849,7 +5926,13 @@ def _advanced_body(c,target,path,item,rows,setup,message,footer,session):
         return
     d=design.NUMBER_HEIGHT*u
     left,right=c.x0,c.x1
+    soloing=bool(ui.pass_gesture and ui.pass_gesture.solo and ui.press and ui.press[0]=="light_solo")
     for k,label in rows:
+        solo=("light_solo",*target,k)
+        audible=ui.press==solo if soloing else not getattr(item,"light_muted_"+k)
+        t=_ease((ui.region,"checked",solo),float(audible))
+        inherited=c.alpha
+        c.alpha*=.5+.5*min(1.,max(0.,t))
         c.x0,c.x1=left+d,right-d
         _slider(c,path,("light_"+k,label,0.,400.,"%.1f%%"))
         c.x0,c.x1=left,right
@@ -5857,11 +5940,11 @@ def _advanced_body(c,target,path,item,rows,setup,message,footer,session):
         rgb=tuple(getattr(item,"light_color_"+k))
         _color_chip(c,swatch,rgb,c.x0-u,c.y+4*u,18*u,edge=_hover(c,swatch,TRACK,MUTED))
         c.hit(swatch,c.x0-4*u,c.y,24*u,design.NUMBER_HEIGHT*u)
-        solo=("light_solo",*target,k)
+        c.alpha=inherited
         x=right-d+4*u
-        t=_ease((ui.region,"checked",solo),float(ui.press==solo))
+        ink=_hover(c,solo,MUTED,TEXT)
         _indicator_pair(c,solo,x+d/2,c.y+d/2,design.ICON_ACTION,
-                        "radio_empty","radio_filled",t,_hover(c,solo,MUTED,TEXT))
+                        "radio_empty","radio_filled",t,ink,active_ink=ACCENT_HOT if soloing else ink)
         c.hit(solo,x,c.y,d,d,(ops.mask_map_version,id(session)))
     _gap(c,footer)
     half=(c.x1-c.x0-8*u)/2
@@ -6043,21 +6126,24 @@ def _wheel_active(view):
     return bool(view.sheet and view.sheet[0][0]=="colorwheel")
 
 
-def _wheel_slot(c,state,anchor):
+def _wheel_slot(c,state,anchor,*,reserve=False):
     """Reserve the final footprint from the trigger's window, not the swatch."""
     u=min(c.u,c.width/(WIDTH+16),c.height/(design.PICKER_HEIGHT+16))
     w,full=WIDTH*u,design.PICKER_HEIGHT*u
     ax,_,aw,_=state.get("source",anchor)
     _,ay,_,ah=anchor
     x=ax-w-8*u if ax>=w+16*u else ax+aw+8*u
-    if "position" in state:x,y=state["position"]
+    # Reserve the opening position, even when the picker is moved by hand.
+    position=state.get("position")
+    if reserve:position=state.setdefault("opening_position",position)
+    if position is not None:x,y=position
     else:x,y=_window_bounds(c,u,x,ay+ah/2-full/2,w,full)
     return x,y,w,full
 
 
 def _wheel_reservation(c,sheet):
     _,title,_,state,anchor=sheet
-    x,y,w,h=_wheel_slot(c,state,anchor)
+    x,y,w,h=_wheel_slot(c,state,anchor,reserve=True)
     u=w/WIDTH
     if state.get("folded"):
         _,trim,_=_tool_fold("wheel_fold",True,title,3,u,opening=0.)
@@ -8869,6 +8955,10 @@ class CCB_GT_panel(bpy.types.Gizmo):
         ui.drop_at=None
         ui.press_version = ops.mask_map_version
         ui.press, ui.press_data, ui.mouse = key, data, (x, y)
+        ui.pass_gesture=None
+        if key and key[0]=="light_solo":
+            ui.pass_gesture=_PassGesture(ui,context.scene,key)
+            _schedule(_pass_hold_tick,motion.HOLD_DELAY)
         if key and key[0]=="selection_show":ui.mask_pressed_at=time.perf_counter()
         if key and key[0]=="wheel":
             ui.pointer=ui.mouse
@@ -9036,14 +9126,22 @@ class CCB_GT_panel(bpy.types.Gizmo):
 
     def modal(self, context, event, tweak):
         _here(context)
-        if ui.size_hidden:return {"CANCELLED"}
+        if ui.size_hidden:
+            if ui.pass_gesture:ui.press=ui.pass_gesture=ui.solo_status=None
+            return {"CANCELLED"}
         settings = context.scene.crypto_color
         x, y = event.mouse_region_x, event.mouse_region_y
         key = ui.press
         if key and key[0] in {"light_solo","selection_show"} and event.type in {"ESC","WINDOW_DEACTIVATE","RIGHTMOUSE"}:
-            ui.press=None
+            ui.press=ui.pass_gesture=ui.solo_status=None
             context.area.tag_redraw()
             return {"CANCELLED"}
+        if key and key[0]=="light_solo":
+            if ui.pass_gesture and event.type in {"MOUSEMOVE","INBETWEEN_MOUSEMOVE"}:
+                ui.pass_gesture.move(ui,y)
+            ui.mouse=(x,y)
+            context.area.tag_redraw()
+            return {"RUNNING_MODAL"}
         if key and key[0] in DRAG_KEYS and getattr(ui,"gesture",None) and (x,y)!=ui.mouse:
             ui.gesture.sample(key,x,y)
         if key and key[0]=="graph":
@@ -9067,9 +9165,10 @@ class CCB_GT_panel(bpy.types.Gizmo):
         elif key and key[0] in WINDOW_DRAGS:
             left,bottom,w,h,u=ui.press_data
             tx,ty=_window_bounds(context.region,u,left+x-ui.press_at_xy[0],bottom+y-ui.press_at_xy[1],w,h)
-            ui.window_samples.append((ui.anim.now(),tx,ty))
-            if len(ui.window_samples)>96:del ui.window_samples[:16]
-            _place_window(key,tx,ty,w,h,u)
+            if (tx,ty)!=ui.window_samples[-1][1:]:
+                ui.window_samples.append((ui.anim.now(),tx,ty))
+                if len(ui.window_samples)>96:del ui.window_samples[:16]
+                _place_window(key,tx,ty,w,h,u)
         elif key and key[0]=="wheel_channel" and _wheel_active(ui):
             dx=x-ui.press_at_xy[0]
             ui.press_moved|=abs(dx)>2
@@ -9146,6 +9245,12 @@ class CCB_GT_panel(bpy.types.Gizmo):
     def exit(self, context, cancel):
         _here(context)
         key, ui.press = ui.press, None
+        gesture,ui.pass_gesture=ui.pass_gesture,None
+        if gesture:
+            ui.solo_status=None
+            gesture.release(context,key,cancel)
+            context.area.tag_redraw()
+            return
         drag,ui.row_drag=ui.row_drag,None
         switch_drag=getattr(ui,"switch_drag",None)
         ui.switch_drag=None
@@ -9170,7 +9275,7 @@ class CCB_GT_panel(bpy.types.Gizmo):
         if key is None:
             return
         if key[0]=="light_solo" or (key[0]=="selection_show" and
-                (cancel or time.perf_counter()-ui.mask_pressed_at>=motion.MASK_HOLD)):
+                (cancel or time.perf_counter()-ui.mask_pressed_at>=motion.HOLD_DELAY)):
             context.area.tag_redraw()
             return
         if not cancel and ("thumb",)+key in ui.anim.hovered:
@@ -9801,6 +9906,7 @@ def _on_load(*_):
     _preview_focus_region=None
     ui.slider_focus=None
     ui.edit = ui.over = ui.hover = ui.press = ui.pick = ui.clip_codes = None
+    ui.pass_gesture=ui.solo_status=None
     _clear_compare(ui)
     ui.clip = False
     _sleep_animation()
@@ -9904,7 +10010,7 @@ def unregister():
     _preview_focus_region=None
     _pending_images.clear()
     _menu_textures.clear()
-    for tick in (_fade_tick, _hover_tick, _tip_tick, _animate,_blink,_curve_tick,_preview_idle_tick,_start_image_previews):
+    for tick in (_fade_tick, _hover_tick, _tip_tick, _pass_hold_tick, _animate,_blink,_curve_tick,_preview_idle_tick,_start_image_previews):
         if bpy.app.timers.is_registered(tick):
             bpy.app.timers.unregister(tick)
     _sleep_animation()

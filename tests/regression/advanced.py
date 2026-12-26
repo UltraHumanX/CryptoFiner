@@ -172,6 +172,54 @@ def window_travel(home, outward, back):
     return report
 
 
+def drag_windows():
+    """Track all four live headers during overlap, escape and a manual drop."""
+    p, ui = f.p, f.p.ui
+    def origins():
+        return np.array([b[:2] for b in (ui.box, ui.side_box, ui.advanced_box, ui.sheet_box)])
+    def header_point(key):
+        # Tabs can cover the middle of the main window's drag surface.
+        for k,x,y,w,h,_ in reversed(ui.hits):
+            if k != key:
+                continue
+            for fx,fy in ((.15,.5),(.05,.87),(.35,.94),(.5,.96),(.02,.5)):
+                q = (round(x+w*fx), round(y+h*fy))
+                if p._find(*q)[0] == key:
+                    return q
+        raise AssertionError(("No exposed header",key))
+
+    result = f.result["window_drag"] = {}
+    for i, name in enumerate(("main_drag", "side_drag", "advanced_drag", "wheel_drag")):
+        key = (name,)
+        grip = header_point(key)
+        start = origins()
+        dx = 160 if start[i,0] < np.median(start[:,0]) else -160
+        f.g.invoke(None, f.ctx, f.event(*grip))
+        assert ui.press == key and p._wheel_active(ui), (key,ui.press)
+        samples = [start]
+        for delay in f.glide(grip, dx, -18, 16):
+            yield delay
+            samples.append(origins())
+        yield .12
+        samples.append(origins())
+        held = np.array(samples)[:,i]
+        # Escape restores the first three tools. Drop the picker across its
+        # neighbour and keep the custom position until explicitly dismissed.
+        cancel = name != "wheel_drag"
+        f.g.exit(None, f.ctx, cancel)
+        for _ in range(12):
+            yield .045
+            samples.append(origins())
+        trace = np.array(samples)
+        others = np.arange(4) != i
+        drift = float(np.max(np.linalg.norm(trace[:,others]-start[others],axis=2)))
+        step = float(np.max(np.linalg.norm(np.diff(held,axis=0),axis=1)))
+        distance = float(np.linalg.norm(held[-1]-start[i]))
+        result[name] = dict(neighbor_px=drift, max_step_px=step, travel_px=distance)
+        assert drift < 1 and step < 60 and distance > 100, (name,result[name],trace[:,i])
+        np.testing.assert_allclose(trace[-1,i],start[i] if cancel else held[-1],atol=1.)
+
+
 def inspector_motion(index):
     """Observe the actual header geometry on the private render, including a reversal."""
     p, ui, settings = f.p, f.p.ui, f.settings
@@ -247,6 +295,7 @@ def inspector_motion(index):
                 f.g.exit(None,f.ctx,True)
                 yield .55
                 assert ui.advanced_position is None and np.allclose(boxes[2],ui.advanced_box,atol=.5)
+                yield from drag_windows()
                 f.click(("dismiss",))
                 yield .55
                 assert np.linalg.norm(positions[-1]-before)<.5
@@ -338,9 +387,10 @@ def selection_edge_probe(mixer, region, tolerance, feather):
     return result
 
 
-def solo_check(item, key):
-    """Exercise the temporary pass overlay before installing timing probes."""
+def solo_check(item, keys):
+    """Click, hold and scrub real pass buttons before installing timing probes."""
     ui, settings = f.p.ui, f.settings
+    key=keys[0]
     button = ("light_solo", *ui.advanced, key)
     tint = f.hit(("light_color", *ui.advanced, key))
     number = f.hit(("slider_number", "light", *ui.advanced, "light_"+key))
@@ -357,21 +407,70 @@ def solo_check(item, key):
     f.g.test_select(None,f.ctx,q)
     ui.keep_hover=time.perf_counter()+1.5
     yield .85
-    assert ui.last_tip and "Hold to solo" in ui.last_tip[1],getattr(ui,"last_tip",None)
+    assert ui.last_tip and "Click to mute" in ui.last_tip[1] and "Hold to solo" in ui.last_tip[1],getattr(ui,"last_tip",None)
     bpy.ops.screen.screenshot(filepath=str(f.output.with_suffix(".hint.png")))
     f.g.invoke(None, f.ctx, f.event(*f.hit(button)))
     try:
-        yield from settle()
+        yield f.p.motion.HOLD_DELAY+.2
         assert ui.press == button
         assert ui.solo_status == dict(f.p._LIGHT_LABELS)[key] + "  ·  Solo", ui.solo_status
         assert snapshot() == before and np.array_equal(base, viewer()), "Solo changed the grade"
         bpy.ops.screen.screenshot(filepath=str(f.output.with_suffix(".solo.png")))
+        steps=[]
+        for k in (*keys[1:],*reversed(keys[:-1])):
+            pos=f.hit(("light_solo",*ui.advanced,k))
+            yield from f.glide(q,pos[0]-q[0],pos[1]-q[1],4)
+            yield .06
+            assert ui.solo_status==dict(f.p._LIGHT_LABELS)[k]+"  ·  Solo", (k,ui.solo_status)
+            assert snapshot()==before
+            steps.append(k)
+            q=pos
     finally:
         f.g.exit(None, f.ctx, False)
     yield .25
     assert ui.press is None and not ui.solo_status
     assert snapshot() == before and np.array_equal(base, viewer()), "Solo release changed the grade"
-    f.result["solo"] = dict(key=key, viewer_exact=True, settings_exact=True)
+    f.result["solo"] = dict(key=key, viewer_exact=True, settings_exact=True, scrub=steps)
+    # Crossing a row is Solo even before the long-press timer. Returning
+    # to the start, cancelling or releasing must never cause a stray Mute.
+    assert len(keys)>1
+    f.g.invoke(None,f.ctx,f.event(*f.hit(button)))
+    for k in (keys[-1],key):
+        f.g.modal(None,f.ctx,f.event(*f.hit(("light_solo",*ui.advanced,k))),set())
+        assert ui.pass_gesture.solo and ui.press[-1]==k
+    f.g.exit(None,f.ctx,False)
+    assert snapshot()==before
+    f.g.invoke(None,f.ctx,f.event(*f.hit(button)))
+    cancel=f.event(*f.hit(button))
+    cancel.type="ESC"
+    assert f.g.modal(None,f.ctx,cancel,set())=={"CANCELLED"}
+    f.g.exit(None,f.ctx,True)
+    assert not ui.pass_gesture and snapshot()==before
+
+    field="light_muted_"+key
+    gain,tint=getattr(item,"light_"+key),tuple(getattr(item,"light_color_"+key))
+    assert not getattr(item,field)
+    f.click(button)
+    yield from settle()
+    assert getattr(item,field) and getattr(item,"light_"+key)==gain
+    assert tuple(getattr(item,"light_color_"+key))==tint
+    assert not any(getattr(it,"light_muted_"+k) for it in settings.items for k in f.grade.LIGHT_PASSES
+                   if it.name!=item.name or k!=key)
+    assert (settings.index,key,(-1.,-1.,-1.)) in f.grade.light_edits(settings)
+    muted=viewer()
+    assert np.array_equal(muted[:,3],base[:,3]) and np.any(muted!=base)
+    bpy.ops.screen.screenshot(filepath=str(f.output.with_suffix(".mute.png")))
+    f.g.invoke(None,f.ctx,f.event(*f.hit(button)))
+    yield f.p.motion.HOLD_DELAY+.18
+    assert ui.solo_status and getattr(item,field)
+    f.g.exit(None,f.ctx,False)
+    yield .18
+    assert getattr(item,field) and np.array_equal(muted,viewer())
+    f.click(button)
+    yield from settle()
+    assert snapshot()==before and np.array_equal(base,viewer()),"Mute did not restore the original grade"
+    f.result["mute"]=dict(key=key,changed=int(np.any(muted!=base,axis=1).sum()),
+                          alpha_exact=True,restored=True,solo_preserves_mute=True)
 
 
 def selection_hold(path, latched):
@@ -814,7 +913,7 @@ def exercise():
     f.result.update(target=item.name, controls=keys, ready=True)
     bpy.ops.screen.screenshot(filepath=str(f.output.with_suffix(".open.png")))
     if not interactive:
-        yield from solo_check(item, keys[0])
+        yield from solo_check(item, keys)
     observe_gestures(ui,interactive)
     if interactive:
         # Snapshot only the render created before the artist takes control.
