@@ -61,7 +61,7 @@ def panel_functions(source):
     _lift _pulse _checkbox _eye _indicator_pair _tool_header _field_shell _field
     _setting_field _setting_row _color_row _color_chip _field_open _icon_label _input_box _draw_entry _grip_radii _flex _grip_box _scrub_capsule _progress
     _percent_label _number_hover _slider_grip _rail_grip _arrival _bubble
-    _switch _switch_atom _control_label _scrub_cell _stop_percent _level_row _unit
+    _switch _switch_atom _control_label _scrub_cell _stop_percent _level_cell _level_row _unit
     _slider _display _axis _digits _snap _nudge_value _key_limits _key_slider _background_controls _hex
     _entry_number _entry_step_text _entry_step_spec _level_text
     _list_cell _option_cell _menu_frame _button _title _message_text

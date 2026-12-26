@@ -15,7 +15,7 @@ class CurveFields(unittest.TestCase):
         tree = ast.parse(source.read_text(encoding="utf-8"))
         body = [f for f in tree.body if isinstance(f, ast.FunctionDef) and
                 (f.name.startswith("_curve_") or f.name in
-                 {"_entry_number", "_begin_adjustment", "_change_curve", "_finish_curve", "_nudge_value", "_entry_step_text",
+                 {"_level_cell", "_entry_number", "_begin_adjustment", "_change_curve", "_finish_curve", "_nudge_value", "_entry_step_text",
                   "_entry_step_spec", "_preview_entry_step", "_end_entry_steps"})]
         cls.code = compile(ast.Module(body, []), str(source), "exec")
 
@@ -39,8 +39,10 @@ class CurveFields(unittest.TestCase):
         env = dict(ui=self.ui, json=json, math=math, grade=NS(curve_node=node, set_curve=write),
                    _undo_step=lambda: self.undo.append(1), bpy=NS(app=NS(background=True)),
                    drag_preview=NS(finish=lambda *a, **kw: None, begin=lambda *a, **kw: None),
-                   design=NS(SLIDER_WIDTH=124, LEVEL_LABEL_OFFSET=52, LEVEL_INSET=6, LEVEL_ROW=80, FIELD_GAP=10,
-                             TYPE_CAPTION=12, TYPE_BODY=14, FIELD_HEIGHT=38),
+                   design=NS(SLIDER_WIDTH=124, LEVEL_LABEL_OFFSET=52, LEVEL_INSET=6, LEVEL_ROW=80,
+                             LEVEL_STEP=110, LEVEL_WIDTH=100, TYPE_CAPTION=12, TYPE_BODY=14, FIELD_HEIGHT=38,
+                             ACTION_HEIGHT=40),
+                   _action_atom=Mock(), _hover=Mock(), PILL=1, ROW=2, TEXT=3, FAINT=4,
                    _kick_bubble=lambda *a: None, MUTED=None,
                    _reveal=lambda c, key, on: [None] if on else [],
                    _gap=lambda c, h: setattr(c, "y", c.y-h*c.u),
@@ -105,10 +107,33 @@ class CurveFields(unittest.TestCase):
         self.p._curve_fields(c, None, self.ui.curve_selection, self.original[3])
         self.assertEqual(c.y, 240)
         self.assertEqual(len(c.cells), 1)
-        self.assertEqual(c.cells[0][:2], (e["key"], (340, 252, 310, 76)))
-        self.assertEqual(c.disabled[0][1], (10, 252, 310, 76))
+        self.assertEqual(c.cells[0][:2], (e["key"], (230, 252, 200, 76)))
+        self.assertEqual(c.disabled[0][1], (10, 252, 200, 76))
+        self.assertFalse(self.p._action_atom.call_args.kwargs["hit"])
         self.p._curve_commit(self.scene, e, "1.5")
         self.assertEqual(self.writes[-1][1][3][0], [0., 1., "AUTO"])
+
+    def test_remove_uses_level_grid_and_retires_hits_during_exit(self):
+        self.select(0)
+        key = ("curve_remove", 0, self.ui.curve_selection)
+        for u in (.65, 1., 1.25, 2.):
+            c = NS(x0=10, x1=10+320*u, y=400, u=u, dry=False, text=Mock(), cells=[], disabled=[])
+            self.p._curve_fields(c, 0, self.ui.curve_selection, self.original[3])
+            action = self.p._action_atom.call_args
+            self.assertEqual(action.args[1], key)
+            self.assertTrue(action.kwargs["hit"])
+            x,y,w = action.args[2:5]
+            left,bottom,width,height = c.cells[-1][1]
+            self.assertAlmostEqual(x+w, c.x1)
+            self.assertAlmostEqual(x-left-width, 10*u)
+            self.assertAlmostEqual(y+20*u, bottom+height/2)
+        self.p._curve_remove_selected(self.scene, key)
+        c.cells.clear()
+        with patch.dict(self.p._curve_fields.__globals__, _reveal=lambda *args: [None]):
+            self.p._curve_fields(c, 0, None, None)
+        self.assertFalse(c.cells)
+        self.assertEqual(len(c.disabled), 2)
+        self.assertFalse(self.p._action_atom.call_args.kwargs["hit"])
 
     def test_add_point_then_remove_clears_selection(self):
         coords = (0, 0, 312, 120, 3, 0)

@@ -2969,8 +2969,13 @@ def _curve_release(scene,key,cancel):
 def _curve_remove(scene,index,data,ch,i):
     if not 0 < i < len(data[ch])-1:
         return
-    data[ch].pop(i)
+    owner=_curve_owner(scene,index)
+    if owner is None:return
+    selection=(scene.session_uid,owner.as_pointer(),ch,i,len(data[ch]))
+    point=data[ch].pop(i)
     grade.set_curve(scene,json.dumps(data),index=index)
+    # Keep only the two display values while the row folds away.
+    ui.removed_point=selection,point[:2]
     ui.curve_selection=None
     _undo_step()
 
@@ -3099,27 +3104,41 @@ def _finish_curve(scene,cancel):
     ui.curve_stored=None
 
 
+def _level_cell(c,column,label):
+    u=c.u
+    x=c.x0+column*design.LEVEL_STEP*u
+    c.text(x,c.y+design.LEVEL_LABEL_OFFSET*u,label,MUTED,design.TYPE_CAPTION)
+    return x,c.y+design.LEVEL_INSET*u,design.LEVEL_WIDTH*u,design.FIELD_HEIGHT*u
+
+
 def _curve_fields(c,index,selection,points):
+    closing=selection is None
     for _ in _reveal(c,"curve_coordinates",selection is not None):
         _gap(c,design.LEVEL_ROW)
-        if c.dry or selection is None:continue
-        i=selection[3]
+        if c.dry:continue
+        if closing:
+            if not getattr(ui,"removed_point",None):continue
+            selection,values=ui.removed_point
+        else:
+            values=points[selection[3]]
+        i,count=selection[3:]
         u=c.u
-        width=(c.x1-c.x0-design.FIELD_GAP*u)/2
-        if 0 < i < len(points)-1:
-            key=("curve_remove",index,selection)
-            _text_button(c,key,c.x1,c.y+design.LEVEL_LABEL_OFFSET*u,"Remove Point",right=True)
-            top=design.LEVEL_INSET+design.FIELD_HEIGHT
-            c.hit(key,c.x1-96*u,c.y+top*u,96*u,(design.LEVEL_ROW-top)*u)
         for axis,label in enumerate(("Input","Output")):
-            x=c.x0+axis*(width+design.FIELD_GAP*u)
-            c.text(x,c.y+design.LEVEL_LABEL_OFFSET*u,label,MUTED,design.TYPE_CAPTION)
-            box=(x,c.y+design.LEVEL_INSET*u,width,design.FIELD_HEIGHT*u)
-            value=points[i][axis]
+            box=_level_cell(c,axis,label)
+            value=values[axis]
             key=("curve_field",index,selection,axis)
-            low,high,_=_curve_limits(points,i,axis)
-            if high>low:_scrub_cell(c,key,box,value,"%.3f"%value)
-            else:_scrub_capsule(c,key,box,value,"%.3f"%value,design.TYPE_BODY,False)
+            if not closing:
+                low,high,_=_curve_limits(points,i,axis)
+                if high>low:
+                    _scrub_cell(c,key,box,value,"%.3f"%value)
+                    continue
+            _scrub_capsule(c,key,box,value,"%.3f"%value,design.TYPE_BODY,closing)
+        key=("curve_remove",index,selection)
+        removable=0 < i < count-1
+        y=c.y+(design.LEVEL_INSET+(design.FIELD_HEIGHT-design.ACTION_HEIGHT)/2)*u
+        _action_atom(c,key,c.x0+2*design.LEVEL_STEP*u,y,design.LEVEL_WIDTH*u,"Remove Point",
+                     _hover(c,key,PILL,ROW) if removable else PILL,TEXT if removable else FAINT,
+                     hit=removable and not closing)
 
 
 def _levels(c,st,scene,owner_index=None):
@@ -3128,7 +3147,10 @@ def _levels(c,st,scene,owner_index=None):
     _gap(c,137)
     channel={"RGB":3,"Red":0,"Green":1,"Blue":2}[ui.channel]
     selection=getattr(ui,"curve_selection",None)
-    if selection and selection[:3]!=(scene.session_uid,st.as_pointer(),channel):selection=None
+    scope=scene.session_uid,st.as_pointer(),channel
+    if selection and selection[:3]!=scope:selection=None
+    removed=getattr(ui,"removed_point",None)
+    if removed and (selection or removed[0][:3]!=scope):ui.removed_point=None
     node=grade.curve_node(scene,owner_index) if selection or not c.dry else None
     curve=node.mapping.curves[channel] if node else None
     points=None
@@ -3167,6 +3189,7 @@ def _levels(c,st,scene,owner_index=None):
             data=(x+4*u,y+4*u,w-8*u,h-8*u,channel)
             c.hit(("graph",),x,y,w,h,data if owner_index is None else (*data,owner_index))
     _curve_fields(c,owner_index,selection,points)
+    if removed and not c.ranges["curve_coordinates"][0]:ui.removed_point=None
     _level_row(c,st,owner_index)
     _gap(c,16)
 
@@ -3178,12 +3201,9 @@ def _level_text(prop, value):
 def _level_row(c,st,owner_index=None):
     _gap(c,design.LEVEL_ROW)
     if c.dry:return
-    u=c.u
     for i,(prop,label) in enumerate((("level_black","Black"),("level_middle","Midtone"),("level_white","White"))):
-        x=c.x0+i*design.LEVEL_STEP*u
         k=("level",prop) if owner_index is None else ("level","mask",owner_index,prop)
-        c.text(x,c.y+design.LEVEL_LABEL_OFFSET*u,label,MUTED,design.TYPE_CAPTION)
-        box=(x,c.y+design.LEVEL_INSET*u,design.LEVEL_WIDTH*u,design.FIELD_HEIGHT*u)
+        box=_level_cell(c,i,label)
         v=getattr(st,prop)
         amount=_unit(v,.1,5.,1.) if i==1 else v*.01
         _scrub_cell(c,k,box,amount,_level_text(prop, v))
@@ -7615,8 +7635,9 @@ def _expanded_panel(c,context,settings,right,top,fold,compact_h,phase):
         if not c.in_motion and c.ranges[focus][0]>=1 and at_target:ui.reveal=None
     px,top=_main_frame(c,right,top,height,phase)
     opacity=_body_visibility(fold)
-    tray=design.FOOTER_HEIGHT+design.OPTION_GAP
-    main_h=ui.box[3]-tray*u*opacity
+    # The card and tray share one spring. Opacity must never change their travel.
+    tray=(design.FOOTER_HEIGHT+design.OPTION_GAP)*u
+    main_h=ui.box[3]-tray*(1.-fold)
     y=ui.box[1]
     c.shape(px,top-main_h,w,main_h,PANEL,min(main_h,compact_h)/2)
     c.y=top
@@ -7629,7 +7650,7 @@ def _expanded_panel(c,context,settings,right,top,fold,compact_h,phase):
     # actions already reserve their full height below this edge.
     action=min(1.,max(0.,c.progress))
     edge=(1.-action)*min(16*u,room*.25)
-    lower=y+foot+edge
+    lower=y+foot*(1.-fold)+edge
     clip = bool(fold) or scroll_max>0
     if clip:
         gpu.state.scissor_test_set(True)
@@ -7663,7 +7684,10 @@ def _expanded_panel(c,context,settings,right,top,fold,compact_h,phase):
 
     c.y = y + foot
     c.alpha=opacity
+    anchor=c.anchor
+    c.anchor,c.squeeze=y,fold
     _footer(c, settings)
+    c.anchor,c.squeeze=anchor,0.
     c.alpha=1.
     if fold:ui.hits[first:]=[hit for hit in ui.hits[first:] if hit[0][0] in {"tab","fold"}]
 

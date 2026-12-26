@@ -23,6 +23,37 @@ def capture(name, delay=.55):
         file.write(json.dumps(record,default=str)+"\n")
 
 
+def fold_check():
+    """Compare the painted card (excluding the footer) with its fold spring."""
+    p, ui = f.p, f.p.ui
+    frames = []
+    original = p.Canvas.shape
+    def trace(c,x,y,w,h,fill,*args,**kwargs):
+        if not c.dry and fill is p.PANEL and ui.box and 0<c.fold<1:
+            left,bottom,width,height = ui.box
+            if abs(w-width)<.1 and abs(x-left)<.1 and abs(y+h-bottom-height)<.1:
+                frames.append((1000*(time.perf_counter()-start),c.fold,h))
+        return original(c,x,y,w,h,fill,*args,**kwargs)
+    u = ui.overlay_scale
+    full = ui.box[3]-(p.design.FOOTER_HEIGHT+p.design.OPTION_GAP)*u
+    cap = p.design.HEADER_HEIGHT*u
+    p.Canvas.shape = trace
+    try:
+        for target in (True,False):
+            frames.clear()
+            start = time.perf_counter()
+            f.click(("fold",))
+            if target:yield from capture("compact")
+            else:yield .55
+            assert ui.folded == target and frames
+            error = max(abs(h-(full+(cap-full)*phase)) for _,phase,h in frames)
+            f.result.setdefault("panel_fold",[]).append(dict(folded=target, frames=len(frames),
+                first_ms=round(frames[0][0],2), max_error_px=round(error,3)))
+            assert error < .5, f.result["panel_fold"]
+    finally:
+        p.Canvas.shape = original
+
+
 def exercise():
     p, ui, scene, st, bpy = f.p, f.p.ui, f.scene, f.settings, f.bpy
     layer = f.ctx.view_layer
@@ -145,10 +176,7 @@ def exercise():
     p._toggle_wipe(scene)
     yield from capture("compare")
     p._toggle_wipe(scene)
-    action("fold")
-    yield from capture("compact")
-    action("fold")
-    yield .5
+    yield from fold_check()
     p._feedback("A06")
     yield from capture("save-notice")
     deadline=time.monotonic()+80
@@ -197,9 +225,20 @@ def exercise():
     p._end_entry_steps(ui,e,True)
     assert item.curves==saved
     ui.curve_edit=None
-    f.click(("curve_remove",i,ui.curve_selection))
+    remove=("curve_remove",i,ui.curve_selection)
+    point=f.hit(remove)
+    ui.keep_hover=time.perf_counter()+.35
+    f.g.test_select(None,f.ctx,point)
+    yield .14
+    assert remove in ui.anim.hovered and f.hit(remove)==point
+    f.g.invoke(None,f.ctx,f.event(*point))
+    yield .09
+    assert ui.press==remove and f.hit(remove)==point
+    f.g.exit(None,f.ctx,False)
+    yield .045
+    assert not any(key[0] in {"curve_remove","curve_field"} for key,*_ in ui.hits)
     yield .45
-    assert ui.curve_selection is None
+    assert ui.curve_selection is None and ui.removed_point is None
     section()
     path=("mask",i,"layer:1")
     p._inspect(st,path)
