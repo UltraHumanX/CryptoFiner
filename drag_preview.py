@@ -1605,6 +1605,18 @@ def _refresh_global_gradient(scene,colorspace,cache):
     del _ready['global']
     parent['fixed']=fixed
     _refresh['global']=(key,parent)
+    # A crop made from this exact parent already sees the updated tile.
+    # Retire it until its own Viewer region and baseline have been refreshed.
+    if 'local' in _ready:
+        local_key,crop=_ready['local']
+        if (local_key[0][:2]==prior[0][:2] and local_key[1:]==prior[1:]
+                and crop.get('raw_input') and crop.get('fixed')==old
+                and crop.get('stationary_tex') is parent['stationary_tex']
+                and crop['mode_slots'].get(g.as_pointer())==i
+                and not crop.get('feather_tiles') and 'released' not in crop):
+            del _ready['local']
+            crop['fixed']=fixed
+            _refresh['local']=((local_key[0],*key[1:]),crop)
 
 
 def _retain_siblings(scene,colorspace):
@@ -2068,6 +2080,12 @@ def warmup(context,ui,cache,*,global_only=False,blend_path=None):
             if old is not None and (old.width*old.height*16 > LIMIT or _reuse[0]!=_signature(scene)):
                 _reuse=None
             old=None
+        if (slot=='global' and not blend_path and ops.preview_masks.get(None) is not None
+                and uv_preview.prime_window(scene.crypto_color,ops.preview_masks[None])):
+            # Only the immutable UV window is cached. Recheck all dependencies
+            # on the next draw before creating or publishing any replay.
+            _warm_attempt.pop(slot,None)
+            return True
         dummy=SimpleNamespace(edit=path,wipe=None,clip=False,drag_preview=None)
         begin(context,dummy,g,path,adjustment=adjustment,all_objects=all_objects,targets=targets,use_ready=False)
         state=dummy.drag_preview

@@ -38,6 +38,43 @@ class PreviewBudget(unittest.TestCase):
                 self.assertNotIn("global", self.env["_ready"])
                 self.assertEqual(self.env["_refresh"]["global"], ((edit,9,9),state))
 
+    def test_gradient_patch_keeps_only_the_matching_local_crop(self):
+        import numpy as np
+        tree = ast.parse((Path(__file__).resolve().parents[2] / "drag_preview.py").read_text(encoding="utf-8"))
+        fn = next(n for n in tree.body if isinstance(n, ast.FunctionDef) and n.name == "_refresh_global_gradient")
+        layer = SimpleNamespace(enabled=True, opacity=73, paint="GRADIENT", as_pointer=lambda: 11)
+        scene = SimpleNamespace(crypto_color=SimpleNamespace(layers=[layer]))
+        global_edit = (5, 7, ("picture",), "adjustment", False, ())
+        local_edit = (5, 7, ("mask", 2), "adjustment", False, ())
+        atlas = object()
+        edited = dict(edit_key=(5, 7, ("picture", "layer:0"), "fill"), revision=8,
+                      stationary_tex=atlas, gradient_static=(11, "static"))
+        old, new = ("source", "before", "images"), ("source", "after", "images")
+        self.env.update(_ready_key=lambda *_: (global_edit, 9, 9), _reuse=("after", edited),
+                        _signature=lambda scene, *args: "static" if args else "after",
+                        _static_inputs=lambda *_: new, _stationary_ramp=Mock(), _update_stationary_ramp=Mock(return_value=True))
+        exec(compile(ast.Module(body=[fn], type_ignores=[]), "<gradient crop>", "exec"), self.env)
+        meta = np.zeros((6, 2, 4))
+        meta[5, 1, :2] = (32, 24)
+        for revision, opts in ((8, {}), (7, {}), (8, dict(released=8)), (8, dict(fixed=None)),
+                               (8, dict(stationary_tex=object())), (8, dict(feather_tiles={1: True})),
+                               (8, dict(raw_input=False)), (8, dict(mode_slots={}))):
+            parent = dict(stationary_tex=atlas, fixed=old, metadata=meta, size=(32, 24),
+                          mode_slots={11: 1}, half_coords=False, raw_input=True)
+            crop = dict(parent, **opts)
+            self.env["_ready"] = {"global": ((global_edit, 8, 8), parent),
+                                  "local": ((local_edit, revision, revision), crop)}
+            self.env["_refresh"].clear()
+            self.env["_refresh_global_gradient"](scene, "space", {})
+            self.assertEqual(self.env["_refresh"]["global"][0], (global_edit, 9, 9))
+            if revision == 8 and not opts:
+                self.assertNotIn("local", self.env["_ready"])
+                self.assertEqual(self.env["_refresh"]["local"][0], (local_edit, 9, 9))
+                self.assertIs(self.env["_refresh"]["local"][1], crop)
+                self.assertEqual(crop["fixed"], new)
+            else:
+                self.assertNotIn("local", self.env["_refresh"])
+
     def test_ten_full_resolution_layers_fit_once(self):
         atlas = SimpleNamespace(width=6497, height=8149)
         pixels = atlas.width * atlas.height * 16

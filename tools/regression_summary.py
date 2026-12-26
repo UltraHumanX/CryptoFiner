@@ -380,6 +380,14 @@ def summarize(folder):
                 if len(set(checked)) < 3:
                     errors[key + "-cache"] = "Missing independent cache comparisons"
                 lines.append(f"Full replay matches: {len(checked)} revisions")
+                if "crop_parity" in data:
+                    crops = summary["crop_parity"] = data["crop_parity"]
+                    if len(set(crops)) < 3 or set(crops) != set(checked):
+                        errors[key + "-crop"] = "Missing matching crop comparisons"
+                    lines.append(f"Object replay matches: {len(crops)} revisions")
+                summary["cold_setup_ms"] = {
+                    k: v for k, v in data.get("stage_max_ms", {}).items() if k.startswith("setup.")
+                }
             if case == "edges":
                 summary.setdefault("edges", {})[key] = data.get("edges")
                 if not data.get("edges"):
@@ -489,6 +497,14 @@ def summarize(folder):
             item["settle_ms"] = [r["settled"] for r in a["gestures"]]
             item["stage_max_ms"] = a.get("stage_max_ms", {})
             item["stage_calls"] = a.get("stage_calls", {})
+            stages = item["stage_max_ms"]
+            if "setup.picker_elapsed" in stages:
+                lines.append(
+                    f"{case} picker elapsed {stages['setup.picker_elapsed']} ms, "
+                    f"size read {stages['setup.image_size']} ms, graph sync {stages.get('setup.sync')} ms, "
+                    f"cache warmup {stages.get('setup.warmup')} ms, "
+                    f"between gestures {a['timer']['between']['worst']} ms"
+                )
             gaps = {k: v["worst"] for k, v in a["timer"].items() if v["over100"]}
             if gaps:
                 warnings.append(f"{case} UI gaps >100ms: {gaps}")

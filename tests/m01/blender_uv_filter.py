@@ -30,6 +30,24 @@ assert preview.prepare(budget_state, SimpleNamespace(image=large))
 large.colorspace_settings.name = "Non-Color"
 assert preview.prepare(budget_state, SimpleNamespace(image=large))
 assert budget_state["fill_byte"] == 3
+# Preserve both UV components bit for bit through cropped, unaligned rows
+# and check non-contiguous fallback and the last partial strip.
+rng=np.random.default_rng(42)
+uv=rng.standard_normal((47,23,2),dtype=np.float32)
+uv[2,3]=(-0.,np.finfo(np.float32).smallest_subnormal)
+coverage=preview.ops.uv_valid=rng.random((47,23),dtype=np.float32)
+for coords in (uv,uv[...,::-1]):
+    preview.ops.uv_pass=coords
+    state=dict(size=(23,47),weight=coverage[2:45,3:20],offset=(3,2))
+    assert preview.prepare(state,SimpleNamespace(image=large))
+    packed=state["fill_window"]["data"]
+    assert np.array_equal(packed[...,:2].view(np.uint32),coords[2:45,3:20].view(np.uint32))
+    assert np.array_equal(packed[...,2],state["weight"]) and not packed[...,3].any()
+preview.ops.uv_pass=uv.copy()
+preview.ops.uv_pass[44,19,1]=np.inf
+assert not preview.prepare(state,SimpleNamespace(image=large))
+preview.ops.uv_pass=np.zeros((8,8,2),np.float32)
+preview.ops.uv_valid=np.ones((8,8),np.float32)
 bpy.data.images.remove(large)
 large_float = bpy.data.images.new("4K float budget", 4096, 4096, alpha=True, float_buffer=True)
 large_float.colorspace_settings.name = "Linear Rec.709"

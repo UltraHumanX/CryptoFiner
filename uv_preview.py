@@ -274,11 +274,21 @@ def prepare(state, g):
         window=cached[3]
     else:
         roi = np.empty((h, w, 4), np.float32)
-        roi[..., :2] = uv[y:y+h, x:x+w]
-        roi[..., 2] = valid[y:y+h, x:x+w]
-        roi[..., 3] = 0.
-        if not np.isfinite(roi).all():
-            return False
+        # Pack adjacent float32 U/V bits together. Finish each strip while
+        # it is hot and bound the temporary finite check to a few rows.
+        paired = uv.dtype == np.float32 and uv.strides[-1] == 4
+        for start in range(0, h, 32):
+            block = roi[start:start+32]
+            rows = slice(y+start, y+start+len(block))
+            coords = uv[rows, x:x+w]
+            if paired:
+                block.view(np.uint64)[..., 0] = coords.view(np.uint64)[..., 0]
+            else:
+                block[..., :2] = coords
+            block[..., 2] = valid[rows, x:x+w]
+            block[..., 3] = 0.
+            if not np.isfinite(block).all():
+                return False
         window={"data":roi}
         if full and roi.nbytes<=64*1024**2:
             _full_window=(key,weakref.ref(uv),weakref.ref(valid),window,roi.nbytes)
@@ -292,6 +302,25 @@ def prepare(state, g):
     return True
 
 
+def prime_window(settings, alpha):
+    """Prepare a cacheable full-frame UV window on its own idle draw."""
+    h,w=alpha.shape
+    if not 16*1024**2 <= alpha.size*16 <= 64*1024**2 or not settings.stack_opacity:
+        return False
+    if (_source_version==ops.mask_map_version and _full_window is not None
+            and _full_window[0]==(0,0,w,h) and _full_window[1]() is ops.uv_pass
+            and _full_window[2]() is ops.uv_valid):
+        return False
+    for layer in settings.layers:
+        if (layer.enabled and layer.opacity and layer.paint=="IMAGE"
+                and layer.image and layer.image.has_data):
+            state=dict(size=(w,h),weight=alpha,offset=(0,0))
+            if not prepare(state,layer):return False
+            _window_texture(state["fill_window"])
+            return True
+    return False
+
+
 def prepare_proxy(state):
     # Finish the offscreen pass before binding the replay shader and samplers.
     proxy=state.get("fill_proxy")
@@ -300,20 +329,23 @@ def prepare_proxy(state):
         state["fill_byte"]=0  # linear, premultiplied RGBA
 
 
+def _window_texture(window):
+    if "texture" not in window:
+        data=window["data"]
+        h,w=data.shape[:2]
+        buffer=gpu.types.Buffer("FLOAT",data.size,data.ravel())
+        window["texture"]=gpu.types.GPUTexture((w,h),format="RGBA32F",data=buffer)
+        del window["data"]
+    return window["texture"]
+
+
 def bind(shader, state):
     if "fill_uv_tex" not in state:
         basis = gpu.types.Buffer("FLOAT",16,np.eye(4,dtype=np.float32).ravel())
         kernel = gpu.types.GPUTexture((2,2),format="RGBA16F",data=basis)
         kernel.filter_mode(True)
         state["fill_kernel"] = kernel
-        window=state.pop("fill_window")
-        if "texture" not in window:
-            data=window["data"]
-            h, w = data.shape[:2]
-            buffer = gpu.types.Buffer("FLOAT",data.size,data.ravel())
-            window["texture"]=gpu.types.GPUTexture((w,h),format="RGBA32F",data=buffer)
-            del window["data"]
-        state["fill_uv_tex"]=window["texture"]
+        state["fill_uv_tex"]=_window_texture(state.pop("fill_window"))
         src = state.pop("fill_source")
         if "fill_image_tex" not in state:
             state["fill_image_tex"] = _source_texture(src,state["fill_byte"])

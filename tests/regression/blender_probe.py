@@ -258,27 +258,39 @@ def install_cache_check(d, scene, ctx, phase):
     from types import SimpleNamespace
 
     checked = f.result["cache_parity"] = []
+    crops = f.result["crop_parity"] = []
     render = d._render
     seen = set()
 
     def compare(state, cache, *, warm=False):
         result = render(state, cache, warm=warm)
-        if not warm or not d.is_global_adjustment(state) or state["revision"] in seen:
+        if not warm:
             return result
-        seen.add(state["revision"])
+        local = state["edit_key"][3] == "adjustment" and state["path"][0] == "mask"
+        if not local and not d.is_global_adjustment(state):
+            return result
+        key = (local, state["revision"])
+        if key in seen:
+            return result
+        seen.add(key)
         before, phase[0] = phase[0], "cold_check"
         try:
-            verify(state, cache)
+            verify(state, cache, local)
         finally:
             phase[0] = before
         return result
 
-    def verify(state, cache):
+    def verify(state, cache, local):
         # Compare the baseline prediction as well as the calibrated output.
         # Equal outputs alone could hide a stale stationary tile.
-        dummy = SimpleNamespace(drag_preview=None, wipe=None, clip=False)
-        d.begin(ctx, dummy, None, ("picture",), adjustment="warm", use_ready=False)
-        cold = dummy.drag_preview
+        if local:
+            key = d._ready_key(scene, state["path"], None, "warm", False, ())
+            cold = d._local_from_global(scene, key, "warm", state["colorspace"])
+            assert cold and cold["under_tex"] is not state["under_tex"]
+        else:
+            dummy = SimpleNamespace(drag_preview=None, wipe=None, clip=False)
+            d.begin(ctx, dummy, None, ("picture",), adjustment="warm", use_ready=False)
+            cold = dummy.drag_preview
         assert cold
         cold["current"] = cold["origin"]
         render(cold, cache, warm=True)
@@ -287,7 +299,7 @@ def install_cache_check(d, scene, ctx, phase):
             b = np.array(cold[field].read(), dtype=np.float32, copy=True)
             assert np.array_equal(a.view(np.uint32), b.view(np.uint32)), field
             del a, b
-        checked.append(state["revision"])
+        (crops if local else checked).append(state["revision"])
 
     d._render = compare
 
@@ -345,6 +357,10 @@ def stress():
 
     for name in (
         "warmup",
+        "begin",
+        "_local_from_global",
+        "_refresh_parameters",
+        "_viewer_region",
         "_viewer_pixels",
         "_viewer_texture",
         "_stationary_atlas",
@@ -355,6 +371,8 @@ def stress():
         profile(name)
     profile("rebuild", f.grade)
     profile("_append_fill", f.grade)
+    profile("sync", f.grade)
+    profile("prime_window", d.uv_preview)
     heartbeat = {}
     clock = [time.perf_counter()]
 
@@ -365,18 +383,30 @@ def stress():
         return 0.007
 
     bpy.app.timers.register(watch)
+    setup_start = time.perf_counter()
     ui.tab = "picture"
     ui.open["gradients"] = True
     bpy.ops.image.view_all(fit_view=True)
     ui.folded = ui.no_active = False
-    st.stack_mode = "PASS"
-    st.layers.clear()
     img = next(
         n.image
         for n in bpy.data.materials["robo-eyes"].node_tree.nodes
         if n.type == "TEX_IMAGE" and n.image
     )
+    # Exercise selection while the real picker is still loading. Keep cache
+    # and pixel fixtures on the direct, cold RNA path as a separate control.
+    if case in ("drag", "quality"):
+        requested = set()
+        start = time.perf_counter()
+        while p._wait_image_preview(img, requested):
+            assert time.perf_counter() - start < 15, img.name
+            yield 0.01
+        maxima["setup.picker_elapsed"] = round(1000 * (time.perf_counter() - start), 2)
+    st.stack_mode = "PASS"
+    st.layers.clear()
+    start = time.perf_counter()
     assert tuple(img.size) == (6622, 3157)
+    maxima["setup.image_size"] = round(1000 * (time.perf_counter() - start), 2)
     for i in range(10):
         layer = st.layers.add()
         layer.enabled = True
@@ -396,6 +426,7 @@ def stress():
     p._inspect(st, path)
     f.grade.request(sc)
     f.area.tag_redraw()
+    maxima["setup.request_elapsed"] = round(1000 * (time.perf_counter() - setup_start), 2)
     yield 0.8
     if case == "motion":
         try:
@@ -506,7 +537,6 @@ def stress():
             "key": key,
             "intervals_ms": ticks,
             "draws": len(ticks),
-            "p95": round(float(np.percentile(ticks, 95)), 3),
             "worst": round(max(ticks), 3),
             "over33": sum(t > 33 for t in ticks),
             "press": round(press, 3),
@@ -517,10 +547,18 @@ def stress():
         }
         results.append(r)
         phase[0] = "between"
-        print("DRAG", key, len(ticks), r["p95"], r["worst"], flush=True)
     bpy.app.timers.unregister(watch)
+    # NumPy's first percentile call can load modules on Blender's UI thread.
+    # Report the same samples after all gestures, including the cost of analysis.
+    start = now()
+    for r in results:
+        r["p95"] = round(float(np.percentile(r["intervals_ms"], 95)), 3)
+        print("DRAG", r["key"], r["draws"], r["p95"], r["worst"], flush=True)
+    maxima["report.statistics"] = round(1000 * (now() - start), 2)
     if case == "cache":
         assert len(f.result["cache_parity"]) >= 3, f.result["cache_parity"]
+        assert len(f.result["crop_parity"]) >= 3, f.result["crop_parity"]
+        assert not counters.get("between._local_from_global"), counters
         assert not counters.get("between._stationary_atlas"), counters
         assert not counters.get("setup.rebuild"), counters
     f.result["timer"] = {

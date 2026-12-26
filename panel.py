@@ -6723,6 +6723,7 @@ def _release_image_choices(view):
     view.image_rows=view.image_choices=view.image_cursor=None
     view.image_requested=set()
     view.image_wait={}
+    view.image_choice=None
 
 
 def _open_image_picker(settings,key):
@@ -6833,6 +6834,21 @@ class CCB_OT_image_key(bpy.types.Operator):
         return {"FINISHED"}
 
 
+def _wait_image_preview(image,requested):
+    """Let Blender decode a cold file without taking its image lock in input."""
+    if image.source!="FILE":return False
+    uid=image.session_uid
+    if uid in _pending_images or bpy.app.is_job_running("RENDER_PREVIEW"):
+        return True
+    if uid in requested or image.has_data:return False
+    preview=image.preview
+    if preview and (preview.is_image_custom or any(preview.image_size)):return False
+    requested.add(uid)
+    _pending_images[uid]=image
+    _schedule(_start_image_previews,.001)
+    return True
+
+
 def _start_image_previews():
     pending=_pending_images.copy()
     _pending_images.clear()
@@ -6880,10 +6896,8 @@ def _image_option(c,image,x,y,ready,visible,radius):
             now=ui.anim.now()
             waiting=ui.image_wait
             deadline=waiting.setdefault(uid,now+5.)
-            if not busy and uid not in ui.image_requested and not c.dry and ui.sheet:
-                ui.image_requested.add(uid)
-                _pending_images[uid]=image
-                _schedule(_start_image_previews,.001)
+            if not busy and not c.dry and ui.sheet:
+                _wait_image_preview(image,ui.image_requested)
             c.shape(x,y,size,size,TRACK,radius)
             if now<deadline and ui.sheet:
                 _wake_region(now+motion.WAKE_INTERVAL)
@@ -7111,6 +7125,26 @@ def _dispatch(context,index):
     from . import presets
     key,title,items,selected,anchor=ui.sheet
     value=items[index][0]
+    if key[0]=="image" and value is not None:
+        image=_picker_image(value)
+        if image and image.session_uid not in (ui.image_rows or ()) and _wait_image_preview(image,ui.image_requested):
+            # Keep the sheet cancelable. A new pick, a different scene or
+            # even reopening the same menu must invalidate the old click.
+            origin,sheet,scene=ui,ui.sheet,context.scene.session_uid
+            owner=_owner(context.scene.crypto_color,key[1:])
+            if owner is None:return
+            target=owner.as_pointer()
+            choice=origin.image_choice=object()
+            def waiting():
+                if origin.sheet is not sheet or origin.image_choice is not choice:return None
+                return _wait_image_preview(image,origin.image_requested)
+            def select():
+                if bpy.context.scene.session_uid!=scene:return
+                current=_owner(bpy.context.scene.crypto_color,key[1:])
+                if current and current.as_pointer()==target and _picker_image(value)==image:
+                    _dispatch(bpy.context,index)
+            _later(select,wait_for_image=waiting)
+            return
     shown=getattr(ui,"blend_shown",None)
     _retire_sheet()
     kind=key[0]
@@ -7796,7 +7830,7 @@ def _redraw(context=None):
                 area.tag_redraw()
 
 
-def _later(fn,*,wait_for_grade=False,action=None):
+def _later(fn,*,wait_for_grade=False,action=None,wait_for_image=None):
     """Operators can't run from inside the gizmo's own handling of a click."""
     window, area, region = bpy.context.window, bpy.context.area, bpy.context.region
     origin=ui
@@ -7815,6 +7849,17 @@ def _later(fn,*,wait_for_grade=False,action=None):
     def run():
         global ui
         nonlocal copy_job
+        if wait_for_image:
+            try:
+                pending=wait_for_image()
+                if pending is None:return None
+                if pending:
+                    if time.perf_counter()<deadline:return .02
+                    ui=origin
+                    _say("Image still loading","Try again shortly.",error=True)
+                    return None
+            except ReferenceError:
+                return None
         if copy_job and copy_job[0].is_alive():
             _request_redraw(origin,origin.anim.now()+motion.WAKE_INTERVAL)
             return .012
