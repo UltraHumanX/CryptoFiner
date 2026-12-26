@@ -2898,20 +2898,44 @@ def _curve_commit(scene,e,text):
     elif "before_step" in e:_curve_restore(scene,edit)
 
 
-def _begin_adjustment(context, path, adjustment, label, targets=None):
+def _begin_adjustment(context, path, adjustment, label, targets=None, *, view=None):
+    if view is None:
+        view = ui
     try:
         options = {}
         if targets is not None:
             options = dict(all_objects=len(targets) > 1, targets=tuple(it.name for it in targets))
-        drag_preview.begin(context, ui, None, path, adjustment=adjustment, **options)
+        drag_preview.begin(context, view, None, path, adjustment=adjustment, **options)
     except (RuntimeError, ValueError, BufferError, MemoryError, ImportError) as exc:
-        ui.drag_preview = None
+        view.drag_preview = None
         print(f"CryptoFiner {label} preview unavailable:", exc)
 
 
 def _curve_begin_preview(context, index):
     path = ("mask", index) if index is not None else ("picture",)
     _begin_adjustment(context, path, "curves", "curve")
+    ui.curve_retry_until = time.perf_counter() + .25 if not bpy.app.background and grade.busy() else 0.
+
+
+def _curve_retry_preview(scene, view):
+    """Reacquire the original editor after a preceding light commit settles."""
+    selection = view.curve_selection
+    owner = _curve_owner(scene, view.curve_owner)
+    if (view.press_version != ops.mask_map_version or not selection or owner is None
+            or selection[:2] != (scene.session_uid, owner.as_pointer())):
+        return
+    path = ("mask", view.curve_owner) if view.curve_owner is not None else ("picture",)
+    for window in bpy.context.window_manager.windows:
+        if window.scene != scene:
+            continue
+        for area in window.screen.areas:
+            if area.type != "IMAGE_EDITOR":
+                continue
+            for region in area.regions:
+                if region.as_pointer() == view.region:
+                    with bpy.context.temp_override(window=window, area=area, region=region):
+                        _begin_adjustment(bpy.context, path, "curves", "curve", view=view)
+                    return
 
 
 def _curve_drag(context,key,x,fine):
@@ -2944,6 +2968,24 @@ def _curve_release(scene,key,cancel):
     ui.curve_edit=None
 
 
+def _curve_remove(scene,index,data,ch,i):
+    if not 0 < i < len(data[ch])-1:
+        return
+    data[ch].pop(i)
+    grade.set_curve(scene,json.dumps(data),index=index)
+    ui.curve_selection=None
+    _undo_step()
+
+
+def _curve_remove_selected(scene,key):
+    if not _curve_valid(scene,key):
+        return
+    _,index,(_,_,ch,i,count)=key
+    node=grade.curve_node(scene,index)
+    if node and len(node.mapping.curves[ch].points)==count:
+        _curve_remove(scene,index,_curve_points(node),ch,i)
+
+
 def _change_curve(scene,coords,x,y,begin=False,remove=False):
     x0,y0,w,h,ch=coords[:5]
     px=min(1.,max(0.,(x-x0)/w))
@@ -2966,10 +3008,8 @@ def _change_curve(scene,coords,x,y,begin=False,remove=False):
         near=dist[i]<=w*10/312
         if remove:
             ui.curve_selection=None
-            if near and 0<i<len(points)-1:
-                points.pop(i)
-                grade.set_curve(scene,json.dumps(ui.curve_data),index=ui.curve_owner)
-                _undo_step()
+            if near:
+                _curve_remove(scene,ui.curve_owner,ui.curve_data,ch,i)
             ui.curve_data=None
             return False
         if not near and .003<px<.997:
@@ -3012,7 +3052,21 @@ def _curve_tick():
             v.curve_scene=None
             continue
         value=json.dumps(v.curve_data)
-        if not drag_preview.adjust(scene,v,curve=value):
+        had_preview = v.drag_preview is not None
+        updated = drag_preview.adjust(scene,v,curve=value)
+        if not updated and not v.curve_fallback and (had_preview or v.curve_retry_until):
+            # Keep just the latest pose. A graph write here starts another job
+            # and can strand the whole gesture on the compositor path.
+            if had_preview and not v.curve_retry_until:
+                v.curve_retry_until=time.perf_counter()+.25
+            if grade.busy() and time.perf_counter() < v.curve_retry_until:
+                pending=True
+                continue
+            v.curve_retry_until=0.
+            if not grade.busy():
+                _curve_retry_preview(scene,v)
+                updated=drag_preview.adjust(scene,v,curve=value)
+        if not updated:
             if grade._compositing["running"] and not grade._free():
                 pending=True
                 continue
@@ -3027,6 +3081,7 @@ def _curve_tick():
 def _finish_curve(scene,cancel):
     pending=ui.curve_scene
     ui.curve_scene=None
+    ui.curve_retry_until=0.
     if cancel:
         owner=_curve_owner(scene,ui.curve_owner)
         if ui.curve_fallback and owner and owner.as_pointer()==ui.curve_selection[1]:
@@ -3053,6 +3108,11 @@ def _curve_fields(c,index,selection,points):
         i=selection[3]
         u=c.u
         width=(c.x1-c.x0-design.FIELD_GAP*u)/2
+        if 0 < i < len(points)-1:
+            key=("curve_remove",index,selection)
+            _text_button(c,key,c.x1,c.y+design.LEVEL_LABEL_OFFSET*u,"Remove Point",right=True)
+            top=design.LEVEL_INSET+design.FIELD_HEIGHT
+            c.hit(key,c.x1-96*u,c.y+top*u,96*u,(design.LEVEL_ROW-top)*u)
         for axis,label in enumerate(("Input","Output")):
             x=c.x0+axis*(width+design.FIELD_GAP*u)
             c.text(x,c.y+design.LEVEL_LABEL_OFFSET*u,label,MUTED,design.TYPE_CAPTION)
@@ -4579,6 +4639,10 @@ _TIPS={
 def _control_tip(key,settings):
     if not key:return
     kind=key[0]
+    if kind in {"graph","curve_remove"}:
+        shortcut="Option-click" if sys.platform=="darwin" else "Alt-click"
+        if kind=="curve_remove":return f"Remove selected point · {shortcut} it on the curve"
+        return f"Click to add · Drag to move · {shortcut} a point to remove"
     if kind in {"mask","mark","eye","object_tool"} and 0<=key[1]<len(settings.items):
         prefix={"mask":"Edit","mark":"Mark for group adjustments","eye":"Show or hide",
                 "object_tool":"Edit top visible fill"}
@@ -8059,6 +8123,9 @@ def _act(context, key):
     settings = scene.crypto_color
     kind = key[0]
     if kind=="light_solo":return
+    if kind=="curve_remove":
+        _curve_remove_selected(scene,key)
+        return
     item = None
     if settings.index < len(settings.items):
         item = settings.items[settings.index]

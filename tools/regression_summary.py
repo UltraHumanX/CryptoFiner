@@ -343,6 +343,19 @@ def summarize(folder):
                     lines.append(f"Light preview {motion['draws']} draws / {motion['samples']} events, "
                                  f"{motion['distinct']} value changes, "
                                  f"p95 {motion['p95_ms']:.2f} ms, worst {motion['worst_ms']:.2f} ms")
+                curves = data.get("curves_after_light")
+                if curves:
+                    summary["advanced"]["curves_after_light"] = curves
+                    lines.append(f"Curves after light edits, {curves['gpu_frames']} GPU samples, "
+                                 f"p95 {curves['p95_ms']} ms, worst {curves['worst_ms']} ms, "
+                                 f"release {curves['release_ms']} ms")
+                    gap = max(curves["worst_ms"], curves["release_ms"])
+                    if curves["fallback"] or not curves["gpu_frames"]:
+                        errors[key+"-curves"] = "Curve preview failed to resume on GPU"
+                    elif gap > 100:
+                        errors[key+"-curves"] = "Curve gesture gap over 100 ms"
+                    elif gap > 33:
+                        warnings.append(f"Curve gesture gap {gap} ms")
                 lines.append(f"Advanced Edit on {data.get('target')}, changed {data.get('changed')} pixels, "
                              f"max outside mask {data.get('outside_max')}")
                 selection = data.get("selection")

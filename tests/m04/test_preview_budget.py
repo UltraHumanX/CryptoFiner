@@ -221,6 +221,7 @@ class ObjectCurveReplay(unittest.TestCase):
         self.env["_curve_target"](state, settings, ("mask", 1))
         self.assertEqual((state["curve_target"], state["curve_index"]), ("B", 1))
         groups = self.env["bpy"].data.node_groups
+        groups.new.return_value.users = 0
         node = groups.new.return_value.nodes.new.return_value
         node.mapping.curves = range(4)
         node.mapping.evaluate.side_effect = lambda _, x: x
@@ -236,6 +237,7 @@ class ObjectCurveReplay(unittest.TestCase):
         self.assertEqual(rows, {None: 0, "B": 1, "D": 2})
         np.testing.assert_array_equal(original[:, 0, 0], [9, 1, 3])
         self.assertEqual(groups.remove.call_count, 2)
+        groups.remove.assert_called_with(groups.new.return_value, do_unlink=False)
         self.env["_curve_target"](state, settings, ("picture",))
         self.assertIsNone(state["curve_target"])
         self.assertNotIn("curve_override", state)

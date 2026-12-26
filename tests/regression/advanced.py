@@ -931,6 +931,65 @@ def effects_check(session, glass, available, original_index):
     yield .5
 
 
+def curves_after_light(index):
+    """Grab a point before a new lighting commit finishes, then remove it through the panel."""
+    p, ui, scene = f.p, f.p.ui, f.scene
+    item = f.settings.items[index]
+    original = item.curves, item.light_glossy_direct
+    layout, scroll = ui.open.copy(), ui.scroll
+    ui.open.update(mask_tune=False, mask_selection=False, mask_levels=True)
+    f.area.tag_redraw()
+    yield .7
+    ui.scroll = ui.scroll_max
+    f.area.tag_redraw()
+    yield .45
+    x, y, w, h, channel, owner = next(d for k,*_,d in ui.hits if k == ("graph",))
+    assert owner == index
+    q = round(x+.42*w), round(y+.57*h)
+    assert p._find(*q)[0] == ("graph",)
+    before = viewer()
+    groups = len(bpy.data.node_groups)
+    item.light_glossy_direct = 215
+    p.grade.sync(scene)
+    busy = p.grade.busy()
+    f.g.invoke(None, f.ctx, f.event(*q))
+    timings, gpu_frames = [], 0
+    for step in range(1, 61):
+        start = time.perf_counter()
+        angle = step/60*2*np.pi
+        point = round(q[0]+.10*w*np.sin(angle)), round(q[1]+.20*h*np.sin(2*angle))
+        f.g.modal(None, f.ctx, f.event(*point), set())
+        f.area.tag_redraw()
+        yield .016
+        gpu_frames += int(bool(ui.drag_preview and ui.drag_preview.get("curve_draw")))
+        timings.append((time.perf_counter()-start)*1000)
+    fallback = ui.curve_fallback
+    expected = json.dumps(ui.curve_data)
+    start = time.perf_counter()
+    f.g.exit(None, f.ctx, False)
+    report = f.result["curves_after_light"] = dict(busy=busy, gpu_frames=gpu_frames, fallback=fallback,
+        p95_ms=round(float(np.percentile(timings, 95)), 2), worst_ms=round(max(timings), 2),
+        release_ms=round((time.perf_counter()-start)*1000, 2))
+    yield from settle()
+    assert gpu_frames and not fallback and item.curves == expected, report
+    assert len(bpy.data.node_groups) == groups, "Temporary curve leaked"
+    assert not np.array_equal(before, viewer())
+    ui.scroll = ui.scroll_max
+    f.area.tag_redraw()
+    yield .4
+    assert ui.curve_selection[2] == channel
+    f.click(("curve_remove", index, ui.curve_selection))
+    yield from settle()
+    assert ui.curve_selection is None and p.grade.curve_is_flat(p.grade.curve_node(scene, index))
+    item.light_glossy_direct = original[1]
+    p.grade.set_curve(scene, original[0], index=index)
+    yield from settle()
+    assert np.array_equal(before, viewer()), "Curve and light restore changed the Viewer"
+    ui.open, ui.scroll = layout, scroll
+    f.area.tag_redraw()
+    yield .6
+
+
 def exercise():
     p, ui, scene, settings = f.p, f.p.ui, f.scene, f.settings
     interactive = os.environ.get("CF_TEST_INTERACTIVE") == "1"
@@ -992,6 +1051,8 @@ def exercise():
     yield .5
     f.click(("mask", index))
     yield .45
+    if stress:
+        yield from curves_after_light(index)
     target = settings.layer, item.name
     buttons = [h for h in ui.hits if h[0][0] == "advanced"]
     assert len(buttons) == 1 and buttons[0][0] == ("advanced", *target), buttons

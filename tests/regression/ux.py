@@ -197,6 +197,9 @@ def exercise():
     p._end_entry_steps(ui,e,True)
     assert item.curves==saved
     ui.curve_edit=None
+    f.click(("curve_remove",i,ui.curve_selection))
+    yield .45
+    assert ui.curve_selection is None
     section()
     path=("mask",i,"layer:1")
     p._inspect(st,path)

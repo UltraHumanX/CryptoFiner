@@ -5,6 +5,7 @@ import math
 from pathlib import Path
 from types import SimpleNamespace as NS
 import unittest
+from unittest.mock import Mock, patch
 
 
 class CurveFields(unittest.TestCase):
@@ -118,3 +119,42 @@ class CurveFields(unittest.TestCase):
         self.assertIsNone(self.ui.curve_selection)
         self.assertEqual(self.writes[-1], (0, self.original))
         self.assertEqual(len(self.undo), 2)
+
+    def test_remove_selected_only_for_current_owner_and_interior_point(self):
+        for owner in (None, 0):
+            self.select(owner)
+            key = ("curve_remove", owner, self.ui.curve_selection)
+            self.p._curve_remove_selected(self.scene, key)
+            expected = json.loads(json.dumps(self.original))
+            expected[3].pop(1)
+            self.assertEqual(self.writes[-1], (owner, expected))
+            self.assertIsNone(self.ui.curve_selection)
+            self.p._curve_remove_selected(self.scene, key)
+            self.select(owner, i=0)
+            self.p._curve_remove_selected(self.scene, ("curve_remove", owner, self.ui.curve_selection))
+        self.assertEqual(len(self.writes), 2)
+        self.assertEqual(len(self.undo), 2)
+
+    def test_busy_light_commit_coalesces_positions_and_recovers_before_writing(self):
+        ui = self.ui
+        ui.curve_scene = ("Scene", 37)
+        ui.curve_owner = 0
+        ui.curve_data = self.original
+        ui.curve_fallback = False
+        ui.curve_retry_until = 1.25
+        env = self.p._curve_tick.__globals__
+        resume = Mock()
+        adjust = Mock(side_effect=[False, False, True])
+        with patch.dict(env, _views={7: ui}, _request_redraw=Mock(),
+                        bpy=NS(data=NS(scenes={"Scene": self.scene})),
+                        time=NS(perf_counter=lambda: 1.1),
+                        grade=NS(busy=Mock(side_effect=[True, False, False])),
+                        drag_preview=NS(adjust=adjust), _curve_retry_preview=resume):
+            self.assertEqual(self.p._curve_tick(), .016)
+            resume.assert_not_called()
+            ui.curve_data[3][1][1] = .735
+            self.assertIsNone(self.p._curve_tick())
+            resume.assert_called_once_with(self.scene, ui)
+            self.assertEqual(json.loads(adjust.call_args.kwargs["curve"]), ui.curve_data)
+            self.assertIsNone(ui.curve_scene)
+            self.assertFalse(ui.curve_fallback)

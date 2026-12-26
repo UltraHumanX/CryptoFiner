@@ -318,7 +318,9 @@ def curve_table(scene,state):
         return data
     finally:
         if tree is not None:
-            bpy.data.node_groups.remove(tree)
+            # This private group is normally unlinked. Full ID deletion also
+            # posts window-wide redraws for every position of the moving point.
+            bpy.data.node_groups.remove(tree, do_unlink=tree.users != 0)
 
 
 MASK_SOURCE = """
