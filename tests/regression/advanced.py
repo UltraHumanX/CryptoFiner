@@ -949,7 +949,7 @@ def curves_after_light(index):
     ui.scroll = ui.scroll_max
     f.area.tag_redraw()
     yield .45
-    x, y, w, h, channel, owner = next(d for k,*_,d in ui.hits if k == ("graph",))
+    x, y, w, h, channel, owner, _ = next(d for k,*_,d in ui.hits if k == ("graph",))
     assert owner == index
     q = round(x+.42*w), round(y+.57*h)
     assert p._find(*q)[0] == ("graph",)
@@ -984,7 +984,7 @@ def curves_after_light(index):
     f.area.tag_redraw()
     yield .4
     assert ui.curve_selection[2] == channel
-    f.click(("curve_remove", index, ui.curve_selection))
+    f.right_click_point(index,ui.curve_selection[3])
     yield from settle()
     assert ui.curve_selection is None and p.grade.curve_is_flat(p.grade.curve_node(scene, index))
     item.light_glossy_direct = original[1]

@@ -225,18 +225,13 @@ def exercise():
     p._end_entry_steps(ui,e,True)
     assert item.curves==saved
     ui.curve_edit=None
-    remove=("curve_remove",i,ui.curve_selection)
-    point=f.hit(remove)
-    ui.keep_hover=time.perf_counter()+.35
-    f.g.test_select(None,f.ctx,point)
-    yield .14
-    assert remove in ui.anim.hovered and f.hit(remove)==point
-    f.g.invoke(None,f.ctx,f.event(*point))
-    yield .09
-    assert ui.press==remove and f.hit(remove)==point
-    f.g.exit(None,f.ctx,False)
+    assert "Right-click" in p._control_tip(("graph",),st)
+    selected=ui.curve_selection
+    f.right_click_point(i,0)
+    assert item.curves==saved and ui.curve_selection==selected
+    f.right_click_point(i,selected[3])
     yield .045
-    assert not any(key[0] in {"curve_remove","curve_field"} for key,*_ in ui.hits)
+    assert not any(key[0]=="curve_field" for key,*_ in ui.hits)
     yield .45
     assert ui.curve_selection is None and ui.removed_point is None
     section()

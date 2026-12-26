@@ -2966,27 +2966,21 @@ def _curve_release(scene,key,cancel):
     ui.curve_edit=None
 
 
-def _curve_remove(scene,index,data,ch,i):
-    if not 0 < i < len(data[ch])-1:
-        return
-    owner=_curve_owner(scene,index)
-    if owner is None:return
-    selection=(scene.session_uid,owner.as_pointer(),ch,i,len(data[ch]))
-    point=data[ch].pop(i)
+def _curve_remove(scene,index,data,scope,i):
+    points=data[scope[2]]
+    if not 0 < i < len(points)-1:return
+    point=points.pop(i)
     grade.set_curve(scene,json.dumps(data),index=index)
-    # Keep only the two display values while the row folds away.
-    ui.removed_point=selection,point[:2]
-    ui.curve_selection=None
+    selected=getattr(ui,"curve_selection",None)
+    if selected and selected[:3]==scope:
+        if selected[3]==i:
+            # Keep only the two display values while the row folds away.
+            ui.removed_point=selected,point[:2]
+            ui.curve_selection=None
+        else:
+            # Deleting a neighbour must keep the same point selected.
+            ui.curve_selection=(*scope,selected[3]-int(i<selected[3]),len(points))
     _undo_step()
-
-
-def _curve_remove_selected(scene,key):
-    if not _curve_valid(scene,key):
-        return
-    _,index,(_,_,ch,i,count)=key
-    node=grade.curve_node(scene,index)
-    if node and len(node.mapping.curves[ch].points)==count:
-        _curve_remove(scene,index,_curve_points(node),ch,i)
 
 
 def _change_curve(scene,coords,x,y,begin=False,remove=False):
@@ -2994,34 +2988,35 @@ def _change_curve(scene,coords,x,y,begin=False,remove=False):
     px=min(1.,max(0.,(x-x0)/w))
     py=min(1.,max(0.,(y-y0)/h))
     if begin:
-        ui.curve_owner=coords[5] if len(coords)>5 else None
-        node=grade.curve_node(scene,ui.curve_owner)
-        if not node:return False
-        ui.curve_scene=None
-        ui.curve_fallback=False
-        ui.curve_data=_curve_points(node)
-        ui.press_value=json.dumps(ui.curve_data)
-        owner=_curve_owner(scene,ui.curve_owner)
+        index=coords[5] if len(coords)>5 else None
+        owner=_curve_owner(scene,index)
         if owner is None:return False
-        ui.curve_stored=owner.curves
-        ui.curve_previous=getattr(ui,"curve_selection",None)
-        points=ui.curve_data[ch]
+        scope=scene.session_uid,owner.as_pointer(),ch
+        if len(coords)>6 and coords[6]!=(scope,ui.channel):return False
+        node=grade.curve_node(scene,index)
+        if not node:return False
+        data=_curve_points(node)
+        points=data[ch]
         dist=[math.hypot((p[0]-px)*w,(p[1]-py)*h) for p in points]
         i=dist.index(min(dist))
         near=dist[i]<=w*10/312
         if remove:
-            ui.curve_selection=None
-            if near:
-                _curve_remove(scene,ui.curve_owner,ui.curve_data,ch,i)
-            ui.curve_data=None
+            if near:_curve_remove(scene,index,data,scope,i)
             return False
+        ui.curve_owner=index
+        ui.curve_scene=None
+        ui.curve_fallback=False
+        ui.curve_data=data
+        ui.press_value=json.dumps(data)
+        ui.curve_stored=owner.curves
+        ui.curve_previous=getattr(ui,"curve_selection",None)
         if not near and .003<px<.997:
             i=next((j for j,p in enumerate(points) if p[0]>=px),len(points)-1)
             if min(abs(p[0]-px) for p in points)>.002:
                 points.insert(i,[px,py,"AUTO"])
             else:i=min(range(len(points)),key=lambda j:abs(points[j][0]-px))
         ui.curve_index=i
-        ui.curve_selection=(scene.session_uid,owner.as_pointer(),ch,i,len(points))
+        ui.curve_selection=(*scope,i,len(points))
         if near:return True
     points=ui.curve_data[ch]
     i=ui.curve_index
@@ -3104,11 +3099,12 @@ def _finish_curve(scene,cancel):
     ui.curve_stored=None
 
 
-def _level_cell(c,column,label):
+def _level_cell(c,column,label,columns=3):
     u=c.u
-    x=c.x0+column*design.LEVEL_STEP*u
+    width=(design.CONTENT_WIDTH-(columns-1)*design.FIELD_GAP)/columns
+    x=c.x0+column*(width+design.FIELD_GAP)*u
     c.text(x,c.y+design.LEVEL_LABEL_OFFSET*u,label,MUTED,design.TYPE_CAPTION)
-    return x,c.y+design.LEVEL_INSET*u,design.LEVEL_WIDTH*u,design.FIELD_HEIGHT*u
+    return x,c.y+design.LEVEL_INSET*u,width*u,design.FIELD_HEIGHT*u
 
 
 def _curve_fields(c,index,selection,points):
@@ -3121,10 +3117,9 @@ def _curve_fields(c,index,selection,points):
             selection,values=ui.removed_point
         else:
             values=points[selection[3]]
-        i,count=selection[3:]
-        u=c.u
+        i=selection[3]
         for axis,label in enumerate(("Input","Output")):
-            box=_level_cell(c,axis,label)
+            box=_level_cell(c,axis,label,2)
             value=values[axis]
             key=("curve_field",index,selection,axis)
             if not closing:
@@ -3133,12 +3128,6 @@ def _curve_fields(c,index,selection,points):
                     _scrub_cell(c,key,box,value,"%.3f"%value)
                     continue
             _scrub_capsule(c,key,box,value,"%.3f"%value,design.TYPE_BODY,closing)
-        key=("curve_remove",index,selection)
-        removable=0 < i < count-1
-        y=c.y+(design.LEVEL_INSET+(design.FIELD_HEIGHT-design.ACTION_HEIGHT)/2)*u
-        _action_atom(c,key,c.x0+2*design.LEVEL_STEP*u,y,design.LEVEL_WIDTH*u,"Remove Point",
-                     _hover(c,key,PILL,ROW) if removable else PILL,TEXT if removable else FAINT,
-                     hit=removable and not closing)
 
 
 def _levels(c,st,scene,owner_index=None):
@@ -3186,8 +3175,8 @@ def _levels(c,st,scene,owner_index=None):
                 if active:c.shape(box[0]-2*u,box[1]-2*u,box[2]+4*u,box[3]+4*u,ACCENT_HOT,6*u)
                 c.shape(*box,TEXT,4*u)
         if curve:
-            data=(x+4*u,y+4*u,w-8*u,h-8*u,channel)
-            c.hit(("graph",),x,y,w,h,data if owner_index is None else (*data,owner_index))
+            data=(x+4*u,y+4*u,w-8*u,h-8*u,channel,owner_index,(scope,ui.channel))
+            c.hit(("graph",),x,y,w,h,data)
     _curve_fields(c,owner_index,selection,points)
     if removed and not c.ranges["curve_coordinates"][0]:ui.removed_point=None
     _level_row(c,st,owner_index)
@@ -4657,10 +4646,7 @@ _TIPS={
 def _control_tip(key,settings):
     if not key:return
     kind=key[0]
-    if kind in {"graph","curve_remove"}:
-        shortcut="Option-click" if sys.platform=="darwin" else "Alt-click"
-        if kind=="curve_remove":return f"Remove selected point · {shortcut} it on the curve"
-        return f"Click to add · Drag to move · {shortcut} a point to remove"
+    if kind=="graph":return "Click to add · Drag to move · Right-click a point to remove"
     if kind in {"mask","mark","eye","object_tool"} and 0<=key[1]<len(settings.items):
         prefix={"mask":"Edit","mark":"Mark for group adjustments","eye":"Show or hide",
                 "object_tool":"Edit top visible fill"}
@@ -8054,9 +8040,6 @@ def _act(context, key):
     settings = scene.crypto_color
     kind = key[0]
     if kind=="light_solo":return
-    if kind=="curve_remove":
-        _curve_remove_selected(scene,key)
-        return
     item = None
     if settings.index < len(settings.items):
         item = settings.items[settings.index]
@@ -9538,7 +9521,7 @@ class CCB_OT_add_swatch(bpy.types.Operator):
 
 class CCB_OT_swatch_menu(bpy.types.Operator):
     bl_idname="crypto_color.swatch_menu"
-    bl_label="Palette Actions"
+    bl_label="Curve and Palette Actions"
     bl_options={"INTERNAL"}
 
     @classmethod
@@ -9550,7 +9533,11 @@ class CCB_OT_swatch_menu(bpy.types.Operator):
         if not _panel_ready(context) or ui.press or ui.sheet or ui.entry or ui.pick is not None:
             return {"PASS_THROUGH"}
         x,y=event.mouse_region_x,event.mouse_region_y
-        key,_=_find(x,y)
+        key,data=_find(x,y)
+        if key==("graph",):
+            _change_curve(context.scene,data,x,y,begin=True,remove=True)
+            context.area.tag_redraw()
+            return {"FINISHED"}
         if not key or key[0] not in {"gcolor","gpick"}:return {"PASS_THROUGH"}
         items=[("remove","Remove Color")] if key[0]=="gcolor" else []
         if context.scene.ccb_palette.custom:items.append(("restore","Reset Palette"))

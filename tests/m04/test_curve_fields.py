@@ -40,9 +40,7 @@ class CurveFields(unittest.TestCase):
                    _undo_step=lambda: self.undo.append(1), bpy=NS(app=NS(background=True)),
                    drag_preview=NS(finish=lambda *a, **kw: None, begin=lambda *a, **kw: None),
                    design=NS(SLIDER_WIDTH=124, LEVEL_LABEL_OFFSET=52, LEVEL_INSET=6, LEVEL_ROW=80,
-                             LEVEL_STEP=110, LEVEL_WIDTH=100, TYPE_CAPTION=12, TYPE_BODY=14, FIELD_HEIGHT=38,
-                             ACTION_HEIGHT=40),
-                   _action_atom=Mock(), _hover=Mock(), PILL=1, ROW=2, TEXT=3, FAINT=4,
+                             CONTENT_WIDTH=320, FIELD_GAP=10, TYPE_CAPTION=12, TYPE_BODY=14, FIELD_HEIGHT=38),
                    _kick_bubble=lambda *a: None, MUTED=None,
                    _reveal=lambda c, key, on: [None] if on else [],
                    _gap=lambda c, h: setattr(c, "y", c.y-h*c.u),
@@ -107,33 +105,26 @@ class CurveFields(unittest.TestCase):
         self.p._curve_fields(c, None, self.ui.curve_selection, self.original[3])
         self.assertEqual(c.y, 240)
         self.assertEqual(len(c.cells), 1)
-        self.assertEqual(c.cells[0][:2], (e["key"], (230, 252, 200, 76)))
-        self.assertEqual(c.disabled[0][1], (10, 252, 200, 76))
-        self.assertFalse(self.p._action_atom.call_args.kwargs["hit"])
+        self.assertEqual(c.cells[0][:2], (e["key"], (340, 252, 310, 76)))
+        self.assertEqual(c.disabled[0][1], (10, 252, 310, 76))
         self.p._curve_commit(self.scene, e, "1.5")
         self.assertEqual(self.writes[-1][1][3][0], [0., 1., "AUTO"])
 
-    def test_remove_uses_level_grid_and_retires_hits_during_exit(self):
+    def test_coordinates_fill_row_and_retire_hits_during_exit(self):
         self.select(0)
-        key = ("curve_remove", 0, self.ui.curve_selection)
         for u in (.65, 1., 1.25, 2.):
             c = NS(x0=10, x1=10+320*u, y=400, u=u, dry=False, text=Mock(), cells=[], disabled=[])
             self.p._curve_fields(c, 0, self.ui.curve_selection, self.original[3])
-            action = self.p._action_atom.call_args
-            self.assertEqual(action.args[1], key)
-            self.assertTrue(action.kwargs["hit"])
-            x,y,w = action.args[2:5]
-            left,bottom,width,height = c.cells[-1][1]
-            self.assertAlmostEqual(x+w, c.x1)
-            self.assertAlmostEqual(x-left-width, 10*u)
-            self.assertAlmostEqual(y+20*u, bottom+height/2)
-        self.p._curve_remove_selected(self.scene, key)
+            left,right = [cell[1] for cell in c.cells]
+            self.assertAlmostEqual(right[0]+right[2], c.x1)
+            self.assertAlmostEqual(right[0]-left[0]-left[2], 10*u)
+            self.assertEqual(left[1:],right[1:])
+        self.remove_at(0,1)
         c.cells.clear()
         with patch.dict(self.p._curve_fields.__globals__, _reveal=lambda *args: [None]):
             self.p._curve_fields(c, 0, None, None)
         self.assertFalse(c.cells)
         self.assertEqual(len(c.disabled), 2)
-        self.assertFalse(self.p._action_atom.call_args.kwargs["hit"])
 
     def test_add_point_then_remove_clears_selection(self):
         coords = (0, 0, 312, 120, 3, 0)
@@ -145,20 +136,37 @@ class CurveFields(unittest.TestCase):
         self.assertEqual(self.writes[-1], (0, self.original))
         self.assertEqual(len(self.undo), 2)
 
-    def test_remove_selected_only_for_current_owner_and_interior_point(self):
+    def remove_at(self, owner, i, channel=3):
+        x,y = self.original[channel][i][:2]
+        self.p._change_curve(self.scene,(0,0,312,120,channel,owner),x*312,y*120,True,True)
+
+    def test_remove_targets_pointer_and_preserves_endpoints_and_other_channels(self):
         for owner in (None, 0):
-            self.select(owner)
-            key = ("curve_remove", owner, self.ui.curve_selection)
-            self.p._curve_remove_selected(self.scene, key)
+            self.select(owner,i=2)
+            selected = self.ui.curve_selection
+            self.remove_at(owner,0)
+            self.remove_at(owner,-1)
+            self.p._change_curve(self.scene,(0,0,312,120,3,owner),180,15,True,True)
+            self.assertEqual(self.ui.curve_selection,selected)
+            self.remove_at(owner,1)
             expected = json.loads(json.dumps(self.original))
             expected[3].pop(1)
             self.assertEqual(self.writes[-1], (owner, expected))
-            self.assertIsNone(self.ui.curve_selection)
-            self.p._curve_remove_selected(self.scene, key)
-            self.select(owner, i=0)
-            self.p._curve_remove_selected(self.scene, ("curve_remove", owner, self.ui.curve_selection))
+            self.assertEqual(self.ui.curve_selection, (*selected[:3],1,3))
         self.assertEqual(len(self.writes), 2)
         self.assertEqual(len(self.undo), 2)
+
+    def test_remove_without_selection_and_ignore_stale_object_or_channel(self):
+        x,y=self.original[0][1][:2]
+        for scope in (((37,11,0),"RGB"), ((37,22,0),"Red"), ((17,22,0),"RGB")):
+            self.p._change_curve(self.scene,(0,0,312,120,0,0,scope),312*x,120*y,True,True)
+        self.assertFalse(self.writes)
+        self.ui.channel="Red"
+        self.remove_at(0,1,0)
+        self.assertEqual(len(self.writes),1)
+        self.assertEqual(len(self.undo),1)
+        self.assertEqual(len(self.writes[0][1][0]),3)
+        self.assertEqual(self.writes[0][1][1:],self.original[1:])
 
     def test_busy_light_commit_coalesces_positions_and_recovers_before_writing(self):
         ui = self.ui

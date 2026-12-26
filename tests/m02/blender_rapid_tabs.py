@@ -76,6 +76,20 @@ def click(key):
     q=hit(key)
     g.invoke(None,ctx,event(*q))
     g.exit(None,ctx,False)
+
+
+def right_click_point(index, point):
+    """Use the current graph bounds after a reveal, edit or scroll."""
+    x,y,w,h,channel,owner,_=next(d for k,*_,d in p.ui.hits if k==("graph",))
+    assert owner==index
+    a,b=grade.curve_node(scene,index).mapping.curves[channel].points[point].location
+    q=round(x+w*a),round(y+h*b)
+    assert p._find(*q)[0]==("graph",),q
+    e=event(*q)
+    e.type="RIGHTMOUSE"
+    assert p.CCB_OT_swatch_menu.invoke(None,ctx,e)=={"FINISHED"}
+
+
 def ease(t):
     return t*t*(3-2*t)
 
