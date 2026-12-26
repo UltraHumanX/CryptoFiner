@@ -92,7 +92,7 @@ class LightSolo(unittest.TestCase):
                                     light_color_glossy_direct=(1., .5, 0.))
         target = ("CryptoObject", "card")
         self.session = SimpleNamespace(names=("glass", "card"), layer=target[0],
-                                       influence=[{}, {"glossy_direct": 1.}])
+                                       profiles=[None, SimpleNamespace(available={"glossy_direct"})])
         self.ui = SimpleNamespace(advanced=target, press=("light_solo", *target, "glossy_direct"),
                                   press_data=(3, id(self.session)))
         self.ops = SimpleNamespace(mask_map_version=3, reading="")
@@ -125,7 +125,7 @@ class LightSolo(unittest.TestCase):
         self.ui.advanced = ("CryptoObject", "glass")
         self.assertIsNone(held(None, self.session))
         self.ui.advanced = self.ui.press[1:3]
-        self.session.influence[1].clear()
+        self.session.profiles[1].available.clear()
         self.assertIsNone(held(None, self.session))
 
     def test_tip_names_real_pass_and_multiplier(self):

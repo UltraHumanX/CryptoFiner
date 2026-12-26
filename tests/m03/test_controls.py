@@ -607,8 +607,10 @@ class ControlTests(unittest.TestCase):
         rule = SimpleNamespace(source_color=colors[0], replacement=colors[1])
         item = SimpleNamespace(selection_index=0, name="Test")
         settings = SimpleNamespace(layer="layer", items=[item], index=0, id_data=None)
+        ui.all_passes = None
+        diffuse = {"diffuse_direct"}
         session = SimpleNamespace(mixer=SimpleNamespace(palettes=[colors]),
-                                  influence=[{"diffuse_direct":1.}])
+                                  profiles=[SimpleNamespace(main=diffuse, available=diffuse)])
         palette = SimpleNamespace(LIMIT=8, display=lambda rgb:rgb)
         with patch.dict(self.env, ops=SimpleNamespace(lighting_for=lambda _:session),
                         selection_colors=palette, _icon=Mock(), _SELECTION_SLIDERS=()):
@@ -640,6 +642,15 @@ class ControlTests(unittest.TestCase):
                     _,y,_,h = hits["selection_swatch"]
                     self.assertAlmostEqual(y+h,ui.hits[0][2])
                     self.assertAlmostEqual(texts["Selection Colors"]-(y+h/2),30*u)
+                    swatches = [hit[1:] for hit in ui.hits if hit[0][0]=="selection_swatch"]
+                    dots = [args for kind,args,*extras in c.calls if kind=="shape" and extras[0].get("dash",0)<0
+                            and abs(args[1]+args[3]/2-(y+h/2))<.01]
+                    self.assertEqual(len(dots),len(colors))
+                    self.assertAlmostEqual(dots[0][0],c.x0)
+                    for j, (dot, hit) in enumerate(zip(dots,swatches)):
+                        self.assertAlmostEqual(dot[0],c.x0+j*design.BUTTON_HEIGHT*u)
+                        self.assertAlmostEqual(dot[0]+dot[2]/2,hit[0]+hit[2]/2)
+                    self.assertLess(swatches[-1][0]+swatches[-1][2],hits["selection_pick"][0])
                     if item.selections:
                         rx,ry,rw,rh = hits["selection_color"]
                         self.assertEqual((rw,rh),(design.SETTING_WIDTH*u,design.FIELD_HEIGHT*u))

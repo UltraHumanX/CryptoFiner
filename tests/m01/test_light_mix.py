@@ -139,6 +139,71 @@ class MixerTests(unittest.TestCase):
         edits = {0: {"emission": (1 + 2**30, 1, 1)}, 1: {"emission": (1 - 2**30, 1, 1)}}
         self.assertEqual(self.mixer.render_objects(edits, masks).tobytes(), self.original.tobytes())
 
+    def test_pass_visibility_is_local_to_the_mask_not_the_combined_frame(self):
+        shape = (5, 8192)
+        def rgb(value):
+            return tuple(np.full(shape, value, np.float32) for _ in range(3))
+
+        passes = {key: rgb(0.) for key in mix.REQUIRED}
+        passes["Transmission Color"] = rgb(1.)
+        direct = passes["Transmission Direct"][0]
+        direct[1, 2:6] = 4.  # Bright neighbour in mixed pixels only.
+        direct[2, 20] = .25  # A single highlight in a large, dim pass.
+        passes["Transmission Indirect"] = rgb(.6)
+        passes["Emission"][0][1:3, 10] = .00001
+        passes["Glossy Direct"] = rgb(30.)  # No color product.
+        combined = (*rgb(1.), np.ones(shape, np.float32))
+        combined[3][2, 20] = .2  # Pure ownership on a transparent silhouette.
+        source = SimpleNamespace(combined=combined, passes=passes)
+        mixer = mix.Mixer(source)
+        w = np.ones((1,shape[1]-2), np.float32)
+        w[0,:5] = .995
+        masks = [(w, np.s_[y:y+1, 1:-1]) for y in (1,2)]
+        masks.append((w*0., masks[0][1]))
+        for rows in (1, 32):
+            mixer._rows = rows
+            a,b,empty = mixer.analyze(masks)
+            self.assertGreater(a.influence["transmission_direct"], 0.)
+            self.assertEqual(b.influence["transmission_direct"], 0.)
+            self.assertEqual(a.main, {"transmission_indirect"})
+            self.assertEqual(b.main, {"transmission_direct","transmission_indirect"})
+            self.assertEqual(a.available, b.available)
+            self.assertEqual(a.available, b.main | {"emission"})
+            self.assertFalse(empty.available or empty.main)
+        self.assertEqual(direct[1,2], 4.)
+
+    def test_weak_pass_can_be_reached_and_existing_edits_stay_visible(self):
+        main = frozenset({"glossy_direct"})
+        both = main | {"emission"}
+        profile = mix.PassProfile({}, main, both)
+        neutral = dict(light_emission=100., light_color_emission=(1.,)*3, light_muted_emission=False)
+        item = SimpleNamespace(**neutral)
+        self.assertEqual(profile.visible(item, False), main)
+        self.assertEqual(profile.visible(item, True), both)
+        for field, value in zip(neutral, (0., (1.,.1,.2), True)):
+            edited = SimpleNamespace(**{**neutral, field:value})
+            self.assertEqual(profile.visible(edited, False), both)
+
+    def test_thin_masks_black_combined_and_negative_light(self):
+        source = fixture()
+        for plane in source.combined[:3]:
+            plane.fill(0.)
+        for planes in source.passes.values():
+            for plane in planes:
+                plane.fill(0.)
+        source.passes["Emission"][0][1,0] = -.02
+        source.passes["Emission"][0][2,0] = 20.  # Film alpha is zero.
+        mixer = mix.Mixer(source)
+        for rows in (1, 8):
+            mixer._rows = rows
+            weights = np.array([[0.], [.12], [1.]], np.float32)
+            profile, = mixer.analyze([(weights, np.s_[0:3,0:1])])
+            self.assertEqual(profile.influence["emission"], 0.)
+            self.assertEqual(profile.main, {"emission"})
+            self.assertEqual(profile.available, profile.main)
+            weights[1,0] = 0.
+            self.assertFalse(mixer.analyze([(weights, np.s_[0:3,0:1])])[0].available)
+
     def test_influence_matches_uncropped_strips(self):
         rng = np.random.default_rng(854)
         shape = (51, 173)

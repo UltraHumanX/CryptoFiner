@@ -1,5 +1,7 @@
 """Cycles reference mixer for untransformed EXR PassSnapshot planes."""
 
+from typing import NamedTuple
+
 import numpy as np
 
 
@@ -16,6 +18,33 @@ _SOURCES["emission"] = ("Emission", None)
 KEYS = tuple(_SOURCES)
 _UNITY = (1., 1., 1.)
 _TILE_PIXELS = 65536
+_FULL_WEIGHT = 1. - 1e-5
+_PEAK_LIMIT = 1. / 255
+
+
+class PassProfile(NamedTuple):
+    """Source measurements, independent of the current gain, tint or mute."""
+    influence: dict
+    main: frozenset
+    available: frozenset
+
+    def visible(self, item, expanded):
+        if expanded or self.main == self.available:
+            return self.available
+        # A saved adjustment must stay reachable after the next render.
+        return self.main.union(k for k in self.available - self.main
+                               if getattr(item, "light_muted_" + k)
+                               or getattr(item, "light_" + k) != 100.
+                               or tuple(getattr(item, "light_color_" + k)) != _UNITY)
+
+
+def _rgb_energy(rgba, mask):
+    # Gather each RGBA32F pixel as one 16-byte record. Boolean indexing RGB
+    # directly builds row/column index arrays per selection. Unpack before
+    # taking abs so the float64 sum sees the same contiguous RGB order.
+    pixels = rgba.view("V16")[..., 0][mask]
+    rgb = pixels.view(np.float32).reshape(-1, 4)[:, :3]
+    return np.abs(rgb).sum(dtype=np.float64)
 
 
 class Mixer:
@@ -213,11 +242,16 @@ class Mixer:
         return result
 
     def influence(self, masks, *, check=lambda: None):
-        """Per pass, sum(abs(contribution RGB)) / sum(abs(Combined RGB)).
+        """Original interior energy ratios, including faint and mixed samples."""
+        return [p.influence for p in self.analyze(masks, check=check)]
 
-        Select pixels with weight and alpha >= .99. If none qualify, use all
-        pixels with positive weight and alpha. Each selected pixel counts once.
-        Empty or black selections report zero for every key.
+    def analyze(self, masks, *, check=lambda: None):
+        """Measure ratios and row visibility together, once on the read worker.
+
+        A Cycles light plane covers the entire image. Mixed Cryptomatte pixels
+        cannot identify which surface supplied that light. Prefer fully owned
+        pixels even on transparent film, or the strongest coverage of a thin
+        subject. Keep every nonzero masked signal accessible in the full list.
         """
         result = []
         for weight, (ys, xs) in masks:
@@ -225,34 +259,71 @@ class Mixer:
             combined = self.base[::-1][ys, xs]
             alpha = combined[..., 3]
             interior = False
-            for y in range(0, len(weight), self._rows):
-                check()
-                rows = slice(y, y + self._rows)
-                if ((weight[rows] >= .99) & (alpha[rows] >= .99)).any():
-                    interior = True
-                    break
-            sums = dict.fromkeys(KEYS, 0.)
-            denominator = 0.
+            strongest = 0.
             for y in range(0, len(weight), self._rows):
                 check()
                 rows = slice(y, y + self._rows)
                 w, a = weight[rows], alpha[rows]
-                select = (w >= .99) & (a >= .99) if interior else (w > 0) & (a > 0)
-                columns = np.flatnonzero(select.any(axis=0))
+                strongest = max(strongest, float(w.max(where=a>0, initial=0.)))
+                interior |= bool(((w >= .99) & (a >= .99)).any())
+                if interior and strongest >= _FULL_WEIGHT:
+                    break
+            trusted = _FULL_WEIGHT if strongest >= _FULL_WEIGHT else strongest*.9
+            sums = dict.fromkeys(KEYS, 0.)
+            peaks = dict.fromkeys(KEYS, 0.)
+            available = set()
+            denominator = 0.
+            energy = 0.
+            count = 0
+            for y in range(0, len(weight), self._rows):
+                check()
+                rows = slice(y, y + self._rows)
+                w, a = weight[rows], alpha[rows]
+                covered = (w > 0) & (a > 0)
+                columns = np.flatnonzero(covered.any(axis=0))
                 if not len(columns):
                     continue
-                denominator += np.abs(combined[rows, :, :3][select]).sum(dtype=np.float64)
-                # Trim only completely empty columns at either end of this strip.
-                # The selected samples and the reduction order stay identical.
+                # Preserve the measured .99 interior ratio and reduction order.
+                select = (w >= .99) & (a >= .99) if interior else covered
+                rgba = combined[rows]
+                subtotal = _rgb_energy(rgba, select)
+                denominator += subtotal
+                own = covered & (w >= trusted)
+                count += np.count_nonzero(own)
+                energy += subtotal if np.array_equal(own, select) else _rgb_energy(rgba, own)
                 left, right = columns[0], columns[-1] + 1
                 select = select[:, left:right]
+                own = own[:, left:right]
+                covered = covered[:, left:right]
+                full = select.all()
+                # Reuse compact row-major indices across channels on sparse
+                # strips. Dense masks are faster with NumPy's boolean gather.
+                sparse = not full and np.count_nonzero(select) < select.size // 2
+                indices = np.flatnonzero(select) if sparse else None
                 region = (slice(ys.start + y, min(ys.stop, ys.start + y + self._rows)),
                           slice(xs.start + left, xs.start + right))
                 for (key, c), (light, tint) in self._planes.items():
-                    values = light[::-1][region][select].astype(np.float64)
-                    if tint is not None:
-                        values *= tint[::-1][region][select]
+                    source = light[::-1][region]
+                    if tint is None:
+                        values = source.astype(np.float64)
+                    else:
+                        values = np.multiply(source, tint[::-1][region], dtype=np.float64)
                     np.abs(values, out=values)
-                    sums[key] += values.sum()
-            result.append({k: float(v / denominator) if denominator else 0. for k, v in sums.items()})
+                    if peaks[key] <= _PEAK_LIMIT:
+                        if not values.max():
+                            continue
+                        peak = float(values.max(where=own, initial=0.))
+                        peaks[key] = max(peaks[key], peak)
+                        if key not in available and (peak or values.max(where=covered, initial=0.)):
+                            available.add(key)
+                    if sparse:
+                        sums[key] += values.ravel()[indices].sum()
+                    else:
+                        sums[key] += values.sum() if full else values[select].sum()
+            ratios = {k: float(v / denominator) if denominator else 0. for k, v in sums.items()}
+            # Use local contrast for dark subjects and cap the threshold for
+            # HDR. A small highlight can matter even at a tiny energy ratio.
+            floor = min(_PEAK_LIMIT, .01 * energy / max(1, 3 * count))
+            main = frozenset(k for k in available if peaks[k] > floor)
+            result.append(PassProfile(ratios, main, frozenset(available)))
         return result

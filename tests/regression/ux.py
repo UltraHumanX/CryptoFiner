@@ -70,6 +70,9 @@ def swatch_check():
             for i,phase in enumerate((0.,.5,1.)):
                 p._swatch_shape(c,(12+48*i,12,25,25),p.PANEL,phase)
             samples=np.array(fb.read_color(0,0,144,48,4,0,"FLOAT"))
+            fb.clear(color=(1.,1.,1.,1.))
+            p._swatch_shape(c,(12,12,25,25),(1.,1.,1.,1.),handle=True)
+            white=np.array(fb.read_color(24,24,16,1,4,0,"FLOAT"))[0,:,0]
     finally:
         off.free()
         gpu.state.blend_set(blend)
@@ -83,7 +86,9 @@ def swatch_check():
     idle,mid,active=alpha[:,24,37:40]
     assert 0<idle[0]<.3 and active[1]>active[0] and mid[1]>idle[1]
     assert np.argmax(active)==np.argmax(idle)+1
-    f.result["swatch_edge"]=dict(offset_px=1,opacity=alpha[:,24,37:40].round(4).tolist())
+    assert white[0]>.999 and white[-1]>.999 and white.min()<.90,white
+    f.result["swatch_edge"]=dict(offset_px=1,opacity=alpha[:,24,37:40].round(4).tolist(),
+                                 white_handle_contrast=float(1-white.min()))
 
 
 def exercise():
@@ -243,9 +248,20 @@ def exercise():
     x,y,w,h=data[:4]
     q=round(x+.42*w),round(y+.57*h)
     assert p._find(*q)[0]==("graph",)
+    ui.keep_hover=time.perf_counter()+2.5
+    f.g.test_select(None,f.ctx,(q[0]-20,q[1]))
+    yield p.motion.TIP_DELAY+.3
+    assert ui.last_tip and "Right-click" in ui.last_tip[1]
+    f.g.test_select(None,f.ctx,q)
+    assert ui.tip_due is not None, "A moving pointer left stale help on the graph"
+    yield .35
+    assert not ui.last_tip
+    yield p.motion.TIP_DELAY
+    assert ui.last_tip and ui.last_tip[0]==q
     f.g.invoke(None,f.ctx,f.event(*q))
     f.g.exit(None,f.ctx,False)
     yield .5
+    assert not ui.last_tip, "Curve help returned after the click without a new hover"
     ui.scroll=ui.scroll_max
     yield from capture("curve-coordinates")
     key=("curve_field",i,ui.curve_selection,1)

@@ -491,6 +491,48 @@ def selection_edge_probe(mixer, region, tolerance, feather):
     return result
 
 
+def check_pass_rows(target, expected):
+    p, ui = f.p, f.p.ui
+    labels = [k for k, _ in p._LIGHT_LABELS if k in expected]
+    for kind in ("light_solo", "light_color"):
+        actual = [key[-1] for key,*_ in ui.hits if key[:-1] == (kind, *target)]
+        assert actual == labels, (target, kind, actual, labels)
+    for k in labels:
+        f.hit(("slider", "light", *target, "light_" + k))
+    return labels
+
+
+def pass_list_check(session, index):
+    """Compare every object with the unmodified read, including mixed edges."""
+    p, ui, settings = f.p, f.p.ui, f.settings
+    baseline = f.grade.light_edits(settings)
+    image = viewer()
+    checked = {}
+    for name, profile in zip(session.names, session.profiles):
+        i = settings.items.find(name)
+        if i < 0 or not settings.items[i].enabled:
+            continue
+        target = settings.layer, name
+        p._select_mask(settings, i)
+        f.area.tag_redraw()
+        yield .12
+        assert ui.advanced == target
+        main = check_pass_rows(target, profile.visible(settings.items[i], False))
+        checked[name] = dict(main=main, additional=sorted(profile.available-set(main)))
+        if profile.main != profile.available:
+            f.click(("light_list", *target))
+            yield .12
+            check_pass_rows(target, profile.available)
+            f.click(("light_list", *target))
+            yield .12
+            check_pass_rows(target, main)
+    p._select_mask(settings, index)
+    f.area.tag_redraw()
+    yield .45
+    assert baseline == f.grade.light_edits(settings) and np.array_equal(image, viewer())
+    f.result["pass_rows"] = checked
+
+
 def solo_check(item, keys):
     """Click, hold and scrub real pass buttons before installing timing probes."""
     ui, settings = f.p.ui, f.settings
@@ -599,8 +641,8 @@ def selection_hold(path, latched):
 def selection_check(session, index):
     p, ui, scene, settings = f.p, f.p.ui, f.scene, f.settings
     available = [i for i, palette in enumerate(session.mixer.palettes) if palette
-                 and settings.items[i].enabled and any(session.influence[i].get(k)
-                 for k in ("diffuse_direct", "diffuse_indirect"))]
+                 and settings.items[i].enabled and not session.profiles[i].main.isdisjoint(
+                     ("diffuse_direct", "diffuse_indirect"))]
     assert available, "No diffuse swatches"
     chosen = max(available, key=lambda i: settings.items[i].pixels*len(session.mixer.palettes[i]))
     item = settings.items[chosen]
@@ -849,6 +891,11 @@ def effects_check(session, glass, available, original_index):
     f.area.tag_redraw()
     yield .45
     assert ui.advanced==target
+    profile = session.profiles[session.names.index(glass)]
+    if not set(available) <= profile.main:
+        f.click(("light_list", *target))
+        yield .25
+        check_pass_rows(target, profile.available)
     plain = viewer()
     p._act(f.ctx,("glare",))
     yield from settle()
@@ -1039,14 +1086,15 @@ def exercise():
     fixture = bool(glass)
     if not glass and influence:
         glass = max(influence,key=lambda name:sum(influence[name].get(k,0.) for k in transmission))
-    available = [k for k in transmission if influence.get(glass,{}).get(k,0.)>0.]
+    profiles = dict(zip(session.names, session.profiles))
+    available = [k for k in transmission if glass in profiles and k in profiles[glass].available]
     if fixture or stress:
         assert tuple(available)==transmission, ("Missing glass contribution",glass,influence.get(glass))
     if available:
         f.result["glass"] = dict(name=glass, passes=available)
     else:
         f.result["glass_skipped"] = "No transmissive object in this scene"
-    targets = [it for it in settings.items if it.enabled and it.name in influence and any(influence[it.name].values())]
+    targets = [it for it in settings.items if it.enabled and it.name in profiles and profiles[it.name].main]
     assert targets, "No editable object"
     # Start on a visibly large object that has a real specular contribution.
     item = max(targets, key=lambda it: it.pixels * (1 + min(1., influence[it.name].get("glossy_direct", 0.))))
@@ -1070,7 +1118,8 @@ def exercise():
     assert ui.advanced == target and ui.advanced_box
     assert not any(h[0] == ("side_fold",) for h in ui.hits)
     f.hit(("close_advanced",))
-    keys = [k for k, _ in p._LIGHT_LABELS if influence[item.name].get(k, 0.) > 0.]
+    profile = profiles[item.name]
+    keys = check_pass_rows(target, profile.visible(item, False))
     path = ("light", *target)
     for k in keys:
         f.hit(("slider", *path, "light_" + k))
@@ -1078,6 +1127,11 @@ def exercise():
     f.result.update(target=item.name, controls=keys, ready=True)
     bpy.ops.screen.screenshot(filepath=str(f.output.with_suffix(".open.png")))
     if not interactive:
+        yield from pass_list_check(session, index)
+        if profile.main != profile.available:
+            f.click(("light_list", *target))
+            yield .3
+            keys = check_pass_rows(target, profile.available)
         yield from solo_check(item, keys)
     observe_gestures(ui,interactive)
     if interactive:

@@ -997,11 +997,15 @@ class LightingSession(NamedTuple):
     mixer: light_mix.Mixer
     names: tuple
     masks: list
-    influence: list
+    profiles: list
     transmission: bool
     shadow: tuple | None = None
     preview_factors: dict | None = None
     mask_version: int = -1
+
+    @property
+    def influence(self):
+        return [profile.influence for profile in self.profiles]
 
 
 lighting = None
@@ -1140,8 +1144,8 @@ def _decode_render(args, origin, with_lighting, passes, check=lambda: None, *, f
                     remaining -= blurred[0].nbytes
     mixer.palettes = tuple(palettes)
     names = tuple(mask["name"] for mask in masks)
-    influence = mixer.influence(weights, check=check)
-    return decoded, LightingSession(origin, args[1], args[-1], mixer, names, weights, influence,
+    profiles = mixer.analyze(weights, check=check)
+    return decoded, LightingSession(origin, args[1], args[-1], mixer, names, weights, profiles,
                                     transmission, shadow, preview)
 
 

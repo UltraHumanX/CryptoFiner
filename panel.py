@@ -184,6 +184,7 @@ class State:
     entry = None
     inspector = None
     advanced = closing_advanced = advanced_box = advanced_position = advanced_hits = None
+    all_passes = None
     sheet = None
     preset_confirm = None
     sheet_box = None
@@ -201,6 +202,7 @@ class State:
     drawn_size = None
     presented = None
     pointer = (0,0)
+    graph_rest = (0,0)
     folded = False
     image_move = None
     tab = "picture"  # or "mask"
@@ -312,6 +314,9 @@ void main() {
         float alpha = body + rim;
         vec3 rgb = pow(max(col.rgb, vec3(0.0)), vec3(2.2)) * body
                  + pow(edge.rgb, vec3(2.2)) * rim;
+        // Handles can sit on white. Fade a dark backing outside the fill.
+        float shade = params.z * col.a * (1.0 - smoothstep(.5, 2.3, offset));
+        alpha += (1.0-alpha) * shade;
         fragColor = vec4(rgb / max(alpha, 1e-6), alpha);
         return;
     }
@@ -1603,7 +1608,8 @@ def _swatch_shape(c,box,fill,focus=0.,*,end=None,handle=False):
     # Handles sit on arbitrary images or a strip of their own color.
     idle=.48 if handle else design.SWATCH_RIM
     alpha=idle+(design.SWATCH_ACTIVE-idle)*focus
-    c.shape(*box,fill,min(box[2:])/2,end=end,edge=(*TEXT[:3],alpha),dash=-1.-focus)
+    c.shape(*box,fill,min(box[2:])/2,end=end,edge=(*TEXT[:3],alpha),
+            soft=.42 if handle else 0.,dash=-1.-focus)
 
 
 def _color_chip(c,key,rgb,x,y,d,*,owner=None,selected=False):
@@ -2578,8 +2584,9 @@ def _selection_controls(c,settings):
             _selection_hint(c,message)
             continue
         colors=session.mixer.palettes[index]
-        diffuse=session.influence[index]
-        if not any(diffuse.get(k,0.)>0. for k in ("diffuse_direct","diffuse_indirect")):
+        profile=session.profiles[index]
+        diffuse=profile.available if ui.all_passes==target or item.selections else profile.main
+        if diffuse.isdisjoint(("diffuse_direct","diffuse_indirect")):
             _selection_hint(c,"No diffuse light on this object")
             continue
         swatches=_selection_palette(item,colors)
@@ -2590,15 +2597,14 @@ def _selection_controls(c,settings):
         if not c.dry:
             row=design.BUTTON_HEIGHT*u
             cy=c.y+row/2
-            step=(c.x1-c.x0-row)/selection_colors.LIMIT
+            radius=10*u
+            step=min(row,(c.x1-c.x0-row)/selection_colors.LIMIT)
             for j,rgb in enumerate(swatches):
                 key=("selection_swatch",*target,rgb)
                 x=c.x0+j*step
-                cx=x+step*.5
-                radius=10*u
-                _color_chip(c,key,selection_colors.display(rgb),cx-radius,cy-radius,2*radius,
+                _color_chip(c,key,selection_colors.display(rgb),x,cy-radius,2*radius,
                             selected=source==rgb)
-                c.hit(key,x,c.y,step,row)
+                c.hit(key,x+radius-step*.5,c.y,step,row)
             _pipette(c,c.x1,cy-12*u,("selection_pick",*target))
         if rule is None:
             _selection_hint(c,"Choose a swatch or sample the object")
@@ -3021,6 +3027,8 @@ def _curve_remove(scene,index,data,scope,i):
 
 
 def _change_curve(scene,coords,x,y,begin=False,remove=False):
+    ui.tip=ui.tip_due=None
+    ui.graph_rest=(x,y)
     x0,y0,w,h,ch=coords[:5]
     px=min(1.,max(0.,(x-x0)/w))
     py=min(1.,max(0.,(y-y0)/h))
@@ -5706,6 +5714,9 @@ def _inspector_window(c,channel,title,origin,w,full_h,progress,closing,*,folded=
 
 def _light_tip(key,settings=None):
     if not key:return None
+    if key[0]=="light_list":
+        if ui.all_passes==key[1:]:return "Show main passes and your adjustments"
+        return "Show all passes · Includes faint light and shared edges"
     if key[0] in {"slider","slider_number"} and key[1:2]==("light",):
         k=key[-1].removeprefix("light_")
     elif key[0] in {"light_solo","light_color"}:
@@ -5786,7 +5797,7 @@ def _solo_pass(settings,session):
         return None
     index=session.names.index(key[2])
     k=key[3]
-    if session.influence[index].get(k,0.)<=0.:return None
+    if k not in session.profiles[index].available:return None
     item=_owner(settings,("light",*ui.advanced))
     if item is None:return None
     gain=(1.,)*3
@@ -5821,6 +5832,7 @@ def _draw_light_solo(c,context,settings):
             ui.solo_error=str(exc)
         return False
     ui.solo_status=dict(_LIGHT_LABELS)[k]+"  ·  Solo"
+    if not any(gain):ui.solo_status+="  ·  0%"
     ui.uv_hit=ui.image_move=None
     return True
 
@@ -5838,6 +5850,7 @@ def _draw_advanced(c,settings,px,top):
     item=_owner(settings,path)
     session=ops.lighting_for(settings.id_data)
     rows=[]
+    more=False
     message=""
     if ops.reading or ops.rendering():
         message="Preparing light cache…" if ops.reading else "Rendering light passes…"
@@ -5850,9 +5863,12 @@ def _draw_advanced(c,settings,px,top):
     elif session is None or item.name not in session.names:
         message=ops.lighting_unavailable(settings.id_data)
     else:
-        influence=session.influence[session.names.index(item.name)]
-        rows=[(k,label) for k,label in _LIGHT_LABELS if influence.get(k,0.)>0.]
-        if not rows:message="No light contribution on this object."
+        profile=session.profiles[session.names.index(item.name)]
+        keys=profile.visible(item,ui.all_passes==target)
+        more=profile.main!=profile.available
+        rows=[(k,label) for k,label in _LIGHT_LABELS if k in keys]
+        if not rows:
+            message="Only faint or shared light detected." if more else "No light contribution on this object."
     u=c.u
     inset=design.TITLE_INSET
     # Leave room for the grip at minimum gain, even with fractional font scaling.
@@ -5872,10 +5888,10 @@ def _draw_advanced(c,settings,px,top):
     origin=ui.advanced_position or (px-w-8*u,top)
     for _ in _inspector_window(c,"advanced","Advanced Edit",origin,w,h,progress,ui.closing_advanced):
         _gap(c,name_step)
-        _advanced_body(c,target,path,item,rows,setup,message,footer,session)
+        _advanced_body(c,target,path,item,rows,setup,message,footer,session,more)
 
 
-def _advanced_body(c,target,path,item,rows,setup,message,footer,session):
+def _advanced_body(c,target,path,item,rows,setup,message,footer,session,more):
     u=c.u
     status=[]
     if item and not item.enabled:status.append("Hidden")
@@ -5886,10 +5902,18 @@ def _advanced_body(c,target,path,item,rows,setup,message,footer,session):
     if rows and getattr(ui,"solo_status",None):status=[ui.solo_status]
     name_width=c.x1-c.x0
     baseline=c.y+12*u
+    if more and not getattr(ui,"solo_status",None):
+        key=("light_list",*target)
+        label="Main passes" if ui.all_passes==target else "All passes"
+        space=_width(label,design.TYPE_CAPTION*u)+design.HEADER_INSET*u
+        _text_button(c,key,c.x1,baseline,label,right=True)
+        c.hit(key,c.x1-space,c.y,space,design.SLIDER_STEP*u)
+        name_width-=space
     if status:
         state="  ·  ".join(status)
+        right=c.x0+name_width
         name_width-=_width(state,design.TYPE_VALUE*u)+12*u
-        c.text(c.x1,baseline,state,MUTED,design.TYPE_VALUE,right=True)
+        c.text(right,baseline,state,MUTED,design.TYPE_VALUE,right=True)
     c.text(c.x0,baseline,c.fit(target[1],name_width,design.TYPE_BODY),TEXT)
     if message:
         if setup:_switch(c,"Light Passes",("light_setup",),False)
@@ -8114,6 +8138,11 @@ def _act(context, key):
             ui.advanced=ui.advanced_box=ui.advanced_hits=None
             ui.anim.visibility("advanced",False,motion.INSPECTOR)
         return
+    if kind=="light_list":
+        if ui.advanced==key[1:]:
+            ui.all_passes=None if ui.all_passes==ui.advanced else ui.advanced
+            ui.hover=ui.tip=None
+        return
     if kind in {"light_setup","light_transmission"}:
         if scene.render.engine=="CYCLES" and not ops.rendering():
             field="light_pass" if kind=="light_setup" else "light_transmission"
@@ -8815,13 +8844,19 @@ class CCB_GT_panel(bpy.types.Gizmo):
         if drop:
             if abs(x-drop[0])+abs(y-drop[1])>3:ui.drop_at=None
             elif key and key[0] in ("selectlayer","amount","choice","visible","more"):key=None
-        if key != ui.hover:
+        # A graph spans many pointer positions under a single hit key. Only
+        # offer help at rest, and retire it as soon as the user starts aiming.
+        moved_on_graph=(key==ui.hover==("graph",) and not ui.press and
+                        math.dist(ui.pointer,ui.graph_rest)>3*ui.overlay_scale)
+        if key != ui.hover or moved_on_graph:
             ui.hover = key
+            if key==("graph",):ui.graph_rest=ui.pointer
             tip=_control_tip(key,context.scene.crypto_color) if not ui.press else None
+            waiting=getattr(ui,"tip_due",None) is not None
             ui.tip=(key,tip) if tip else None
             ui.tip_due=time.perf_counter()+motion.TIP_DELAY if tip else None
             if tip:_schedule(_tip_tick,motion.TIP_DELAY)
-            context.area.tag_redraw()
+            if not (moved_on_graph and waiting):context.area.tag_redraw()
         elif key and key[0]=="wheel" and not ui.press:
             # The entire pad shares the grip key. Wake the spring only when
             # the pointer crosses the resting grip bounds used by _grip_box.

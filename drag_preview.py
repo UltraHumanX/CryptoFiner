@@ -2276,8 +2276,12 @@ def _warm_lighting(scene,ui,cache,state):
                and isinstance(hover[-1],str) else None)
     keys=[]
     if target==getattr(ui,"advanced",None):
-        keys=[key for key in grade.LIGHT_PASSES if session.influence[index].get(key,0.)>0.]
-        keys.sort(key=lambda key:(key!=preferred,-session.influence[index][key]))
+        item=scene.crypto_color.items.get(target[1])
+        if item is None:return
+        profile=session.profiles[index]
+        visible=profile.visible(item,ui.all_passes==target)
+        keys=[key for key in grade.LIGHT_PASSES if key in visible]
+        keys.sort(key=lambda key:(key!=preferred,-profile.influence[key]))
     if selection:
         position=1 if keys and keys[0]==preferred else 0
         keys[position:position]=light_preview.SELECTION_PLANES
