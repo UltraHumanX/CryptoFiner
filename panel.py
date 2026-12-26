@@ -268,7 +268,7 @@ def _shader():
     info.fragment_out(0, "VEC4", "fragColor")
     info.vertex_source("""
 void main() {
-    float margin = params.z + 2.0;
+    float margin = params.w <= -1.0 && params.w >= -2.0 ? 3.0 : params.z + 2.0;
     vPos = rect.xy - margin + pos * (rect.zw + 2.0 * margin);
     gl_Position = vec4(vPos / size * 2.0 - 1.0, 0.0, 1.0);
 }
@@ -300,6 +300,21 @@ void main() {
     float aa = max(params.z, max(fwidth(d)*0.75, 0.75));
     float cover = 1.0 - smoothstep(-aa, aa, d);
     vec4 col = mix(fill, fillEnd, clamp((vPos.x - rect.x) / rect.z, 0.0, 1.0));
+    if (params.w <= -1.0 && params.w >= -2.0) {
+        // Swatches use framebuffer pixels, independent of UI scale. Adjacent
+        // coverages share a boundary, so the rim is never clipped by the fill.
+        vec2 grad = vec2(dFdx(d), dFdy(d));
+        float px = d * inversesqrt(max(dot(grad, grad), 1e-6));
+        float offset = px + params.w + 1.0;
+        float body = col.a * (1.0 - smoothstep(-.85, .85, px));
+        float rim = edge.a * (smoothstep(-.85, .85, offset)
+                            - smoothstep(-.85, .85, offset - 1.0));
+        float alpha = body + rim;
+        vec3 rgb = pow(max(col.rgb, vec3(0.0)), vec3(2.2)) * body
+                 + pow(edge.rgb, vec3(2.2)) * rim;
+        fragColor = vec4(rgb / max(alpha, 1e-6), alpha);
+        return;
+    }
     if(params.w<=-6.0){
         vec2 q=(vPos-rect.xy)/rect.zw*2.-1.;
         if(params.w < -6.5) col.rgb*=clamp(.5+.5*q.y,0.,1.);
@@ -1582,23 +1597,32 @@ def _hex(rgb):
     return "#%02X%02X%02X" % tuple(int(round(min(max(v, 0.0), 1.0) * 255)) for v in rgb)
 
 
-def _color_chip(c,key,rgb,x,y,d,*,owner=None):
-    """Same animated swatch for compact controls and full HEX fields."""
-    box=_grip_box(c,key,x,y,d,d,owner=owner)
-    c.shape(*box,(*rgb,1.),min(box[2:])/2)
+def _swatch_shape(c,box,fill,focus=0.,*,end=None,handle=False):
+    """The animated paint bounds drive both the color and its one-pixel rim."""
+    focus=min(1.,max(0.,focus))
+    # Handles sit on arbitrary images or a strip of their own color.
+    idle=.48 if handle else design.SWATCH_RIM
+    alpha=idle+(design.SWATCH_ACTIVE-idle)*focus
+    c.shape(*box,fill,min(box[2:])/2,end=end,edge=(*TEXT[:3],alpha),dash=-1.-focus)
 
 
-def _color_thumb(c,key,g,x,y,d):
-    box=_grip_box(c,("thumb",)+key,x,y,d,d,owner=key)
-    _thumb(c,g,*box,min(box[2:])/2)
-
-
-def _thumb(c,g,x,y,w,h,r):
+def _color_chip(c,key,rgb,x,y,d,*,owner=None,selected=False):
+    """Keep the original pointer target while the swatch grows and settles."""
     if c.dry:return
-    if g.paint!="IMAGE":
-        c.shape(x,y,w,h,(*g.color_a,1.),r,end=(*g.color_b,1.) if g.paint=="GRADIENT" else None)
-        return
-    _image_thumb(c,g.image,x,y,w,h,r)
+    box=_grip_box(c,key,x,y,d,d,owner=owner)
+    focus=_ease((ui.region,"checked",key),float(selected))
+    _swatch_shape(c,box,(*rgb,1.),focus)
+
+
+def _color_thumb(c,key,g,x,y,d,focus):
+    if c.dry:return
+    box=_grip_box(c,("thumb",)+key,x,y,d,d,owner=key)
+    if g.paint=="IMAGE":
+        _image_thumb(c,g.image,*box,min(box[2:])/2)
+        _swatch_shape(c,box,(0.,0.,0.,0.),focus)
+    else:
+        end=(*g.color_b,1.) if g.paint=="GRADIENT" else None
+        _swatch_shape(c,box,(*g.color_a,1.),focus,end=end)
 
 
 def _image_thumb(c,image,x,y,w,h,r,*,checker=False,cover=False,preview=None):
@@ -1801,7 +1825,7 @@ def _mask_row(c, settings, i):
     if unmatched:
         c.text(right-27*u,y+14*u,"Unmatched",MUTED,design.TYPE_VALUE,right=True)
     elif top:
-        _color_thumb(c,tool,top,left-23*u,y+11*u,16*u)
+        _color_thumb(c,tool,top,left-23*u,y+11*u,16*u,selected)
         c.hit(tool,left-27*u,y+7*u,24*u,24*u)
         c.text(right-27*u,y+14*u,label,MUTED,design.TYPE_VALUE,right=True)
     _eye(c,("eye",i),right-16*u,y+11*u,item.enabled)
@@ -1965,16 +1989,11 @@ def _strip(c, path, gradient, points=None, changes=None):
                 if scale>.04:
                     rx=9*u*scale
                     ry=rx*(1.-spring.strain(.48,.16))
-                    c.shape(x-rx,middle-ry,2*rx,2*ry,(*color,min(1.,scale)),ry,
-                            edge=TEXT,edge_w=2*u*scale)
+                    _swatch_shape(c,(x-rx,middle-ry,2*rx,2*ry),(*color,min(1.,scale)),handle=True)
                 continue
             r*=max(.05,scale)
         box=_grip_box(c,key,x-r,middle-r,r*2,r*2,horizontal=True)
-        c.shape(*box,TEXT,min(box[2],box[3])/2)
-        rim=(1.5+1.2*focus)*u
-        bx,by,bw,bh=box
-        inner_w,inner_h=max(u,bw-2*rim),max(u,bh-2*rim)
-        c.shape(bx+(bw-inner_w)/2,by+(bh-inner_h)/2,inner_w,inner_h,(*color,1.),min(inner_w,inner_h)/2)
+        _swatch_shape(c,box,(*color,1.),focus,handle=True)
         c.hit(key, x - 9 * u, y, 18 * u, 24 * u, (left, width))
 
 
@@ -2160,7 +2179,7 @@ def _gradient(c, settings, base, which, number):
         _stop_percent(c,pos_key,x+3*u,y,46,position,("Position","%.1f%%"))
         c.shape(x+55*u,y+13*u,2*u,6*u,FAINT,u)
         dot=("stopcolor",)+path+(which,)
-        _color_chip(c,dot,rgb,x+65*u,y+8*u,16*u)
+        _color_chip(c,dot,rgb,x+65*u,y+8*u,16*u,selected=selected)
         code=("stophex",)+path+(which,)
         hot=_ease((ui.region,"hot",code),float(c.hovered(code)))
         label=_hex(rgb)
@@ -2193,6 +2212,7 @@ def _swatches(c,settings,path):
     _gap(c,38)
     _pipette(c,c.x1-4*u,c.y,("pipette",)+path)
     colors=_colors(settings)
+    selected=_palette_index(settings,path,colors) if not c.dry else None
     step=24*u
     left=c.x0+4*u
     right=c.x1-32*u
@@ -2212,7 +2232,7 @@ def _swatches(c,settings,path):
                          edge=edge,edge_w=u)
                 _icon(c,"add",x-3*u+width/2,y+12*u,design.ICON_TINY,ink=TEXT)
             else:
-                _color_chip(c,key,colors[i],x,y+5*u,width)
+                _color_chip(c,key,colors[i],x,y+5*u,width,selected=i==selected)
             c.hit(key,x-3*u,y,step,step)
         x+=step
 
@@ -2221,6 +2241,24 @@ def _palette_target(settings,path):
     fill=_owner(settings,path)
     if fill.paint=="SOLID":return path,"color_a","opacity"
     return _point(path,_chosen(fill))
+
+
+def _palette_index(settings,path,colors):
+    """Follow the current fill or stop, including edits made outside the palette."""
+    place,prop,opacity=_palette_target(settings,path)
+    owner=_owner(settings,place)
+    if owner is None:return None
+    rgb=tuple(getattr(owner,prop))
+    palette=settings.id_data.ccb_palette
+    match=None
+    for i,color in enumerate(colors):
+        if not all(abs(a-b)<1e-6 for a,b in zip(color,rgb)):continue
+        alpha=palette.colors[i].alpha if palette.custom else -1.
+        if alpha<0:
+            if match is None:match=i
+        elif abs(alpha-getattr(owner,opacity,100.))<.01:
+            return i
+    return match
 
 
 def _pipette(c, right, y, key):
@@ -2463,7 +2501,7 @@ def _gradients(c, settings, key, base):
             _eye(c,("visible",)+path,x+20*u,y+16*u,g.enabled)
             left=x+48*u
             field=r-96*u
-            _color_thumb(c,row,g,field-32*u,y+12*u,24*u)
+            _color_thumb(c,row,g,field-32*u,y+12*u,24*u,selected)
             c.text(left,y+28*u,c.fit(_layer_name(g),field-left-40*u),TEXT if g.enabled else MUTED)
             mode=("choice","mode")+path
             label=g.bl_rna.properties["mode"].enum_items[g.mode].name
@@ -2558,9 +2596,8 @@ def _selection_controls(c,settings):
                 x=c.x0+j*step
                 cx=x+step*.5
                 radius=10*u
-                if source==rgb:
-                    c.shape(cx-14*u,cy-14*u,28*u,28*u,PANEL,14*u,edge=TEXT,edge_w=1.5*u)
-                _color_chip(c,key,selection_colors.display(rgb),cx-radius,cy-radius,2*radius)
+                _color_chip(c,key,selection_colors.display(rgb),cx-radius,cy-radius,2*radius,
+                            selected=source==rgb)
                 c.hit(key,x,c.y,step,row)
             _pipette(c,c.x1,cy-12*u,("selection_pick",*target))
         if rule is None:
@@ -2742,7 +2779,7 @@ def _field(c,x,y,w,label,key,rgb=None):
     transitioning=opened or bool(closing and closing[0]==key)
     _field_shell(c,key,x,y,w,fill,edge,None if blend_mode else motion.Button.DROPDOWN)
     if rgb is not None:
-        _color_chip(c,("thumb",)+key,rgb,x+w-31*u,y+7*u,24*u,owner=key)
+        _color_chip(c,("thumb",)+key,rgb,x+w-31*u,y+7*u,24*u,owner=key,selected=opened)
     pad=14*u
     muted=rgb is None and (label=="Select preset" or (ui.box and x<ui.box[0]))
     c.text(x+pad,y+14*u,c.fit(label,w-pad-32*u),MUTED if muted else TEXT)
@@ -4079,15 +4116,17 @@ def _line(a, b, color, width):
     batch.draw(shader)
 
 
-def _dot(c, key, x, y, rgb, r):
-    """A point on the line: a colour in a white ring, with a shadow."""
+def _dot(c, key, x, y, rgb, r, selected):
+    """Keep the original drag target while the stop follows the selection spring."""
     u = c.u
-    bx,by,w,h=_grip_box(c,key,x-r,y-r,2*r,2*r)
+    focus=_ease((ui.region,"checked",key),float(selected))
+    radius=r+1.5*u*focus
+    box=_grip_box(c,key,x-radius,y-radius,2*radius,2*radius)
+    bx,by,w,h=box
     radius=min(w,h)/2
     c.shape(bx,by-u,w,h,(*INK[:3],.5),radius,soft=4*u)
-    c.shape(bx,by,w,h,TEXT,radius)
-    rim=min(2.5*u,radius*.5)
-    c.shape(bx+rim,by+rim,w-2*rim,h-2*rim,(*rgb,1.),radius-rim)
+    _swatch_shape(c,box,(*rgb,1.),focus,handle=True)
+    if selected:r+=1.5*u
     c.hit(key, x - r - 3 * u, y - r - 3 * u, r * 2 + 6 * u, r * 2 + 6 * u)
 
 
@@ -4109,16 +4148,16 @@ def _draw_handles(c, context, settings):
         c.shape(*_flex(c,("hmiddle",),x-r,y-r,2*r,2*r), TEXT, r, edge=(*INK[:3], 0.4), edge_w=1)
         c.hit(("hmiddle",), x - 9 * u, y - 9 * u, 18 * u, 18 * u)
     for key, (x, y), rgb, which in (("hstart", a, gradient.color_a, "color_a"), ("hend", b, gradient.color_b, "color_b")):
-        _dot(c, (key,), x, y, rgb, (10 if chosen == which else 8.5) * u)
+        _dot(c, (key,), x, y, rgb, 8.5*u, chosen==which)
     for which, place, rgb, _alpha in grade.gradient_points(gradient):
         if not isinstance(which,int): continue
         key = ("hstop", which)
         _dot(c, key, a[0] + (b[0] - a[0]) * place, a[1] + (b[1] - a[1]) * place, rgb,
-             (9 if chosen == which else 7.5) * u)
+             7.5*u, chosen==which)
     if ui.hover == ("hline",) and len(gradient.stops) < grade.MAX_STOPS:  # where a click would put a point
         x, y = a[0] + (b[0] - a[0]) * ui.line_t, a[1] + (b[1] - a[1]) * ui.line_t
         r = 5 * u
-        c.shape(x - r, y - r, r * 2, r * 2, (*grade.color_at(gradient, ui.line_t)[0], 1.0), r, edge=TEXT, edge_w=1.5)
+        _swatch_shape(c,(x-r,y-r,2*r,2*r),(*grade.color_at(gradient,ui.line_t)[0],1.),handle=True)
 
 
 def _uv_basis(uv,owners,owner,fx,fy,coverage=None):
@@ -4637,6 +4676,7 @@ _TIPS={
     "selection_show":"Click to toggle the mask · Hold for a temporary view",
     "selection_pick":"Sample the surface color inside this object",
     "selection_color":"Change the selected color while keeping light and texture",
+    "wheel_reset":"Reset this pass tint to white · Keep intensity and mute",
     "compare":"Compare with the original · Hold H to hide panels",
     "main_drag":"Drag to move · Hold H to hide panels",
     "curve_field":"Click to type · Drag to adjust · Shift for fine steps",
@@ -4819,7 +4859,7 @@ def _draw_pick(c, context):
         c.text(x+70*u,y+29*u,empty if inside else "Outside image",MUTED,design.TYPE_VALUE)
         return
     values="RGB "+" ".join(str(round(float(ch)*255)) for ch in rgb)
-    c.shape(x+70*u,y+35*u,17*u,17*u,(*rgb,1.),8.5*u)
+    _swatch_shape(c,(x+70*u,y+35*u,17*u,17*u),(*rgb,1.))
     c.text(x+93*u,y+39*u,_hex(rgb),TEXT,design.TYPE_VALUE)
     c.text(x+70*u,y+16*u,values,MUTED,design.TYPE_VALUE)
 
@@ -5566,19 +5606,21 @@ def _tool_shell(c,box,x,target,title,drag,close,fold):
                    "subtract",20,fold)
     if wheel:
         pick_x=left-step
-        if title=="Add Color":
+        reset=_wheel_active(ui) and ui.sheet[0][1:2]==("light_color",)
+        if title=="Add Color" or reset:
             # Use available header space, not a fold threshold. An opening
             # spring crosses that threshold repeatedly during its rebound.
-            width=_width("Add",design.TYPE_CAPTION*u)+2*design.PAD*u
+            label="Reset" if reset else "Add"
+            width=_width(label,design.TYPE_CAPTION*u)+2*design.PAD*u
             bx=pick_x-(step-design.ACTION_HEIGHT*u)-width
             gap=bx-x-design.TITLE_INSET*u-_width(title,design.TYPE_TITLE*u)
             alpha=motion.smooth_unit(gap/(design.HEADER_INSET*u))
             if alpha>0.:
-                add=("wheel_add",)
+                action=("wheel_reset",) if reset else ("wheel_add",)
                 inherited=c.alpha
                 c.alpha*=alpha
-                _action_atom(c,add,bx,action_y,width,"Add",
-                             _hover(c,add,TEXT,TEXT_DOWN),ON_WHITE,hit=alpha>.8)
+                fill=_hover(c,action,PILL) if reset else _hover(c,action,TEXT,TEXT_DOWN)
+                _action_atom(c,action,bx,action_y,width,label,fill,TEXT if reset else ON_WHITE,hit=alpha>.8)
                 c.alpha=inherited
         _circle_action(c,("wheel_pick",),pick_x,action_y,"dropper",design.ICON_ACTION,
                        active=ui.pick is not None)
@@ -5868,7 +5910,7 @@ def _advanced_body(c,target,path,item,rows,setup,message,footer,session):
         c.x0,c.x1=left,right
         swatch=("light_color",*target,k)
         rgb=tuple(getattr(item,"light_color_"+k))
-        _color_chip(c,swatch,rgb,c.x0-u,c.y+4*u,18*u)
+        _color_chip(c,swatch,rgb,c.x0-u,c.y+4*u,18*u,selected=_field_open(swatch))
         c.hit(swatch,c.x0-4*u,c.y,24*u,design.NUMBER_HEIGHT*u)
         c.alpha=inherited
         x=right-d+4*u
@@ -6034,7 +6076,18 @@ def _wheel_action(scene, key):
     settings = scene.crypto_color
     kind = key[0]
     state=ui.sheet[3]
-    if kind=="wheel_add":
+    if kind=="wheel_reset":
+        if ui.sheet[0][1:2]!=("light_color",) or not state["target"]:return
+        path,prop=state["target"]
+        if path[0]!="light" or path[1:]!=ui.advanced or prop!="light_color_"+ui.sheet[0][-1]:return
+        owner=_owner(settings,path)
+        if owner is None:return
+        default=tuple(owner.bl_rna.properties[prop].default_array)
+        state["rgb"]=tuple(getattr(owner,prop))
+        changed=state["rgb"]!=default
+        _wheel_write(settings,state,default)
+        if changed:_undo_step()
+    elif kind=="wheel_add":
         if state["target"] is None and _edit_palette(settings,"add",rgb=state["rgb"],alpha=state["alpha"]):
             _undo_step()
             _redraw()
@@ -6131,7 +6184,8 @@ def _wheel_body(c,state,x,y):
         offset=(px-cx,py-cy)
         key=("wheel",part)
         box=_grip_box(c,key,px-d/2,py-d/2,d,d,owner=key)
-        c.shape(*box,(*rgb,1.),min(box[2:])/2,edge=(1.,1.,1.,1.),edge_w=2*u)
+        focus=_ease((ui.region,"checked",key),float(ui.press==key))
+        _swatch_shape(c,box,(*rgb,1.),focus,handle=True)
         data=(cx,cy,span-12*u if part=="v" else span,px,py,d/2,offset)
         # Keep the exposed part of the grip clickable at full saturation.
         if part=="hs":c.hit(key,px-d/2,py-d/2,d,d,data)
@@ -8872,7 +8926,8 @@ class CCB_GT_panel(bpy.types.Gizmo):
         if key and key[0] in SWITCH_KEYS and data is not None:
             ui.switch_drag=(data[0],data[0],False)
             _kick_bubble(key,motion.SWITCH_GRAB_KICK,preset=motion.SWITCH_IMPULSE)
-        if key and (key[0] in {"gpoint","hstart","hend","hstop","gcolor","gpick","stopcolor","stoprow","amount"}
+        if key and (key[0] in {"gpoint","hstart","hend","hstop","gcolor","gpick","stopcolor","stoprow","amount",
+                               "selection_swatch","light_color"}
                     or _scrub_number(key)):
             _kick_bubble(key,42.)
         if key and key[0]=="tab":

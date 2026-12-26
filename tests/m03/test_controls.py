@@ -1,5 +1,6 @@
 """Record draw calls without GPU access, using the real button/scrub springs."""
 import ast
+import colorsys
 import math
 import re
 import sys
@@ -59,7 +60,8 @@ def panel_functions(source):
     _window_position _visible_windows _inside _inspector_at _wheel_open
     _section _reveal _sliders _selection_controls _selection_palette _selection_hint _selection_mask_path _mask_detail _mask_tab _marked
     _lift _pulse _checkbox _eye _indicator_pair _tool_header _field_shell _field
-    _setting_field _setting_row _color_row _color_chip _field_open _icon_label _input_box _draw_entry _grip_radii _flex _grip_box _scrub_capsule _progress
+    _setting_field _setting_row _color_row _color_chip _swatch_shape _field_open _icon_label _input_box _draw_entry _grip_radii _flex _grip_box _scrub_capsule _progress
+    _palette_index _palette_target _point _chosen _wheel_action _wheel_write
     _percent_label _number_hover _slider_grip _rail_grip _arrival _bubble
     _switch _switch_atom _control_label _scrub_cell _stop_percent _level_cell _level_row _unit
     _slider _display _axis _digits _snap _nudge_value _key_limits _key_slider _background_controls _hex
@@ -72,7 +74,7 @@ def panel_functions(source):
     nodes = [n for n in tree.body if isinstance(n, ast.FunctionDef) and n.name in names]
     nodes.extend(n for n in tree.body if isinstance(n,ast.Assign) and isinstance(n.targets[0],ast.Name)
                  and n.targets[0].id=="_LIGHT_LABELS")
-    env = dict(vars(design), design=design, notices=notices, motion=motion, math=math, re=re,
+    env = dict(vars(design), design=design, notices=notices, motion=motion, math=math, re=re, colorsys=colorsys,
                _copy_shimmer=lambda _: (.2, .8), _percent_height=lambda size: size*.7,
                _chevron=lambda *_: None,
                _wheel_active=lambda _: False, _width=lambda text, size: len(text)*size*.6,
@@ -119,7 +121,88 @@ class ControlTests(unittest.TestCase):
                 self.assertAlmostEqual(row[following][0]-x-w,(design.TOOL_ACTION_STEP-design.ACTION_HEIGHT)*u)
             self.assertNotIn(keys[0],header("Color", design.WIDTH))
             self.assertNotIn(keys[0],header("Add Color", design.WIDTH-90))
+            self.ui.sheet=(("colorwheel","light_color","Object","card","emission"),)
+            keys[0]=("wheel_reset",)
+            row=header("Color",design.WIDTH)
+            x,y,w,h=row[keys[0]]
+            self.assertAlmostEqual(row[keys[1]][0]-x-w,(design.TOOL_ACTION_STEP-design.ACTION_HEIGHT)*u)
+            self.assertAlmostEqual(row[keys[1]][1],y)
+            self.assertNotIn(keys[0],header("Color",design.WIDTH-100))
+            self.ui.sheet=None
+            keys[0]=("wheel_add",)
             self.assertEqual(c.alpha,1.)
+
+    def test_reset_changes_only_the_active_pass_tint_once(self):
+        from unittest.mock import patch, Mock
+        ui=self.ui
+        ui.advanced=("Object","card")
+        tint=(.2,.3,.4)
+        white=(1.,1.,1.)
+        path=("light",*ui.advanced)
+        prop="light_color_emission"
+        owner=SimpleNamespace(light_color_emission=tint,light_emission=278.,light_muted_emission=True,
+                              light_color_diffuse_direct=tint,
+                              bl_rna=SimpleNamespace(properties={prop:SimpleNamespace(default_array=white)}))
+        state=dict(target=(path,prop),rgb=tint,hsv=colorsys.rgb_to_hsv(*tint))
+        ui.sheet=(("colorwheel","light_color",*ui.advanced,"emission"),"Color",[],state)
+        undo=Mock()
+        write=Mock(side_effect=lambda st,path,obj,name,v:setattr(obj,name,v))
+        scene=SimpleNamespace(crypto_color=object())
+        with patch.dict(self.env,_undo_step=undo,_set_fill_value=write,_owner=lambda *_:owner):
+            for _ in range(2):self.p._wheel_action(scene,("wheel_reset",))
+            self.assertEqual(state["rgb"],white)
+            self.assertEqual(state["hsv"][1:],(0.,1.))
+            self.assertEqual(owner.light_color_emission,white)
+            self.assertEqual(owner.light_color_diffuse_direct,tint)
+            self.assertTrue(owner.light_muted_emission)
+            self.assertEqual(owner.light_emission,278.)
+            owner.light_color_emission=tint
+            ui.advanced=("Object","other")
+            self.p._wheel_action(scene,("wheel_reset",))
+            self.assertEqual(owner.light_color_emission,tint)
+        write.assert_called_once()
+        undo.assert_called_once()
+
+    def test_palette_selection_follows_color_stop_and_alpha(self):
+        from unittest.mock import patch
+        rgb=(.1,.2,.3)
+        palette=SimpleNamespace(custom=True,colors=[SimpleNamespace(alpha=v) for v in (-1.,25.,60.)])
+        st=SimpleNamespace(id_data=SimpleNamespace(ccb_palette=palette))
+        g=SimpleNamespace(paint="SOLID",color_a=rgb,opacity=60.,color_b=rgb,alpha_b=25.)
+        with patch.dict(self.env,_owner=lambda *_:g):
+            index=lambda:self.p._palette_index(st,("picture","layer:0"),[rgb]*3)
+            self.assertEqual(index(),2)
+            g.paint="GRADIENT"
+            self.ui.stop="color_b"
+            self.assertEqual(index(),1)
+            g.alpha_b=80.
+            self.assertEqual(index(),0)
+            g.color_b=(.8,.7,.6)
+            self.assertIsNone(index())
+
+    def test_swatch_uses_one_animated_box_and_one_pixel_selection_at_all_scales(self):
+        for u in (.65,1.,1.25,2.):
+            for kind in ("selection_swatch","light_color","stopcolor","gcolor"):
+                ui=view_for(self.env)
+                c=Canvas(u,ui)
+                key=(kind,1)
+                poses=[]
+                for frame in range(95):
+                    ui.time+=1/120
+                    ui.press=key if 2<=frame<9 else None
+                    c.calls.clear()
+                    self.p._color_chip(c,key,design.PANEL[:3],16*u,24*u,20*u,selected=frame>=9)
+                    (op,args,style),=c.calls
+                    self.assertEqual(op,"shape")
+                    x,y,w,h=args[:4]
+                    self.assertAlmostEqual(x+w/2,26*u)
+                    self.assertAlmostEqual(y+h/2,34*u)
+                    poses.append((w,-style["dash"]-1.,style["edge"][3]))
+                self.assertGreater(max(p[0] for p in poses),20*u)
+                self.assertTrue(any(0.<p[1]<1. for p in poses))
+                self.assertEqual(poses[0][1:],(0.,design.SWATCH_RIM))
+                self.assertAlmostEqual(poses[-1][1],1.)
+                self.assertAlmostEqual(poses[-1][2],design.SWATCH_ACTIVE)
 
     def test_window_lag_preserves_resting_capture_and_header_priority(self):
         from unittest.mock import patch
@@ -917,8 +1000,8 @@ class ControlTests(unittest.TestCase):
                     self.p._color_row(c,key,(.2,.4,.6))
                     chip, = [call for call in c.calls if call[0]=="shape" and call[1][4]==(.2,.4,.6,1.)]
                     self.assertEqual(len(chip[1]), 6)
-                    self.assertNotIn("edge", chip[2])
-                    self.assertNotIn("edge_w", chip[2])
+                    self.assertEqual(chip[2]["edge"], (*design.TEXT[:3],design.SWATCH_RIM))
+                    self.assertEqual(chip[2]["dash"],-1.)
                     self.assertEqual(c.calls[-1],("hit",(key,c.x1-170*u,c.y+3*u,170*u,38*u)))
                     self.assertIn("#336699",[a[1][2] for a in c.calls if a[0]=="text"])
 

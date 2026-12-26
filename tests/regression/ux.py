@@ -54,8 +54,41 @@ def fold_check():
         p.Canvas.shape = original
 
 
+def swatch_check():
+    """Measure the rim independently of the fill on the actual GPU."""
+    import gpu
+    from types import SimpleNamespace
+    p=f.p
+    off=gpu.types.GPUOffScreen(144,48,format="RGBA32F")
+    blend=gpu.state.blend_get()
+    try:
+        with off.bind():
+            fb=gpu.state.active_framebuffer_get()
+            fb.clear(color=(0.,0.,0.,0.))
+            c=p.Canvas(SimpleNamespace(width=144,height=48),1.)
+            c.dry=False
+            for i,phase in enumerate((0.,.5,1.)):
+                p._swatch_shape(c,(12+48*i,12,25,25),p.PANEL,phase)
+            samples=np.array(fb.read_color(0,0,144,48,4,0,"FLOAT"))
+    finally:
+        off.free()
+        gpu.state.blend_set(blend)
+    np.testing.assert_allclose(samples[24,24::48,:3],np.tile(np.array(p.PANEL[:3])**2.2,(3,1)),atol=1e-5)
+    alpha=samples[:,:,3].reshape(48,3,48).transpose(1,0,2)
+    # The first outer pixel has identical coverage on four sides. The peak
+    # must move to the next pixel while the fill stays put.
+    for row in alpha:
+        assert np.isfinite(row).all()
+        np.testing.assert_allclose(row,row.T,atol=.002)
+    idle,mid,active=alpha[:,24,37:40]
+    assert 0<idle[0]<.3 and active[1]>active[0] and mid[1]>idle[1]
+    assert np.argmax(active)==np.argmax(idle)+1
+    f.result["swatch_edge"]=dict(offset_px=1,opacity=alpha[:,24,37:40].round(4).tolist())
+
+
 def exercise():
     p, ui, scene, st, bpy = f.p, f.p.ui, f.scene, f.settings, f.bpy
+    swatch_check()
     layer = f.ctx.view_layer
     scene.cycles.samples = 512
     scene.cycles.use_adaptive_sampling = False
@@ -114,7 +147,7 @@ def exercise():
         g.paint=paint
         g.enabled=paint!="SOLID"
         g.opacity=75.
-        g.color_a=(.2,.36,.83)
+        g.color_a=p.PANEL[:3] if paint=="SOLID" else (.2,.36,.83)
     item.layer_index=2
     f.grade.request(scene)
     yield from capture("layers-filled")
@@ -138,6 +171,11 @@ def exercise():
         item.layer_index=index
         path=("mask",i,f"layer:{index}")
         p._inspect(st,path)
+        if index:
+            yield .55
+            f.click(("gcolor",*path,0))
+            yield .35
+            assert p._palette_index(st,path,p._colors(st))==0
         yield from capture(name)
         if index:
             f.click(("inspector_choice","mode",*path))
@@ -304,6 +342,7 @@ def exercise():
             f.click(("gpick",*path))
             yield from capture(f"add-color-{scale}")
             f.hit(("wheel_add",))
+            assert not any(key==("wheel_reset",) for key,*_ in ui.hits)
             f.click(("wheel_fold",))
             yield .55
             assert not any(key==("wheel_add",) for key,*_ in ui.hits)

@@ -1195,6 +1195,22 @@ def exercise():
     tinted = viewer()
     assert np.array_equal(base[:, 3], tinted[:, 3])
     assert np.any(tinted != changed), "Tint failed"
+    # Reset in the picker affects one tint, unlike Reset Light in Advanced Edit.
+    reset=f.hit(("wheel_reset",))
+    assert reset[0]<f.hit(("wheel_pick",))[0] and p._field_open(("light_color",*target,chosen))
+    bpy.ops.screen.screenshot(filepath=str(f.output.with_suffix(".tint.png")))
+    rgb=wheel["rgb"]
+    gain=getattr(item,prop)
+    f.click(("wheel_reset",))
+    yield from settle()
+    assert p._wheel_active(ui) and ui.sheet[3] is wheel
+    assert tuple(wheel["rgb"])==tuple(getattr(item,"light_color_"+chosen))==(1.,1.,1.)
+    assert getattr(item,prop)==gain
+    assert np.array_equal(viewer(),changed), "Reset modified more than the active tint"
+    f.result["tint_reset_exact"]=True
+    p._wheel_write(settings,wheel,rgb)
+    yield from settle()
+    assert np.array_equal(viewer(),tinted), "Picker failed to reapply tint"
     f.click(("dismiss",))
     yield .5
     assert ui.advanced == target

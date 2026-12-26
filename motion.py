@@ -22,7 +22,8 @@ HOVER_BUBBLE = (32., .48)
 
 # Stretch only the shape response. Pointer tracking and value updates stay live.
 ROUND_RATE = .68
-ROUND_KEYS = frozenset({"gcolor","gpick","thumb","stopcolor","gpoint","hstart","hend","hstop","slider","input"})
+ROUND_KEYS = frozenset({"gcolor","gpick","thumb","stopcolor","selection_swatch","light_color",
+                        "gpoint","hstart","hend","hstop","slider","input"})
 ROUND_PRESETS = {preset: (preset[0]*ROUND_RATE, preset[1]) for preset in (
     BUTTON_IN, BUTTON_OUT, CAPTURE, CAPTURE_RELEASE, HOVER, PRESS, RELEASE, BUBBLE, HOVER_BUBBLE)}
 

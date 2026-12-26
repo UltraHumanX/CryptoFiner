@@ -280,7 +280,8 @@ check_notice_tail()
 print("PASS hidden trailing notice releases warmup, stacked and reversing rows stay active")
 
 # Time dilation preserves peak size and the velocity cap even on re-grab.
-for control in ("slider","gpoint","stopcolor","thumb","gcolor","hstart","hend","hstop","gpick"):
+for control in ("slider","gpoint","stopcolor","thumb","gcolor","hstart","hend","hstop","gpick",
+                "selection_swatch","light_color"):
     t=Clock()
     runtime=motion.Runtime(native,lambda end:None,t)
     key=(control,)
