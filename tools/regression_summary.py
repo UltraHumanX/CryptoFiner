@@ -382,7 +382,9 @@ def summarize(folder):
                 lines.append(f"Full replay matches: {len(checked)} revisions")
                 if "crop_parity" in data:
                     crops = summary["crop_parity"] = data["crop_parity"]
-                    if len(set(crops)) < 3 or set(crops) != set(checked):
+                    # The probe can attach between the initial global and
+                    # local draws. Count complete pairs, not unmatched extras.
+                    if len(set(crops).intersection(checked)) < 3:
                         errors[key + "-crop"] = "Missing matching crop comparisons"
                     lines.append(f"Object replay matches: {len(crops)} revisions")
                 summary["cold_setup_ms"] = {

@@ -14,6 +14,21 @@ from unittest.mock import patch
 
 
 class RunNames(unittest.TestCase):
+    def test_require_three_paired_revisions_even_if_setup_also_checked_a_crop(self):
+        with tempfile.TemporaryDirectory() as folder, patch("builtins.print"):
+            out = Path(folder)
+            label = BACKEND + "-cache"
+            save(out/"progress.json", dict(backend=BACKEND, cases=["cache"], controls=[],
+                 errors={}, passed=[label, BACKEND+"-native", "bench", "m03", "m04"], skipped=[],
+                 git="test", scene="scene", core_sha256="core",
+                 builds={BACKEND:dict(bytes=1024, sha256="expected")}))
+            values = {str(i):[1.] for i in range(11)}
+            save(out/"bench.json", dict(ms=values, digests=values))
+            for crops, expected in (([12,14,16,18], 0), ([12,14,16], 1), ([14,16,16], 1)):
+                save(out/(label+".json"), dict(ok=True, board_mb=1, dll="expected",
+                     cache_parity=[14,16,18], crop_parity=crops))
+                self.assertEqual(summarize(out), expected, crops)
+
     def test_live_sync_is_background_and_its_report_rotates(self):
         with tempfile.TemporaryDirectory() as folder, patch("builtins.print"):
             out = Path(folder).resolve()
