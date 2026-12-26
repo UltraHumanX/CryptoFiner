@@ -262,6 +262,29 @@ def exercise():
     while f.grade.busy():
         assert time.monotonic()<deadline
         yield .05
+    action("tab",1)
+    section()
+    yield .55
+    p._inspect(st,path)
+    yield .55
+    try:
+        for scale in (100,max(p.SCALE_OPTIONS)):
+            p._set_scale(f.ctx,scale)
+            f.area.tag_redraw()
+            yield .55
+            f.click(("gpick",*path))
+            yield from capture(f"add-color-{scale}")
+            f.hit(("wheel_add",))
+            f.click(("wheel_fold",))
+            yield .55
+            assert not any(key==("wheel_add",) for key,*_ in ui.hits)
+            f.click(("wheel_fold",))
+            yield .55
+            f.hit(("wheel_add",))
+            f.click(("dismiss",))
+            yield .5
+    finally:
+        p._set_scale(f.ctx,old_scale)
     f.result.update(ok=True)
 
 

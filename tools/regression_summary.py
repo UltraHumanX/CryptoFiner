@@ -300,6 +300,11 @@ def summarize(folder):
                     lines.append(f"Mute restored exact pixels: {mute['restored']}, "
                                  f"Solo: {len(solo['scrub'])} pass changes, "
                                  f"{len(windows)} window drags, largest neighbor shift {drift:.2f} px")
+                if data.get("pinned_windows"):
+                    pins = data["pinned_windows"]
+                    summary["advanced"]["pinned_windows"] = pins
+                    peak = max(row["drift_px"] for row in pins.values())
+                    lines.append(f"Opening and closing tools, largest shift of a manually placed window {peak:.2f} px")
                 switches = data.get("switch_ms")
                 if switches:
                     summary["advanced"]["switch_ms"] = switches

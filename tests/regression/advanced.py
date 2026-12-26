@@ -172,21 +172,23 @@ def window_travel(home, outward, back):
     return report
 
 
+def header_point(key):
+    # Tabs can cover the middle of the main window's drag surface.
+    for k,x,y,w,h,_ in reversed(f.p.ui.hits):
+        if k != key:
+            continue
+        for fx,fy in ((.15,.5),(.05,.87),(.35,.94),(.5,.96),(.02,.5)):
+            q = (round(x+w*fx), round(y+h*fy))
+            if f.p._find(*q)[0] == key:
+                return q
+    raise AssertionError(("No exposed header",key))
+
+
 def drag_windows():
     """Track all four live headers during overlap, escape and a manual drop."""
     p, ui = f.p, f.p.ui
     def origins():
         return np.array([b[:2] for b in (ui.box, ui.side_box, ui.advanced_box, ui.sheet_box)])
-    def header_point(key):
-        # Tabs can cover the middle of the main window's drag surface.
-        for k,x,y,w,h,_ in reversed(ui.hits):
-            if k != key:
-                continue
-            for fx,fy in ((.15,.5),(.05,.87),(.35,.94),(.5,.96),(.02,.5)):
-                q = (round(x+w*fx), round(y+h*fy))
-                if p._find(*q)[0] == key:
-                    return q
-        raise AssertionError(("No exposed header",key))
 
     result = f.result["window_drag"] = {}
     for i, name in enumerate(("main_drag", "side_drag", "advanced_drag", "wheel_drag")):
@@ -218,6 +220,100 @@ def drag_windows():
         result[name] = dict(neighbor_px=drift, max_step_px=step, travel_px=distance)
         assert drift < 1 and step < 60 and distance > 100, (name,result[name],trace[:,i])
         np.testing.assert_allclose(trace[-1,i],start[i] if cancel else held[-1],atol=1.)
+
+
+def pinned_windows(path, target):
+    """Track already placed windows through every redraw of another tool."""
+    p, ui, st = f.p, f.p.ui, f.settings
+    fields = ("main_position", "side_position", "advanced_position", "color_position")
+    saved = {k:getattr(ui,k,None) for k in fields}
+    original = p._window_pose
+    fixed, samples = {}, {}
+
+    def anchor(box):
+        return np.array((box[0],box[1]+box[3]))
+
+    def record(c,key,*args,**kw):
+        result = original(c,key,*args,**kw)
+        if key in fixed:
+            samples[key].append(float(np.linalg.norm(anchor(result[0])-fixed[key])))
+        return result
+
+    def place(name, field, dx):
+        key = (name,)
+        start = anchor(getattr(ui,field))
+        grip = header_point(key)
+        f.g.invoke(None,f.ctx,f.event(*grip))
+        assert ui.press == key
+        yield from f.glide(grip,dx,-16,16)
+        yield .12
+        f.g.exit(None,f.ctx,False)
+        yield .45
+        end = anchor(getattr(ui,field))
+        assert np.linalg.norm(end-start)>20 and p._window_position(key) is not None, (key,start,end)
+        return end
+
+    p._window_pose = record
+    try:
+        p._inspect(st,path)
+        f.area.tag_redraw()
+        yield .6
+        for name,field,dx in (("main_drag","box",-40),("side_drag","side_box",-72),
+                              ("advanced_drag","advanced_box",-148)):
+            fixed[(name,)] = yield from place(name,field,dx)
+            samples[(name,)] = []
+        f.click(("gpick",*path))
+        yield .6
+        assert ui.sheet[1]=="Add Color"
+        keys = ("wheel_add","wheel_pick","wheel_fold","dismiss")
+        row = [next(hit[1:5] for hit in ui.hits if hit[0]==(name,)) for name in keys]
+        for (x,y,w,h), other in zip(row,row[1:]):
+            assert abs(other[0]-x-w-(p.design.TOOL_ACTION_STEP-p.design.ACTION_HEIGHT)*ui.overlay_scale)<.1
+            assert abs(y-other[1])<.1 and abs(h-other[3])<.1
+        bpy.ops.screen.screenshot(filepath=str(f.output.with_suffix(".add-color.png")))
+        original_colors = p._colors(st)
+        custom = st.id_data.ccb_palette.custom
+        rgb = (.21,.51,.93)
+        p._wheel_write(st,ui.sheet[3],rgb)
+        f.click(("wheel_add",))
+        yield .3
+        assert p._wheel_active(ui) and len(p._colors(st))==len(original_colors)+1
+        assert p._hex(p._colors(st)[-1])==p._hex(rgb)
+        if custom:p._edit_palette(st,"remove",len(original_colors))
+        else:p._edit_palette(st,"restore")
+        assert p._colors(st)==original_colors
+        # Deliberately drop the picker over another window, then reopen it.
+        dx = round(ui.advanced_box[0]+54-ui.sheet_box[0])
+        picker = yield from place("wheel_drag","sheet_box",dx)
+        f.click(("dismiss",))
+        yield .6
+        for control in (("stopcolor",*path,"color_a"), ("gpick",*path)):
+            f.click(control)
+            yield .6
+            np.testing.assert_allclose(anchor(ui.sheet_box),picker,atol=.5)
+            f.click(("dismiss",))
+            yield .6
+        for name,close,field in (("side_drag","close_inspector","side_box"),
+                                 ("advanced_drag","close_advanced","advanced_box")):
+            # Only neighbours must stay still during a tool's own animation.
+            point = fixed.pop((name,))
+            f.click((close,))
+            yield .55
+            if name=="side_drag":p._inspect(st,path)
+            else:f.click(("advanced",*target))
+            f.area.tag_redraw()
+            yield .6
+            np.testing.assert_allclose(anchor(getattr(ui,field)),point,atol=.5)
+            fixed[(name,)] = point
+        report = f.result["pinned_windows"] = {
+            key[0]:dict(frames=len(trace), drift_px=max(trace)) for key,trace in samples.items()}
+        assert all(m["frames"]>10 and m["drift_px"]<.5 for m in report.values()),report
+        f.click(("close_inspector",))
+        yield .55
+    finally:
+        p._window_pose = original
+        for k,v in saved.items():setattr(ui,k,v)
+        f.area.tag_redraw()
 
 
 def inspector_motion(index):
@@ -323,6 +419,8 @@ def inspector_motion(index):
             assert ui.closing_side is None and ui.advanced == target
             assert not ui.side_hits
             travel[kind] = window_travel(home, outward, positions[turn:])
+        yield from pinned_windows(path, target)
+        yield .55
         f.click(("close_advanced",))
         assert ui.advanced is None and ui.closing_advanced == target
         assert ui.advanced_box is None and not any(hit[0]==("close_advanced",) for hit in ui.hits)

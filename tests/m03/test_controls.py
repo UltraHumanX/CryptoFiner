@@ -56,6 +56,7 @@ def panel_functions(source):
     _action_atom _text_button _circle_action _button_motion _elastic _hover _ease _gap _footer _tool_alpha _resolve_notices _line_opacity
     _act _retire_hits _inspector_progress _show_inspector _inspector_window _draw_advanced _advanced_origin
     _free_window _window_shift _wheel_slot _wheel_reservation _place_window _wheel_active _window_release
+    _window_position _manual_windows _wheel_open
     _section _reveal _sliders _selection_controls _selection_palette _selection_hint _selection_mask_path _mask_detail _mask_tab _marked
     _lift _pulse _checkbox _eye _indicator_pair _tool_header _field_shell _field
     _setting_field _setting_row _color_row _color_chip _field_open _icon_label _input_box _draw_entry _grip_radii _flex _grip_box _scrub_capsule _progress
@@ -96,6 +97,29 @@ class ControlTests(unittest.TestCase):
     def setUp(self):
         self.ui = view_for(self.env)
         self.c = Canvas(1., self.ui)
+
+    def test_picker_add_uses_the_header_action_row(self):
+        from unittest.mock import patch
+        self.ui.pick = None
+        keys = [("wheel_add",), ("wheel_pick",), ("wheel_fold",), ("dismiss",)]
+        for u in (.65, 1., 1.25, 1.5):
+            c = Canvas(u, self.ui)
+            c.alpha = 1.
+            def header(title, width):
+                box = (52., 40., width*u, design.PICKER_HEIGHT*u)
+                self.ui.hits.clear()
+                with patch.dict(self.env, _icon=lambda *a, **kw: None):
+                    self.p._tool_shell(c, box, box[0], (*box,u), title, ("wheel_drag",), ("dismiss",), 0.)
+                return {k: rect for k,*rect in self.ui.hits if k in keys}
+            row = header("Add Color", design.WIDTH)
+            for key, following in zip(keys, keys[1:]):
+                x,y,w,h = row[key]
+                self.assertAlmostEqual(h,design.ACTION_HEIGHT*u)
+                self.assertAlmostEqual(y,row[following][1])
+                self.assertAlmostEqual(row[following][0]-x-w,(design.TOOL_ACTION_STEP-design.ACTION_HEIGHT)*u)
+            self.assertNotIn(keys[0],header("Color", design.WIDTH))
+            self.assertNotIn(keys[0],header("Add Color", design.WIDTH-90))
+            self.assertEqual(c.alpha,1.)
 
     def test_window_lag_preserves_resting_capture_and_header_priority(self):
         from unittest.mock import patch
@@ -222,6 +246,11 @@ class ControlTests(unittest.TestCase):
             before = expected
         ui.sheet = None
         for _ in range(90):self.assertEqual(frame(),before)
+        # A fresh picker session must respect all four intentional overlaps.
+        ui.sheet = (("colorwheel",),"Add Color",[],{"position":ui.color_position},(1200,480,22,22))
+        for _ in range(90):self.assertEqual(frame(),before)
+        ui.sheet = None
+        for _ in range(90):self.assertEqual(frame(),before)
 
     def test_fill_drag_across_stack_threshold_does_not_move_advanced(self):
         from unittest.mock import Mock, patch
@@ -235,7 +264,60 @@ class ControlTests(unittest.TestCase):
                     pass
                 self.assertEqual(self.p._advanced_origin(c,1212,710,360),(476,710))
 
-    def test_overlap_drop_keeps_momentum_and_next_picker_packs_afresh(self):
+    def test_auto_picker_and_inspector_avoid_manual_window_on_open(self):
+        import colorsys
+        from unittest.mock import Mock, patch
+        c,ui = self.c,self.ui
+        c.width,c.height = 1600,850
+        ui.box = (1212,260,360,504)
+        ui.advanced_position = (844,764)
+        ui.advanced_box = (844,260,360,504)
+        anchor = (1330,500,24,24)
+        def menu(key,title,items,state,**kwargs):
+            ui.sheet = (key,title,items,state,anchor)
+        with patch.dict(self.env,_menu=menu,_redraw=Mock(),colorsys=colorsys,
+                        _inside=lambda box,*args:box==ui.box):
+            self.p._wheel_open(None,("gpick",),None,adding=True)
+        state = ui.sheet[3]
+        self.assertEqual(state["fixed"],{("advanced_drag",):ui.advanced_box})
+        slot = self.p._wheel_reservation(c,ui.sheet)
+        self.assertEqual(slot,self.p._wheel_slot(c,state,anchor))
+        self.assertEqual(slot[0],476)
+        ui.sheet = None
+        self.p._show_inspector("inspector",None)
+        for _ in range(90):
+            ui.time += 1/120
+            box,_,_ = self.p._window_pose(c,("side_drag",),844,260,360,504)
+        self.assertEqual(box[0],476)
+
+    def test_pinned_advanced_precedes_automatic_row_and_survives_other_drags(self):
+        c,ui = self.c,self.ui
+        c.width,c.height = 1600,850
+        pinned = (844,260,360,504)
+        ui.advanced_box = pinned
+        ui.advanced_position = (844,764)
+        state = {"position":(1212,260),"fixed":self.p._manual_windows()}
+        ui.sheet = (("colorwheel",),"Color",[],state,(1300,520,20,20))
+        def frame():
+            ui.time += 1/120
+            c.window_slots = [self.p._wheel_reservation(c,ui.sheet),*state["fixed"].values()]
+            x,top = getattr(ui,"main_position",(1212,764))
+            ui.box = self.p._window_pose(c,("main_drag",),x,top-504,360,504)[0]
+            ui.side_box = self.p._window_pose(c,("side_drag",),844,260,360,504)[0]
+            ui.advanced_box = self.p._window_pose(c,("advanced_drag",),*pinned)[0]
+            self.assertEqual(ui.advanced_box,pinned)
+        for _ in range(90):frame()
+        self.assertEqual((ui.box[0],ui.side_box[0]),(476,108))
+        ui.press = ("main_drag",)
+        ui.gesture = SimpleNamespace(held=True,key=ui.press)
+        ui.window_samples = [(ui.time,*ui.box[:2])]
+        for x in range(480,1041,8):
+            ui.window_samples.append((ui.time,x,260))
+            self.p._place_window(ui.press,x,260,360,504,1.)
+            frame()
+            self.assertEqual(ui.side_box[0],108)
+
+    def test_overlap_drop_keeps_momentum_and_stays_fixed_on_picker_reopen(self):
         c,ui = self.c,self.ui
         c.width,c.height = 1600,850
         ui.window_flights = {}
@@ -273,13 +355,13 @@ class ControlTests(unittest.TestCase):
             previous = ui.box[0]
         self.assertAlmostEqual(previous,930.)
         ui.sheet = picker()
-        self.assertAlmostEqual(frame()[0],previous)
-        ui.time += .7
-        self.assertAlmostEqual(frame()[0],1212.)
+        for _ in range(90):
+            ui.time += 1/120
+            self.assertAlmostEqual(frame()[0],previous)
         ui.sheet = None
-        self.assertAlmostEqual(frame()[0],1212.)
-        ui.time += .7
-        self.assertAlmostEqual(frame()[0],previous)
+        for _ in range(90):
+            ui.time += 1/120
+            self.assertAlmostEqual(frame()[0],previous)
 
     def test_drag_regrabs_visible_shift_and_cancel_returns_from_release(self):
         c,ui = self.c,self.ui

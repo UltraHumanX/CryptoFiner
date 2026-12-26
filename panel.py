@@ -1490,11 +1490,11 @@ def _action_atom(c,key,x,y,w,label,fill,ink=TEXT,size=design.TYPE_CAPTION,*,hit=
     if hit:c.hit(key,x,y,w,h)
 
 
-def _circle_action(c,key,x,y,icon,size,fold=None):
+def _circle_action(c,key,x,y,icon,size,fold=None,*,active=False):
     u=c.u
     d=design.ACTION_HEIGHT*u
     r=design.ACTION_RADIUS*u
-    _elastic(c,key,x,y,d,d,_hover(c,key),r)
+    _elastic(c,key,x,y,d,d,PILL_ON if active else _hover(c,key),r)
     if fold is None:
         _icon(c,icon,x+r,y+r,size)
     else:
@@ -2334,12 +2334,11 @@ def _palette_target(settings,path):
     return _point(path,_chosen(fill))
 
 
-def _pipette(c, right, y, key, *, header=False):
+def _pipette(c, right, y, key):
     u = c.u
     on = ui.pick is not None
     _icon(c,"dropper",right-10*u,y+12*u,design.ICON_ACTION,key=key,ink=TEXT if on else _hover(c,key,MUTED,TEXT))
-    if header:c.hit(key,right-30*u,y-8*u,40*u,40*u)
-    else:c.hit(key,right-24*u,y,28*u,24*u)
+    c.hit(key,right-24*u,y,28*u,24*u)
 
 
 def _progress(c,box,base,color,fraction,radius,**style):
@@ -5400,6 +5399,23 @@ def _place_window(key,x,y,w,h,u):
     elif _wheel_active(ui):ui.sheet[3]["position"]=(left,y+h-design.PICKER_HEIGHT*u)
 
 
+def _window_position(key):
+    if key==("main_drag",):return getattr(ui,"main_position",None)
+    if key==("side_drag",):return getattr(ui,"side_position",None)
+    if key==("advanced_drag",):return getattr(ui,"advanced_position",None)
+    if _wheel_active(ui):return ui.sheet[3].get("position")
+
+
+def _manual_windows():
+    """Snapshot visible manual footprints only when a new tool opens."""
+    fixed={}
+    for name,field in (("main_drag","box"),("side_drag","side_box"),("advanced_drag","advanced_box")):
+        key=(name,)
+        box=getattr(ui,field,None)
+        if box and _window_position(key) is not None:fixed[key]=box
+    return fixed
+
+
 def _window_release(area,key):
     wheel=key==("wheel_drag",)
     state=ui.sheet[3] if wheel else None
@@ -5417,10 +5433,6 @@ def _window_release(area,key):
     tx,ty=_window_bounds(area,u,x+rx,y+ry,w,h)
     _place_window(key,tx,ty,w,h,u)
     if wheel:ui.color_position=state["position"]
-    elif _wheel_active(ui):
-        # A manual drop may overlap any tool. Only this picker session
-        # needs to remember that packing no longer owns the destination.
-        ui.sheet[3].setdefault("placed",set()).add(key)
     # Settle the pointer lag separately from the free flight.
     dx=motion.Spring(box[0]-x,now,motion.REVEAL)
     dy=motion.Spring(box[1]-y,now,motion.REVEAL)
@@ -5449,7 +5461,12 @@ def _free_window(c,x,y,w,h,slots):
 
 
 def _window_shift(c,key,x,y,w,h,home,dragging):
-    slots=getattr(c,"window_slots",None) if key!=("wheel_drag",) else None
+    row=getattr(c,"window_slots",None) if key!=("wheel_drag",) else None
+    manual=_window_position(key) is not None
+    slots=row
+    if not row and not manual:
+        fixed=getattr(ui,"opening_slots",{}).get(key)
+        if fixed:slots=fixed.values()
     grab=getattr(ui,"window_grab",None)
     resume=grab and grab[0]==key
     if resume:ui.window_grab=None
@@ -5460,14 +5477,16 @@ def _window_shift(c,key,x,y,w,h,home,dragging):
             ("window_shift",key,0) in ui.anim.channels or ("window_shift",key,1) in ui.anim.channels):
         return natural
     if slots:
-        # Neighbours keep the space reserved before the grab, including
-        # during flight. A picker opened later packs the new locations.
-        state=ui.sheet[3] if _wheel_active(ui) else {}
-        reserved=state.setdefault("reserved",{})
-        if key not in reserved or not (dragging or key in state.get("placed",())):
-            if not dragging:x,y=_free_window(c,x,y,w,h,slots)
-            reserved[key]=(x,y,w,h)
-        slots.append(reserved[key])
+        # A manual position always wins, even on a later picker opening.
+        # Keep the pre-grab slot for neighbours until this picker closes.
+        if not (manual or dragging):x,y=_free_window(c,x,y,w,h,slots)
+        if row:
+            state=ui.sheet[3] if _wheel_active(ui) else {}
+            if key not in state.get("fixed",{}):
+                reserved=state.setdefault("reserved",{})
+                if key not in reserved or not (manual or dragging):
+                    reserved[key]=(x,y,w,h)
+                row.append(reserved[key])
     unit=WIDTH*c.u
     def axis(i,destination):
         channel=("window_shift",key,i)
@@ -5610,25 +5629,29 @@ def _tool_shell(c,box,x,target,title,drag,close,fold):
         return
     wheel=drag==("wheel_drag",)
     _tool_header(c,x,y+h,w,title,close,actions=3 if wheel else 2)
-    left=x+w-(design.ACTION_OFFSET+design.TOOL_ACTION_STEP)*u
-    _circle_action(c,("wheel_fold" if wheel else "side_fold",),left,y+h-design.ACTION_OFFSET*u,
+    step=design.TOOL_ACTION_STEP*u
+    left=x+w-design.ACTION_OFFSET*u-step
+    action_y=y+h-design.ACTION_OFFSET*u
+    _circle_action(c,("wheel_fold" if wheel else "side_fold",),left,action_y,
                    "subtract",20,fold)
     if wheel:
+        pick_x=left-step
         if title=="Add Color":
             # Use available header space, not a fold threshold. An opening
             # spring crosses that threshold repeatedly during its rebound.
-            bx=left-124*u
+            width=_width("Add",design.TYPE_CAPTION*u)+2*design.PAD*u
+            bx=pick_x-(step-design.ACTION_HEIGHT*u)-width
             gap=bx-x-design.TITLE_INSET*u-_width(title,design.TYPE_TITLE*u)
-            alpha=motion.smooth_unit(gap/(16*u))
+            alpha=motion.smooth_unit(gap/(design.HEADER_INSET*u))
             if alpha>0.:
                 add=("wheel_add",)
                 inherited=c.alpha
                 c.alpha*=alpha
-                _action_atom(c,add,bx,y+h-52*u,64*u,"Add",
-                             _hover(c,add,TEXT,TEXT_DOWN),ON_WHITE,compact=True,hit=alpha>.8)
+                _action_atom(c,add,bx,action_y,width,"Add",
+                             _hover(c,add,TEXT,TEXT_DOWN),ON_WHITE,hit=alpha>.8)
                 c.alpha=inherited
-        _pipette(c,left+(design.ACTION_RADIUS+10-design.TOOL_ACTION_STEP)*u,
-                 y+h-(design.ACTION_OFFSET-design.ACTION_RADIUS+12)*u,("wheel_pick",),header=True)
+        _circle_action(c,("wheel_pick",),pick_x,action_y,"dropper",design.ICON_ACTION,
+                       active=ui.pick is not None)
 
 
 def _tool_header(c,x,top,w,title,close,*,actions=1):
@@ -5647,6 +5670,12 @@ _LIGHT_LABELS = (("glossy_direct","Highlights"),("glossy_indirect","Reflections"
 
 def _show_inspector(channel,closing):
     # Reopening an exiting window must preserve both position and velocity.
+    if not closing:
+        key=("advanced_drag",) if channel=="advanced" else ("side_drag",)
+        fixed=_manual_windows()
+        fixed.pop(key,None)
+        if not hasattr(ui,"opening_slots"):ui.opening_slots={}
+        ui.opening_slots[key]=fixed
     ui.anim.visibility(channel,True,motion.INSPECTOR,restart=not closing)
 
 
@@ -5656,6 +5685,9 @@ def _inspector_progress(channel,visible):
         ui.anim.discard((ui.region,"tool_fade",channel))
         drag=("advanced_drag",) if channel=="advanced" else ("side_drag",)
         if channel=="inspector":ui.side_layout_origin=None
+        openings=getattr(ui,"opening_slots",{})
+        openings.pop(drag,None)
+        for fixed in openings.values():fixed.pop(drag,None)
         for axis in (0,1):ui.anim.reset_track(("window_shift",drag,axis))
         return None
     return progress
@@ -6037,7 +6069,7 @@ def _wheel_open(settings,key,target,adding=False):
         if prop=="color_a" and getattr(owner,"paint",None)=="SOLID":
             alpha_prop="opacity" if hasattr(owner,"opacity") else None
         alpha=getattr(owner,alpha_prop) if alpha_prop else None
-    state=dict(target=None if adding else target,rgb=rgb,hsv=colorsys.rgb_to_hsv(*rgb),
+    state=dict(target=None if adding else target,rgb=rgb,hsv=colorsys.rgb_to_hsv(*rgb),fixed=_manual_windows(),
                mode=getattr(ui,"color_mode","HSV"),alpha=alpha,alpha_prop=alpha_prop,
                initial=(rgb,alpha),options=False)
     ui.anim.channels.pop("wheel_fold",None)
@@ -6137,7 +6169,9 @@ def _wheel_slot(c,state,anchor,*,reserve=False):
     position=state.get("position")
     if reserve:position=state.setdefault("opening_position",position)
     if position is not None:x,y=position
-    else:x,y=_window_bounds(c,u,x,ay+ah/2-full/2,w,full)
+    else:
+        x,y=_window_bounds(c,u,x,ay+ah/2-full/2,w,full)
+        if state.get("fixed"):x,y=_free_window(c,x,y,w,full,state["fixed"].values())
     return x,y,w,full
 
 
@@ -7566,7 +7600,8 @@ def _main_frame(c,right,top,full,phase):
 def _panel_stack(c,context,settings,right,top):
     """Keep the pinned notice layer behind every window."""
     u=c.u
-    if _wheel_active(ui):c.window_slots=[_wheel_reservation(c,ui.sheet)]
+    if _wheel_active(ui):
+        c.window_slots=[_wheel_reservation(c,ui.sheet),*ui.sheet[3].get("fixed",{}).values()]
     cards=_notice(c,context)
     phase,_,_=_tool_fold("main_fold",ui.folded,None,1,u)
     fold=c.fold=min(1.,max(0.,phase))
@@ -9019,10 +9054,7 @@ class CCB_GT_panel(bpy.types.Gizmo):
             _begin_drag_preview(context,settings,_owner(settings,path),path)
         else:_begin_fill_control(context,settings,control)
         if key and key[0] in WINDOW_DRAGS:
-            ui.press_value=(getattr(ui,"main_position",None) if key==("main_drag",) else
-                            ui.advanced_position if key==("advanced_drag",) else
-                            getattr(ui,"side_position",None) if key==("side_drag",)
-                            else ui.sheet[3].get("position"))
+            ui.press_value=_window_position(key)
             if not hasattr(ui,"window_flights"):ui.window_flights={}
             if ui.window_flights.pop(key,None) is not None:_place_window(key,*data)
             ui.window_samples=[(ui.anim.now(),data[0],data[1])]
