@@ -52,8 +52,11 @@ def exercise():
     unit=w/p.WIDTH
     for key in (("compare",),("copy_image",),("save",)):
         button=next(rect for rect in view.hits if rect[0]==key)
-        assert abs(button[2]-y-52*unit)<1, (key,button[2],p.ui.box)
-        assert button[2]+button[4] < y+h-(158+p.design.NOTICE_HEIGHT+8)*unit
+        # The top gutter and button height are fixed even during the resize.
+        inset=(y+p.design.FOOTER_HEIGHT*unit-button[2]-button[4])/unit
+        assert abs(inset-p.design.HEADER_INSET)<.1, (key,inset,view.box)
+        assert abs(button[4]-p.design.ACTION_HEIGHT*unit)<.1
+        assert button[2]+button[4] < y+h-(p.design.EDITOR_HEAD+p.design.INLINE_STEP)*unit
     f.result["footer_attached"]=True
     while f.ops.rendering() or f.ops.reading:
         assert time.monotonic() < deadline, "render did not finish"

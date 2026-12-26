@@ -387,6 +387,40 @@ def pinned_windows(path, target):
         f.area.tag_redraw()
 
 
+def resize_check(channel, label, change):
+    """Measure live inspector geometry and clipped targets during a content change."""
+    p, ui = f.p, f.p.ui
+    prefix = "advanced" if channel=="advanced" else "side"
+    box = getattr(ui, prefix+"_box")
+    heights = [box[3]]
+    original = p._tool_window
+    def trace(c, rect, x, rest, title, drag, *args):
+        if drag==(prefix+"_drag",):
+            heights.append(rect[3])
+        return original(c, rect, x, rest, title, drag, *args)
+    p._tool_window = trace
+    try:
+        change()
+        f.area.tag_redraw()
+        end = time.monotonic()+.55
+        while time.monotonic()<end:
+            yield .015
+            left,bottom,w,h = getattr(ui, prefix+"_box")
+            first,last = getattr(ui, prefix+"_hits")
+            for key,x,y,width,height,_ in ui.hits[first:last]:
+                assert y>=bottom-.5 and y+height<=bottom+h+.5,(label,key,y,height,bottom,h)
+    finally:
+        p._tool_window = original
+    delta = heights[-1]-heights[0]
+    if abs(delta)<.5:return  # Identical visible counts or both capped by the viewport.
+    fractions = (np.array(heights)-heights[0])/delta
+    middle = int(np.count_nonzero((fractions>.01)&(fractions<.99)))
+    assert middle, (label,heights)
+    f.result.setdefault("inspector_resize",[]).append(dict(
+        name=label, delta_px=round(delta,2), moving_frames=middle,
+        rebound_px=round(float(max(fractions)-1)*abs(delta),2)))
+
+
 def inspector_motion(index):
     """Observe the actual header geometry on the private render, including a reversal."""
     p, ui, settings = f.p, f.p.ui, f.settings
@@ -430,6 +464,9 @@ def inspector_motion(index):
             yield .55
             assert ui.side_box and ui.advanced_box
             f.hit(("close_advanced",))
+            if kind=="SOLID":
+                for paint in ("IMAGE","GRADIENT","SOLID"):
+                    yield from resize_check("inspector",paint,lambda: setattr(layer,"paint",paint))
             if kind=="GRADIENT":
                 before = np.array(positions[-1])
                 wheel_start = len(positions)-1
@@ -610,22 +647,45 @@ def pass_list_check(session, index):
         target = settings.layer, name
         p._select_mask(settings, i)
         f.area.tag_redraw()
-        yield .12
+        yield .45
         assert ui.advanced == target
         main = check_pass_rows(target, profile.visible(settings.items[i], False))
         checked[name] = dict(main=main, additional=sorted(profile.available-set(main)))
         if profile.main != profile.available:
-            f.click(("light_list", *target))
-            yield .12
+            def toggle():
+                f.click(("light_list", *target))
+            yield from resize_check("advanced","Show all",toggle)
             check_pass_rows(target, profile.available)
-            f.click(("light_list", *target))
-            yield .12
+            yield from resize_check("advanced","Show main",toggle)
             check_pass_rows(target, main)
     p._select_mask(settings, index)
     f.area.tag_redraw()
     yield .45
     assert baseline == f.grade.light_edits(settings) and np.array_equal(image, viewer())
     f.result["pass_rows"] = checked
+
+
+def neutral_crossing(item, key):
+    ui=f.p.ui
+    prop="light_"+key
+    slider=("slider","light",*ui.advanced,prop)
+    reset=("light_reset",*ui.advanced)
+    x,y=f.hit(slider)
+    assert getattr(item,prop)==100. and all(k!=reset for k,*_ in ui.hits)
+    f.g.invoke(None,f.ctx,f.event(x,y))
+    values=[]
+    try:
+        for offset in (-22,0,22,0):
+            f.g.modal(None,f.ctx,f.event(x+offset,y),set())
+            yield .12
+            values.append(getattr(item,prop))
+            f.hit(reset)
+    finally:
+        f.g.exit(None,f.ctx,False)
+    yield from settle()
+    assert values[0]<100.<values[2] and values[1]==values[3]==100.,values
+    assert all(k!=reset for k,*_ in ui.hits)
+    f.result["reset_while_dragging"]=values
 
 
 def solo_check(item, keys):
@@ -833,6 +893,9 @@ def selection_check(session, index):
         yield .45
         for section in ("mask_tune","mask_levels"):
             assert f.hit(("section",section))[1]>f.hit(("copy_adj",))[1]
+        for action in ("selection_show","selection_remove"):
+            f.check_divider_gap((action,*path),"mask_tune")
+        bpy.ops.screen.screenshot(filepath=str(f.output.with_suffix(".selection-actions.png")))
         ui.scroll = revealed
         f.area.tag_redraw()
         yield .45
@@ -1263,6 +1326,7 @@ def exercise():
             yield .3
             keys = check_pass_rows(target, profile.available)
         yield from solo_check(item, keys)
+        yield from neutral_crossing(item,keys[0])
     observe_gestures(ui,interactive)
     if interactive:
         # Snapshot only the render created before the artist takes control.
@@ -1427,8 +1491,20 @@ def exercise():
         f.click((action, *target))
         switch[label] = round(1000*(time.perf_counter()-started),2)
 
-    toggle("light_toggle", "bypass")
-    yield from settle()
+    blink=[]
+    icon=p._icon
+    def eye(c,name,*args,**kwargs):
+        if name in ("eye","eye_closed"):
+            blink.append((name,kwargs.get("squash",0.)))
+        return icon(c,name,*args,**kwargs)
+    p._icon=eye
+    try:
+        toggle("light_toggle", "bypass")
+        yield from settle()
+    finally:
+        p._icon=icon
+    assert {name for name,_ in blink}=={"eye","eye_closed"} and max(v for _,v in blink)>.1,blink
+    f.result["eye_blink"]=dict(samples=len(blink),peak=max(v for _,v in blink))
     assert np.array_equal(viewer(), base), "Bypass must be neutral"
     assert not any(key[0] in {"light_color","light_solo"} or key[:2]==("slider","light")
                    for key,*_ in ui.hits), "Bypassed lighting still captures input"

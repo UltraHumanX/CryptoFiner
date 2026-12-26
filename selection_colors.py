@@ -86,15 +86,23 @@ def bounds(rule):
     return rule.tolerance*.01, max(.0001, rule.softness*.01)
 
 
+def active_color(rule, source, original=None):
+    """Share the exact neutral-rule test between the mixer and the palette."""
+    if not rule.strength or max(source) <= .001:
+        return None
+    rgb = replacement(rule)
+    if original is None:
+        original = display(source)
+    return rgb if rgb != original else None
+
+
 def edit(item):
     """Immutable GPU and compositor parameters. A neutral object costs no pass."""
     rules = []
     for rule in getattr(item, "selections", ()):
-        if not rule.strength:
-            continue
         source = tuple(rule.source_color)
-        rgb = replacement(rule)
-        if rgb == display(source) or max(source) <= .001:
+        rgb = active_color(rule, source)
+        if rgb is None:
             continue
         from .grade import _linear, light_gain
         target = tuple(_linear(v) for v in rgb)

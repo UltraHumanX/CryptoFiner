@@ -15,7 +15,7 @@ def panel_namespace():
     tree = ast.parse(source)
     functions = {"_act", "_reset_section", "_open_image_picker", "_release_image_choices", "_picker_image",
                  "_image_key", "_start_image_previews", "_picture_tab", "_gap", "_footer","_reveal",
-                 "_add_button", "_changed", "_is_set"}
+                 "_add_button", "_changed", "_is_set", "_frame_lighting"}
     start = source.index("LIGHT_SLIDERS =")
     end = source.index("def _changed(", start)
     env = {}
@@ -82,13 +82,14 @@ class LayoutTests(unittest.TestCase):
             seen.append((c.key,label))
         enum = NS(enum_items={k:NS(name=k) for k in ("OBJECT","VIEW")})
         self.settings.bl_rna = NS(properties={"grade_view":enum,"layer":enum})
-        c = NS(u=1., x0=0, x1=320, y=1000, ranges={"light":(1.,)}, text=Mock(), shape=Mock(),
+        c = NS(u=1., x0=0, x1=320, y=1000, ranges={"light":(1.,),"glow_body":(0.,)}, text=Mock(), shape=Mock(),
                fit=lambda text,*_: text, hit=Mock())
         self.p.update(_section=section, _sliders=Mock(), _slider=lambda c,path,s:record(c,s[1]),
                       _gradients=Mock(), _levels=Mock(), _is_set=lambda *_:False, _switch=record,
                       _reveal=lambda *_:(), _background_controls=Mock(), _setting_row=record,
                       _divider=Mock(), _field_shell=Mock(), _hover=Mock(), _text_button=Mock(),
-                      motion=NS(Button=NS(PRIMARY=1)), design=NS(TYPE_VALUE=1,FIELD_RADIUS=19),
+                      motion=NS(Button=NS(PRIMARY=1)), design=NS(TYPE_VALUE=1,FIELD_RADIUS=19,
+                          SWITCH_INSET=5,SETTING_INSET=4,SECTION_BOTTOM=16,GROUP_INSET=8,HEADER_INSET=16),
                       MUTED=0, EDGE=0, PANEL=0, PILL=0)
         self.p["_picture_tab"](c,self.settings,self.context)
         self.assertFalse(any(s[1]=="Fill Opacity" for s in seen))
@@ -99,6 +100,15 @@ class LayoutTests(unittest.TestCase):
         self.assertIn(("settings",True),seen)
         self.assertEqual([call.args[0] for call in c.hit.call_args_list],
                          [("area_px",),("browse_dir",),("dir_text",)])
+        self.settings.light_pass=self.settings.light_transmission=True
+        self.p.update(ops=NS(lighting_for=lambda scene:None),_light_notice=lambda *a,**kw:None)
+        seen.clear()
+        self.p["_picture_tab"](c,self.settings,self.context)
+        self.assertEqual([label for section,label in seen if section=="settings" and isinstance(label,str)],
+                         ["Interface Scale","Preview","Compare Grip Magnet","Show Clipping",
+                          "Light Passes","Transmission","Working Space","View Transform","Cryptomatte"])
+        self.assertEqual([label for section,label in seen if section=="effects" and isinstance(label,str)],
+                         ["Vignette","Size","Feather","Grain","Bloom"])
 
     def test_context_actions_match_add_effect_and_stay_inside_card(self):
         actions = {}

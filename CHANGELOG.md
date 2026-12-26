@@ -3,6 +3,9 @@
 ## Unreleased
 
 - **Edit Lighting** replaces Advanced Edit in Objects. Use the eye to hide or restore lighting edits on the selected object. Reset and collapse are available in the window header.
+- The eye animates when toggled, and Reset stays available as you drag a light slider through 100%. The lighting and fill windows resize smoothly when their contents change.
+- **Selection Colors** shows the original and replacement colors on opposite sides of each edited swatch. Selection Colors, Global Layers and Effects now share the same spacing above dividers.
+- Related switches stay together in Global settings. Inline notices use the same icon, two lines of text and an optional action in the main editor and floating windows.
 - **Curves & Levels** shows the selected point’s In and Out values side by side. Drag a value or click to enter a number. Black, Midtone and White share a separate row.
 - The editor uses larger headings, consistent slider spacing and equal-width action buttons.
 

@@ -73,6 +73,11 @@ def swatch_check():
             fb.clear(color=(1.,1.,1.,1.))
             p._swatch_shape(c,(12,12,25,25),(1.,1.,1.,1.),handle=True)
             white=np.array(fb.read_color(24,24,16,1,4,0,"FLOAT"))[0,:,0]
+            fb.clear(color=(0.,0.,0.,0.))
+            # Only red and green match in the off-white rim (#F1F1F2).
+            # Compare those channels through the entire circle, including the rim.
+            p._swatch_shape(c,(12,12,25,25),(1.,0.,0.,1.),1.,end=(0.,1.,0.,1.),split=True)
+            split=np.array(fb.read_color(0,0,48,48,4,0,"FLOAT"))
     finally:
         off.free()
         gpu.state.blend_set(blend)
@@ -87,13 +92,73 @@ def swatch_check():
     assert 0<idle[0]<.3 and active[1]>active[0] and mid[1]>idle[1]
     assert np.argmax(active)==np.argmax(idle)+1
     assert white[0]>.999 and white[-1]>.999 and white.min()<.90,white
+    np.testing.assert_allclose(split[29,19],(1,0,0,1),atol=1.e-5)
+    np.testing.assert_allclose(split[19,29],(0,1,0,1),atol=1.e-5)
+    np.testing.assert_allclose(split[:,:,3],alpha[2],atol=.002)
+    np.testing.assert_allclose(split[:,:,0],split[:,:,1].T,atol=.002)
+    assert 0.<split[24,24,0]<1., "Expected a smooth diagonal without a gap"
     f.result["swatch_edge"]=dict(offset_px=1,opacity=alpha[:,24,37:40].round(4).tolist(),
-                                 white_handle_contrast=float(1-white.min()))
+                                 white_handle_contrast=float(1-white.min()),diagonal_split=True)
+
+
+def inline_check():
+    """Measure the owner's copy with Blender's font, including the action gutter."""
+    p=f.p
+    labels=[(*p.notices.RENDER,""),
+            ("No Cryptomatte Data","Enable missing passes","Enable"),
+            ("No Objects in the Scene","Add a mesh to start","Add"),
+            ("Light Passes Are Off","Enable before rendering","Enable"),
+            ("UV Pass Is Off","Required for mapping","Enable"),
+            ("Image Unavailable","Try a PNG, JPEG, or EXR","Browse")]
+    widest=0.
+    for scale in p.SCALE_OPTIONS:
+        u=scale/100
+        font=p.design.TYPE_BODY*u
+        for title,hint,action in labels:
+            button=p._width(action,font)/u+44 if action else 0
+            width=max(p._width(text,font) for text in (title,hint))/u+button
+            widest=max(widest,width)
+            assert width<=p.WIDTH-2*p.design.HEADER_INSET-48,(title,scale,width)
+    f.result["inline"]=dict(scales=list(p.SCALE_OPTIONS),max_width=widest)
+
+
+def inline_gutters(key, box, bottom):
+    p=f.p
+    _,x,y,w,h,_=next(hit for hit in reversed(p.ui.hits) if hit[0]==key)
+    left,base,width,_=box
+    u=p.ui.overlay_scale
+    right=(left+width-x-w)/u
+    foot=(y-base)/u-bottom
+    assert abs(right-16)<.1 and abs(foot-16)<.1,(key,right,foot)
+    assert abs(h/u-40)<.1 and f.hit(key)
+    f.result["inline"][key[0]+"-"+key[1] if len(key)>1 else key[0]]=[round(right,2),round(foot,2)]
+
+
+def empty_object_notices():
+    """Use a throwaway data source for the panel without clearing the render scene's masks."""
+    p,bpy=f.p,f.bpy
+    empty=bpy.data.scenes.new("Empty objects check")
+    ctx=f.SimpleNamespace(scene=empty,view_layer=empty.view_layers[0])
+    draw=p._expanded_panel
+    try:
+        setattr(ctx.view_layer,p.PASS_PROPS[empty.crypto_color.layer],False)
+        p._expanded_panel=lambda c,context,settings,*args:draw(c,ctx,empty.crypto_color,*args)
+        for name,key in (("empty-scene",("notice_action","add_mesh")),("missing-masks",("passes",))):
+            if name=="missing-masks":
+                empty.collection.objects.link(next(obj for obj in f.scene.objects if obj.type=="MESH"))
+            f.area.tag_redraw()
+            yield .7
+            inline_gutters(key,p.ui.box,p.design.FOOTER_HEIGHT+p.design.OPTION_GAP)
+            assert bpy.ops.screen.screenshot(filepath=str(f.output.with_suffix(f".{name}.png")))=={"FINISHED"}
+    finally:
+        p._expanded_panel=draw
+        bpy.data.scenes.remove(empty)
 
 
 def exercise():
     p, ui, scene, st, bpy = f.p, f.p.ui, f.scene, f.settings, f.bpy
     swatch_check()
+    inline_check()
     layer = f.ctx.view_layer
     scene.cycles.samples = 512
     scene.cycles.use_adaptive_sampling = False
@@ -105,9 +170,12 @@ def exercise():
     f.ctx.preferences.view.render_display_type = "NONE"
     ui.folded = False
     ui.tab = "mask"
+    yield from empty_object_notices()
     yield from capture("before-render")
+    ui.tab = "picture"
     assert bpy.ops.render.render("INVOKE_DEFAULT") == {"RUNNING_MODAL"}
     yield from capture("rendering",1.)
+    ui.tab = "mask"
     deadline = time.monotonic()+120
     while not f.ops.read_count or f.ops.rendering() or f.grade.busy():
         assert time.monotonic()<deadline, "Waiting for render"
@@ -166,6 +234,13 @@ def exercise():
     yield from capture("image-upload")
     ui.upload_error=path
     yield from capture("image-error")
+    # A screenshot can land on the last fraction of a pixel of the rebound.
+    # Measure resting margins only after the actual height spring stops.
+    end=time.monotonic()+2.
+    while ui.anim.moving(("inspector","height")):
+        assert time.monotonic()<end,"Image warning did not settle"
+        yield .02
+    inline_gutters(("notice_action","browse",*path),ui.side_box,0)
     ui.upload_error=None
     layer.use_pass_uv=False
     yield from capture("uv-disabled")
@@ -199,12 +274,25 @@ def exercise():
     action("tab",0)
     section()
     yield from capture("global-folded-sections")
+    section("gradients")
+    f.area.tag_redraw()
+    yield .6
+    f.check_divider_gap(("addlayer","picture"),"levels")
+    bpy.ops.screen.screenshot(filepath=str(f.output.with_suffix(".global-layers.png")))
     for key in ("light","levels","effects","settings","background"):
         section(key)
         yield from capture("global-"+key)
+        if key=="effects" and not st.glare:
+            f.check_divider_gap(("glare",),"background",p.design.SWITCH_INSET)
         if ui.scroll_max>1:
             ui.scroll=ui.scroll_max
             yield from capture("global-"+key+"-end")
+        for first,second in {"settings":[("compare_magnet","clip"),("light_setup","light_transmission")],
+                             "background":[("bg_enable","bg_output")]}.get(key,()):
+            positions={k[0]:y for k,x,y,*_ in ui.hits}
+            delta=(positions[first]-positions[second])/ui.overlay_scale
+            assert abs(delta-p.design.SWITCH_STEP)<.1,(first,second,delta)
+            f.result.setdefault("switch_steps",{})[first]=round(delta,2)
     scene.ccb_preview.enabled=True
     yield from capture("background-on")
     scene.ccb_preview.enabled=False
@@ -327,6 +415,7 @@ def exercise():
     yield .65
     ui.scroll=ui.scroll_max
     yield from capture("bloom-color")
+    f.check_divider_gap(("glarepick",),"background")
     hit=next(h for h in ui.hits if h[0]==("glarepick",))
     assert abs(hit[3]-p.design.SETTING_WIDTH*ui.overlay_scale)<.01
     assert abs(hit[4]-p.design.FIELD_HEIGHT*ui.overlay_scale)<.01

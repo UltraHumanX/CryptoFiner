@@ -78,6 +78,16 @@ def click(key):
     g.exit(None,ctx,False)
 
 
+def check_divider_gap(key, section, inset=0):
+    """Measure from the resting paint to the near edge of the next divider."""
+    u=p.ui.overlay_scale
+    _,_,bottom,*_=next(h for h in p.ui.hits if h[0]==key)
+    _,_,y,_,height,_=next(h for h in p.ui.hits if h[0]==("section",section))
+    gap=(bottom-y-height)/u+inset-2
+    assert abs(gap-16)<.1,(key,gap)
+    result.setdefault("divider_gaps",{})[key[0]]=round(gap,2)
+
+
 def right_click_point(index, point):
     """Use the current graph bounds after a reveal, edit or scroll."""
     x,y,w,h,channel,owner,_=next(d for k,*_,d in p.ui.hits if k==("graph",))

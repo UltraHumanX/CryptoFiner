@@ -106,10 +106,15 @@ class SelectionColors(unittest.TestCase):
         rule = SimpleNamespace(source_color=source, replacement=colors.display(source),
                                strength=100., hue_shift=0., chroma=0., lightness=0.)
         self.assertFalse(colors.edit(SimpleNamespace(selections=[rule])))
+        self.assertIsNone(colors.active_color(rule,source))
         rule.replacement = (1., 0., 0.)
         rule.hue_shift = 120.
         np.testing.assert_allclose(colors.replacement(rule), (0., 1., 0.), atol=1e-12)
+        self.assertEqual(colors.active_color(rule,source,colors.display(source)), colors.replacement(rule))
+        self.assertIsNone(colors.active_color(rule,(.001,0.,0.)))
         rule.lightness = -100.
         self.assertEqual(colors.replacement(rule), (0., 0., 0.))
+        self.assertEqual(colors.active_color(rule,source), (0., 0., 0.))
         rule.strength = 0.
+        self.assertIsNone(colors.active_color(rule,source))
         self.assertFalse(colors.edit(SimpleNamespace(selections=[rule])))

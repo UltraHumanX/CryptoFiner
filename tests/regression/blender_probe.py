@@ -608,6 +608,10 @@ def light_gesture():
     key = max(importance, key=importance.get)
     assert importance[key] > 0., importance
     target = settings.layer, item.name
+    # The outer card can still be scrolled to a section after the render.
+    # Position both scroll views before targeting an actual object row.
+    ui.reveal = None
+    ui.scroll = 0.
     ui.list_top = max(0, index-1)
     f.area.tag_redraw()
     yield .45

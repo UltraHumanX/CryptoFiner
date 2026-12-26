@@ -26,6 +26,6 @@ class Notices(unittest.TestCase):
 
     def test_render_and_input(self):
         self.assertEqual(notices.RENDER, ("Color Changes While Rendering",
-                                          "They’ll look right again when it’s done."))
+                                          "They’ll look right again when it’s done"))
         self.assertIn("255", notices.validation("Enter 0 to 255")[1])
         self.assertIn("#FF536C", notices.validation("Enter six HEX digits")[1])

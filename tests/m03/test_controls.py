@@ -14,6 +14,7 @@ import foundations as design
 import notices
 import motion
 import native
+import selection_colors
 
 
 class Canvas:
@@ -55,10 +56,11 @@ class Canvas:
 def panel_functions(source):
     names = set("""
     _action_atom _text_button _circle_action _button_motion _elastic _hover _ease _gap _footer _tool_alpha _resolve_notices _line_opacity
-    _act _retire_hits _inspector_progress _show_inspector _inspector_window _draw_advanced _floating_tools
+    _act _retire_hits _inspector_progress _show_inspector _inspector_window _draw_advanced _floating_tools _reset_visible
     _free_window _wheel_slot _place_window _wheel_active _window_release
     _window_position _visible_windows _inside _inspector_at _wheel_open
-    _section _reveal _sliders _selection_controls _selection_palette _selection_hint _selection_mask_path _mask_detail _mask_tab _marked
+    _section _reveal _sliders _selection_controls _selection_palette _light_notice _selection_mask_path _mask_detail _mask_tab _marked
+    _inline _inline_row _badge _frame_lighting
     _lift _pulse _checkbox _eye _indicator_pair _tool_header _field_shell _field
     _setting_field _setting_row _color_row _color_chip _swatch_shape _field_open _icon_label _input_box _draw_entry _grip_radii _flex _grip_box _scrub_capsule _progress
     _palette_index _palette_target _point _chosen _wheel_action _wheel_write
@@ -108,6 +110,7 @@ class ControlTests(unittest.TestCase):
             box=(52.,40.,design.LIGHT_WIDTH*u,308*u)
             c.alpha=1.
             for available,on,changed in ((True,True,True),(True,False,False),(False,True,False)):
+                self.ui.anim.reset()
                 self.ui.hits.clear()
                 c.calls.clear()
                 c.light_actions=target,available,on,changed
@@ -124,6 +127,78 @@ class ControlTests(unittest.TestCase):
                     self.assertAlmostEqual(x,box[0]+(352-48*i)*u)
                     self.assertAlmostEqual(y,box[1]+252*u)
                     self.assertEqual((w,h),(40*u,40*u))
+
+    def test_lighting_reset_stays_on_at_neutral_only_during_its_own_drag(self):
+        ui=self.ui
+        card=("light_reset","CryptoObject","card")
+        for key in (card,("reset","mask_tune")):
+            ui.reset_latch=set()
+            sequence=[self.p._reset_visible(key,v!=100) for v in (100,70,100,150,100)]
+            self.assertEqual(sequence,[False,True,True,True,True])
+            self.assertFalse(self.p._reset_visible(("light_reset","CryptoObject","glass"),False))
+            ui.reset_latch=None
+            self.assertFalse(self.p._reset_visible(key,False))
+
+    def test_bypass_blinks_without_moving_the_button(self):
+        from unittest.mock import patch
+        c,ui=self.c,self.ui
+        key=("light_toggle","CryptoObject","card")
+        def frame(closed):
+            c.calls.clear()
+            ui.hits.clear()
+            icons=[]
+            def paint(c,name,x,y,size,alpha,*,squash):
+                self.assertAlmostEqual(size*(1+squash),24.)
+                self.assertEqual((x,y),(40,60))
+                icons.append((name,alpha,squash))
+            with patch.dict(self.env,_icon=paint):
+                self.p._circle_action(c,key,20,40,"eye",24,active=closed,alternate="eye_closed")
+            self.assertEqual(ui.hits,[(key,20,40,40,40)])
+            return icons,c.calls[0][1][4]
+        self.assertEqual(frame(False),([("eye",1.,0.)],design.PILL))
+        for closed in (True,False):
+            frame(closed)
+            ui.time+=motion.DURATIONS["checked"]/2
+            icons,fill=frame(closed)
+            self.assertEqual(len(icons),2)
+            self.assertGreater(icons[0][2],.5)
+            self.assertAlmostEqual(sum(i[1] for i in icons),1.)
+            self.assertNotIn(fill,(design.PILL,design.FILLED))
+            ui.time+=.2
+            name="eye_closed" if closed else "eye"
+            self.assertEqual(frame(closed),([(name,1.,0.)],design.FILLED if closed else design.PILL))
+
+    def test_inspector_heights_follow_independent_springs_in_both_directions(self):
+        from unittest.mock import Mock, patch
+        ui=self.ui
+        c=self.c
+        c.width,c.height=1600,900
+        c.alpha=1.
+        def draw(channel,height):
+            with patch.dict(self.env,gpu=Mock(),_tool_window=lambda c,box,*args:box):
+                for _ in self.p._inspector_window(c,channel,"Title",(400,800),360,height,1.,False):
+                    shown=ui.anim.channels[(channel,"height")].x
+                    self.assertAlmostEqual(c.clip[0],c.y+design.TOOL_HEADER_HEIGHT-shown)
+            box=ui.advanced_box if channel=="advanced" else ui.side_box
+            self.assertAlmostEqual(box[1]+box[3],800.)
+            return box[3]
+        for name,other in (("advanced","inspector"),("inspector","advanced")):
+            ui.anim.reset()
+            self.assertEqual(draw(name,220),220)
+            for start,end in ((220,520),(520,220)):
+                frames=[]
+                for _ in range(90):
+                    frames.append(draw(name,end))
+                    self.assertEqual(draw(other,310),310)
+                    ui.time+=1/90
+                self.assertEqual(frames[0],start)
+                self.assertEqual(frames[-1],end)
+                self.assertTrue(any(220<h<520 for h in frames))
+                self.assertTrue(max(frames)>520 if end>start else min(frames)<220)
+            draw(name,520)
+            ui.time+=.045
+            mid=draw(name,520)
+            self.assertEqual(draw(name,220),mid)
 
     def test_picker_add_uses_the_header_action_row(self):
         from unittest.mock import patch
@@ -357,7 +432,7 @@ class ControlTests(unittest.TestCase):
         ui.sheet = None
         self.p._show_inspector("inspector",None)
         ui.advanced_box = None
-        self.assertEqual(ui.opening_slots["inspector"],state["fixed"])
+        self.assertEqual(ui.opening_slots["inspector"]["neighbours"],state["fixed"])
         c.alpha = 1.
         with patch.dict(self.env,gpu=Mock(),_tool_window=lambda c,box,*args:box):
             for _ in self.p._inspector_window(c,"inspector","Fill",(844,764),360,504,1.,False):
@@ -629,16 +704,16 @@ class ControlTests(unittest.TestCase):
         ui = self.ui
         ui.pick = None
         colors = [(j/8.,.5,.5) for j in range(8)]
-        rule = SimpleNamespace(source_color=colors[0], replacement=colors[1])
+        rule = SimpleNamespace(source_color=colors[0], replacement=colors[1],strength=100.,
+                               hue_shift=25.,chroma=12.,lightness=-7.)
         item = SimpleNamespace(selection_index=0, name="Test")
         settings = SimpleNamespace(layer="layer", items=[item], index=0, id_data=None)
         ui.all_passes = None
         diffuse = {"diffuse_direct"}
         session = SimpleNamespace(mixer=SimpleNamespace(palettes=[colors]),
                                   profiles=[SimpleNamespace(main=diffuse, available=diffuse)])
-        palette = SimpleNamespace(LIMIT=8, display=lambda rgb:rgb)
         with patch.dict(self.env, ops=SimpleNamespace(lighting_for=lambda _:session),
-                        selection_colors=palette, _icon=Mock(), _SELECTION_SLIDERS=()):
+                        selection_colors=selection_colors, _icon=Mock(), _SELECTION_SLIDERS=()):
             for u in (.65,1.,1.75):
                 for selections in ([],[rule]):
                     item.selections = selections
@@ -671,6 +746,11 @@ class ControlTests(unittest.TestCase):
                     dots = [args for kind,args,*extras in c.calls if kind=="shape" and extras[0].get("dash",0)<0
                             and abs(args[1]+args[3]/2-(y+h/2))<.01]
                     self.assertEqual(len(dots),len(colors))
+                    splits = [(args[4],kw["end"]) for kind,args,*extras in c.calls if kind=="shape"
+                              for kw in extras if kw.get("dash",0)<0 and kw.get("edge_w")]
+                    expected = [((*selection_colors.display(colors[0]),1.),
+                                 (*selection_colors.replacement(rule),1.))] if selections else []
+                    self.assertEqual(splits,expected)
                     self.assertAlmostEqual(dots[0][0],c.x0)
                     for j, (dot, hit) in enumerate(zip(dots,swatches)):
                         self.assertAlmostEqual(dot[0],c.x0+j*design.BUTTON_HEIGHT*u)
@@ -681,7 +761,9 @@ class ControlTests(unittest.TestCase):
                         self.assertEqual((rw,rh),(design.SETTING_WIDTH*u,design.FIELD_HEIGHT*u))
                         self.assertAlmostEqual(rx+rw,c.x1)
                         self.assertAlmostEqual(y-(ry+rh),8*u)
-                        self.assertAlmostEqual(hits["selection_remove"][1]-bottom,8*u)
+                        divider_top=bottom+lines[1][3]
+                        for action in ("selection_show","selection_remove"):
+                            self.assertAlmostEqual(hits[action][1]-divider_top,16*u)
                     else:
                         baseline = texts["Choose a swatch or sample the object"]
                         self.assertAlmostEqual(y+h/2-baseline,46*u)
@@ -1020,8 +1102,10 @@ class ControlTests(unittest.TestCase):
                             _gradient=lambda *_: None, _field=lambda *_: None):
                 self.p._background_controls(c, ctx)
             self.assertEqual(drawn, [(name,32) for name in ["custom_equalizer", *icons]])
-            self.assertIn("Include in Output", [args[2] for op,args,*_ in c.calls if op=="text"])
-            self.assertIn((48,463,"Type"), [args[:3] for op,args,*_ in c.calls if op=="text"])
+            labels=[args[:3] for op,args,*_ in c.calls if op=="text"]
+            self.assertEqual([label for _,_,label in labels[:3]],["Enable Override","Include in Output","Type"])
+            self.assertEqual(labels[0][1]-labels[1][1],design.SWITCH_STEP)
+            self.assertEqual(labels[2][0],48)
 
     def test_setting_rows_use_resting_field_bounds(self):
         for u in (.65, 1., 1.1388888, 1.5, 2.):
@@ -1060,15 +1144,87 @@ class ControlTests(unittest.TestCase):
                     self.assertEqual(c.calls[-1],("hit",(key,c.x1-170*u,c.y+4*u,170*u,40*u)))
                     self.assertIn("#336699",[a[1][2] for a in c.calls if a[0]=="text"])
 
+    def test_inline_warnings_share_gutters_axis_and_action_bounds(self):
+        from unittest.mock import patch
+        rows=[(*notices.RENDER,None,"","render"),
+              ("No Objects in the Scene","Add a mesh to start",("notice_action","add_mesh"),"Add","info"),
+              ("No Cryptomatte Data","Enable missing passes",("passes",),"Enable","stacks"),
+              ("Image Unavailable","Choose another file.",("notice_action","browse","bg"),"Browse","error")]
+        for u in (.65,1.,1.1388888,1.75,2.):
+            for width in (360,408):
+                for title,hint,key,label,glyph in rows:
+                    c=Canvas(u,self.ui)
+                    c.pw=width*u
+                    c.dry=True
+                    self.p._inline(c,title,hint,key,label,glyph)
+                    measured=c.y
+                    self.assertFalse(c.calls)
+                    c.y,c.dry=520.,False
+                    self.ui.hits.clear()
+                    with patch.dict(self.env,_icon=lambda *a,**kw:None):
+                        self.p._inline(c,title,hint,key,label,glyph)
+                    self.assertAlmostEqual(c.y,measured)
+                    shapes=[a for op,a,*_ in c.calls if op=="shape"]
+                    self.assertEqual(len(shapes),1+bool(key))
+                    x,y,w,h=shapes[0][:4]
+                    self.assertAlmostEqual(x-c.px,16*u)
+                    self.assertAlmostEqual(y+h/2,c.y+20*u)
+                    self.assertEqual(w,h)
+                    text=[a for op,a,*_ in c.calls if op=="text"][-2:]
+                    self.assertEqual([a[2] for a in text],[title,hint.rstrip(".")])
+                    self.assertAlmostEqual(text[0][0]-x-w,12*u)
+                    self.assertAlmostEqual(text[0][1]-text[1][1],20*u)
+                    if key:
+                        (action,bx,by,bw,bh),=self.ui.hits
+                        self.assertEqual(action,key)
+                        self.assertAlmostEqual(by+bh/2,y+h/2)
+                        self.assertAlmostEqual(c.px+c.pw-bx-bw,16*u)
+                    else:self.assertFalse(self.ui.hits)
+
+    def test_lighting_is_validated_once_per_draw_including_missing_data(self):
+        from unittest.mock import Mock, patch
+        scene,source=object(),object()
+        ops=Mock()
+        ops.lighting_for.side_effect=[None,source]
+        with patch.dict(self.env,ops=ops):
+            for expected in (None,source):
+                c=Canvas(1.,self.ui)
+                for _ in range(4):
+                    self.assertIs(self.p._frame_lighting(c,scene),expected)
+        self.assertEqual(ops.lighting_for.call_count,2)
+
+    def test_lighting_notices_offer_actions_only_when_available(self):
+        from unittest.mock import patch
+        settings=SimpleNamespace(id_data=SimpleNamespace(render=SimpleNamespace(engine="CYCLES")),
+                                 light_pass=False,light_transmission=True)
+        ops=SimpleNamespace(reading=False,rendering=lambda:False,
+                            lighting_unavailable=lambda scene:"Return to rendered frame 3")
+        with patch.dict(self.env,ops=ops):
+            notice=self.p._light_notice
+            self.assertEqual(notice(settings,None)[2],("notice_action","light_setup"))
+            ops.reading=True
+            self.assertIsNone(notice(settings,None)[2])
+            ops.reading=False
+            settings.light_pass=True
+            self.assertEqual(notice(settings,None)[1],"Return to rendered frame 3")
+            source=SimpleNamespace(transmission=False)
+            self.assertEqual(notice(settings,source,setup=True)[2],("notice_action","render_now"))
+            source.transmission=True
+            self.assertIsNone(notice(settings,source,setup=True))
+            settings.id_data.render.engine="OTHER"
+            self.assertIsNone(notice(settings,None)[2])
+
     def test_inline_error_and_input_bounds(self):
+        from unittest.mock import patch
         self.env["_draw_input"] = lambda c, e, box, size: c.calls.append(("input", box, size))
         for kind, h, inset, size in (("amount", 40, 4, 14), ("slider_number", 26, 0, 13),
                                      ("area_px", 44, 3, 14), ("wheel_channel", 38, 0, 14)):
             key = (kind,)
             self.ui.hits = [(key, 10., 50., 64., h, None)]
             entry = dict(confirm=False, key=key, error="Invalid number")
-            self.p._draw_entry(self.c, entry)
-            self.assertEqual(self.c.calls[-4], ("input", (10, 50+inset, 64, h-2*inset), size))
+            with patch.dict(self.env,_icon=lambda *a,**kw:None):
+                self.p._draw_entry(self.c, entry)
+            self.assertEqual(self.c.calls[-5], ("input", (10, 50+inset, 64, h-2*inset), size))
             self.assertEqual(self.c.calls[-2][1][2], "Check Your Entry")
             self.assertEqual(self.c.calls[-1][1][2], "Invalid number")
             self.assertEqual(self.c.u, 1.)
