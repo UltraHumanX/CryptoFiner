@@ -54,9 +54,9 @@ class Canvas:
 def panel_functions(source):
     names = set("""
     _action_atom _text_button _circle_action _button_motion _elastic _hover _ease _gap _footer _tool_alpha _resolve_notices _line_opacity
-    _act _retire_hits _inspector_progress _show_inspector _inspector_window _draw_advanced _advanced_origin
-    _free_window _window_shift _wheel_slot _wheel_reservation _place_window _wheel_active _window_release
-    _window_position _manual_windows _wheel_open
+    _act _retire_hits _inspector_progress _show_inspector _inspector_window _draw_advanced _floating_tools
+    _free_window _wheel_slot _place_window _wheel_active _window_release
+    _window_position _visible_windows _inside _inspector_at _wheel_open
     _section _reveal _sliders _selection_controls _selection_palette _selection_hint _selection_mask_path _mask_detail _mask_tab _marked
     _lift _pulse _checkbox _eye _indicator_pair _tool_header _field_shell _field
     _setting_field _setting_row _color_row _color_chip _field_open _icon_label _input_box _draw_entry _grip_radii _flex _grip_box _scrub_capsule _progress
@@ -150,61 +150,39 @@ class ControlTests(unittest.TestCase):
                 settled,_,_ = self.p._window_pose(c,key,*rest[:4])
                 self.assertEqual(settled,rest[:4])
 
-    def test_picker_moves_the_whole_row_then_rebounds_without_drift(self):
-        for u in (.7,1.,1.35):
-            c, ui = Canvas(u,self.ui), self.ui
+    def test_saved_picker_can_overlap_without_writing_any_other_position(self):
+        for u in (.65,1.,1.25,2.):
+            c,ui = Canvas(u,self.ui),self.ui
             c.width,c.height = 1600*u,850*u
-            keys = ("main_drag",),("side_drag",),("advanced_drag",)
-            homes = [tuple(v*u for v in (x,260,360,560)) for x in (1212,844,476)]
-            state = {"source":homes[0]}
-            picker = self.p._wheel_slot(c,state,(1310*u,570*u,20*u,20*u))
-            self.assertAlmostEqual(picker[0],844*u)
-            def sample(slot):
-                ui.time += 1/120
-                c.window_slots = [slot] if slot else None
-                xs = []
-                for key,home in zip(keys,homes):
-                    box,x,rest = self.p._window_pose(c,key,*home)
-                    self.assertEqual(rest[:4],box)
-                    self.assertAlmostEqual(box[1],home[1])
-                    xs.append(round(x/u,4))
-                return xs
-            home = sample(None)
-            for _ in range(2):
-                self.assertEqual(sample(picker),home)
-                out = [sample(picker) for _ in range(72)]
-                self.assertEqual(out[-1],[1212,476,108])
-                self.assertTrue(any(476 < row[1] < 840 for row in out))
-                back = [sample(None) for _ in range(72)]
-                self.assertEqual(back[-1],home)
-                for i in (1,2):
-                    peak = max(row[i] for row in back)-home[i]
-                    self.assertTrue(3 < peak < 24,peak)
-            manual = (1212*u,260*u,360*u,504*u)
-            shifted = [sample(manual) for _ in range(72)]
-            self.assertEqual(shifted[-1],[844,476,108])
-            for _ in range(72):sample(None)
+            home = [(x*u,260*u,360*u,504*u) for x in (1212,844,476)]
+            ui.box,ui.side_box,ui.advanced_box = home
+            saved = self.p._visible_windows()
+            for left in (1212,990,844,620,476,10,1212):
+                at = (u*left,u*260)
+                state = dict(position=at, fixed=saved)
+                ui.sheet = (("colorwheel",),"Color",[],state,(1300*u,520*u,20*u,20*u))
+                self.assertEqual(self.p._wheel_slot(c,state,ui.sheet[4])[:2],at)
+                for key,box in zip(("main_drag","side_drag","advanced_drag"),home):
+                    self.assertEqual(self.p._window_pose(c,(key,),*box)[0],box)
+                    self.assertIsNone(self.p._window_position((key,)))
+            ui.sheet = None
+            self.assertEqual(self.p._visible_windows(),saved)
 
-    def test_picker_vertical_fallback_and_reversal(self):
-        c,ui = self.c,self.ui
-        c.width,c.height = 760,1100
-        key = ("advanced_drag",)
-        def place(opened):
-            c.window_slots = [(8,570,360,504),(376,280,360,794)] if opened else None
-            return self.p._window_pose(c,key,8,710,360,364)[0]
-        home = place(False)
-        self.assertEqual(place(True),home)
-        ui.time += .055
-        moving = place(True)
-        self.assertLess(moving[1],home[1])
-        self.assertEqual(place(False),moving)
-        ui.time += .032
-        self.assertEqual(place(False),place(True))
-        ui.time += .7
-        self.assertEqual(place(True),(8,198,360,364))
-        place(False)
-        ui.time += .7
-        self.assertEqual(place(False),home)
+    def test_most_recent_tool_draws_on_top(self):
+        from unittest.mock import patch
+        order = []
+        self.ui.press = self.ui.entry = None
+        self.ui.side_box = (20,20,360,400)
+        self.ui.advanced_box = (50,20,360,400)
+        with patch.dict(self.env,_draw_inspector=lambda *_:order.append("inspector"),
+                        _draw_advanced=lambda *_:order.append("advanced")):
+            for channel in ("advanced","inspector","advanced"):
+                self.p._show_inspector(channel,None)
+                self.p._floating_tools(self.c,None,1100,750)
+                self.assertEqual(order[-1],channel)
+                front = self.ui.side_box if channel=="inspector" else self.ui.advanced_box
+                self.assertIs(self.p._inspector_at(60,40),front)
+                self.assertIs(self.p._inspector_at(30,40),self.ui.side_box)
 
     def test_dragging_each_window_keeps_picker_layout_until_dismissed(self):
         c,ui = self.c,self.ui
@@ -214,7 +192,6 @@ class ControlTests(unittest.TestCase):
         ui.sheet = (("colorwheel",),"Color",[],{"position":(1212,260)},(1300,520,20,20))
         def frame():
             ui.time += 1/120
-            c.window_slots = [self.p._wheel_reservation(c,ui.sheet)] if ui.sheet else None
             for key,field,box,home in zip(keys,("main_position","side_position","advanced_position"),
                                          ("box","side_box","advanced_box"),(1212,844,476)):
                 x,top = getattr(ui,field,(home,764))
@@ -224,7 +201,7 @@ class ControlTests(unittest.TestCase):
                 ui.sheet_box = self.p._window_pose(c,keys[-1],*slot)[0]
             return [b[:2] for b in (ui.box,ui.side_box,ui.advanced_box,ui.sheet_box)]
         for _ in range(90):before = frame()
-        self.assertEqual([x for x,y in before],[844,476,108,1212])
+        self.assertEqual([x for x,y in before],[1212,844,476,1212])
         for i in (3,0,1,2):
             key = keys[i]
             ui.gesture = SimpleNamespace(held=True,key=key)
@@ -252,18 +229,6 @@ class ControlTests(unittest.TestCase):
         ui.sheet = None
         for _ in range(90):self.assertEqual(frame(),before)
 
-    def test_fill_drag_across_stack_threshold_does_not_move_advanced(self):
-        from unittest.mock import Mock, patch
-        c,ui = self.c,self.ui
-        ui.advanced_position = None
-        c.alpha,c.width = 1.,1600
-        with patch.dict(self.env,gpu=Mock(),_tool_window=lambda c,box,*args:box):
-            for left in (844,800,400,322,10,1060):
-                if left!=844:self.p._place_window(("side_drag",),left,250,360,460,1.)
-                for _ in self.p._inspector_window(c,"inspector","Fill",(left,710),360,460,1.,False):
-                    pass
-                self.assertEqual(self.p._advanced_origin(c,1212,710,360),(476,710))
-
     def test_auto_picker_and_inspector_avoid_manual_window_on_open(self):
         import colorsys
         from unittest.mock import Mock, patch
@@ -279,43 +244,21 @@ class ControlTests(unittest.TestCase):
                         _inside=lambda box,*args:box==ui.box):
             self.p._wheel_open(None,("gpick",),None,adding=True)
         state = ui.sheet[3]
-        self.assertEqual(state["fixed"],{("advanced_drag",):ui.advanced_box})
-        slot = self.p._wheel_reservation(c,ui.sheet)
-        self.assertEqual(slot,self.p._wheel_slot(c,state,anchor))
-        self.assertEqual(slot[0],476)
+        self.assertEqual(state["fixed"],(ui.box,ui.advanced_box))
+        self.assertEqual(self.p._wheel_slot(c,state,anchor)[0],476)
         ui.sheet = None
         self.p._show_inspector("inspector",None)
-        for _ in range(90):
-            ui.time += 1/120
-            box,_,_ = self.p._window_pose(c,("side_drag",),844,260,360,504)
-        self.assertEqual(box[0],476)
-
-    def test_pinned_advanced_precedes_automatic_row_and_survives_other_drags(self):
-        c,ui = self.c,self.ui
-        c.width,c.height = 1600,850
-        pinned = (844,260,360,504)
-        ui.advanced_box = pinned
-        ui.advanced_position = (844,764)
-        state = {"position":(1212,260),"fixed":self.p._manual_windows()}
-        ui.sheet = (("colorwheel",),"Color",[],state,(1300,520,20,20))
-        def frame():
-            ui.time += 1/120
-            c.window_slots = [self.p._wheel_reservation(c,ui.sheet),*state["fixed"].values()]
-            x,top = getattr(ui,"main_position",(1212,764))
-            ui.box = self.p._window_pose(c,("main_drag",),x,top-504,360,504)[0]
-            ui.side_box = self.p._window_pose(c,("side_drag",),844,260,360,504)[0]
-            ui.advanced_box = self.p._window_pose(c,("advanced_drag",),*pinned)[0]
-            self.assertEqual(ui.advanced_box,pinned)
-        for _ in range(90):frame()
-        self.assertEqual((ui.box[0],ui.side_box[0]),(476,108))
-        ui.press = ("main_drag",)
-        ui.gesture = SimpleNamespace(held=True,key=ui.press)
-        ui.window_samples = [(ui.time,*ui.box[:2])]
-        for x in range(480,1041,8):
-            ui.window_samples.append((ui.time,x,260))
-            self.p._place_window(ui.press,x,260,360,504,1.)
-            frame()
-            self.assertEqual(ui.side_box[0],108)
+        ui.advanced_box = None
+        self.assertEqual(ui.opening_slots["inspector"],state["fixed"])
+        c.alpha = 1.
+        with patch.dict(self.env,gpu=Mock(),_tool_window=lambda c,box,*args:box):
+            for _ in self.p._inspector_window(c,"inspector","Fill",(844,764),360,504,1.,False):
+                pass
+            self.assertEqual(ui.side_box[0],476)
+            ui.side_position = (844,764)
+            for _ in self.p._inspector_window(c,"inspector","Fill",ui.side_position,360,504,1.,False):
+                pass
+            self.assertEqual(ui.side_box[0],844)
 
     def test_overlap_drop_keeps_momentum_and_stays_fixed_on_picker_reopen(self):
         c,ui = self.c,self.ui
@@ -325,7 +268,6 @@ class ControlTests(unittest.TestCase):
         def picker():
             return (("colorwheel",),"Color",[],{"position":(844,240)},(1280,480,22,22))
         def frame():
-            c.window_slots = [self.p._wheel_reservation(c,ui.sheet)] if ui.sheet else None
             x,top = ui.main_position
             ui.box,_,hit = self.p._window_pose(c,key,x,top-504,360,504)
             return hit
@@ -363,36 +305,7 @@ class ControlTests(unittest.TestCase):
             ui.time += 1/120
             self.assertAlmostEqual(frame()[0],previous)
 
-    def test_drag_regrabs_visible_shift_and_cancel_returns_from_release(self):
-        c,ui = self.c,self.ui
-        c.width = 1600
-        key = ("side_drag",)
-        def place(left=844):
-            c.window_slots = [(844,260,360,504)]
-            return self.p._window_pose(c,key,left,260,360,504)[0][0]
-        place()
-        ui.time += .05
-        grab = place()
-        ui.press = key
-        ui.gesture = SimpleNamespace(key=key,held=True)
-        ui.window_samples = [(ui.time,grab,260)]
-        ui.time += .1
-        self.assertAlmostEqual(place(),grab)
-        ui.window_samples.append((ui.time,grab+1,260))
-        released = place(grab+1)
-        self.assertLessEqual(abs(released-grab),1)
-        ui.gesture = ui.press = None
-        self.assertAlmostEqual(place(),released)
-        ui.time += .65
-        self.assertAlmostEqual(place(),476)
-
-    def test_advanced_follows_opening_fill_without_second_spring(self):
-        self.c.width = 1600
-        for left in (844,800,670,530,476):
-            self.ui.time += 1/60
-            box,_,_ = self.p._window_pose(self.c,("advanced_drag",),left,260,360,504,(844,260))
-            self.assertEqual(box[0],left)
-        # A long light-pass label can widen Advanced Edit beyond WIDTH.
+    def test_advanced_position_preserves_wider_header(self):
         self.p._place_window(("advanced_drag",),476,260,372,504,1.)
         self.assertEqual(self.ui.advanced_position,(476,764))
 
@@ -534,7 +447,7 @@ class ControlTests(unittest.TestCase):
         self.assertEqual(spring.preset,motion.INSPECTOR_OPEN)
         self.assertEqual(ui.anim.channels["inspector"].target,1.)
 
-    def test_fill_reserves_the_same_space_while_opening_and_closing(self):
+    def test_fill_does_not_move_advanced_while_opening_and_closing(self):
         from unittest.mock import Mock, patch
         ui = self.ui
         ui.advanced, ui.closing_advanced = ("CryptoObject","card"), None
@@ -565,8 +478,7 @@ class ControlTests(unittest.TestCase):
             self.assertEqual(closing[0],opening[-1])
             self.assertEqual(closing,opening[::-1])
             self.assertEqual(closing[-1],(px-self.advanced_width-8,710))
-            self.assertGreater(math.dist(closing[0],closing[-1]),300)
-            self.assertLess(max(map(math.dist,closing,closing[1:])),35)
+            self.assertTrue(all(position == closing[0] for position in opening + closing))
         ui.advanced_position = (140.,580.)
         self.assertEqual(place(1080,.5,True),ui.advanced_position)
 

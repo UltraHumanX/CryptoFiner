@@ -157,18 +157,10 @@ def observe_gestures(view, interactive):
     if interactive:bpy.app.timers.register(tick, first_interval=.008)
 
 
-def window_travel(home, outward, back):
-    outward, back = np.array(outward), np.array(back)
-    distance = np.linalg.norm(back[0]-home)
-    assert distance>1 and np.linalg.norm(back[-1]-home)<.5, (home,back[[0,-1]])
-    rebound = float(np.max((back-home) @ ((home-back[0])/distance)))
-    report = dict(distance=round(float(distance),2), rebound=round(rebound,2))
-    assert 1<rebound<.1*distance, report
-    for name, points in (("open",outward),("close",back)):
-        steps = np.linalg.norm(np.diff(points,axis=0),axis=1)
-        report[name] = dict(moving=int(np.count_nonzero(steps>.1)),
-                            largest_step=round(float(steps.max()),2))
-        assert np.count_nonzero(steps>.1)>=4 and steps.max()<distance*.8, report
+def window_drift(home, samples):
+    distance = np.linalg.norm(np.asarray(samples)-home,axis=1)
+    report = dict(frames=len(samples), drift_px=float(distance.max()))
+    assert len(samples)>10 and report["drift_px"]<.5, report
     return report
 
 
@@ -327,11 +319,12 @@ def inspector_motion(index):
     original = p._tool_window
     frames = {}
     positions = []
+    dragging_headers = False
     travel = f.result["inspector_travel"] = {}
     def observe(c, box, x, rest, title, drag, close, fold=0., opening=1.):
         if drag[0] in ("side_drag","advanced_drag"):
             frames.setdefault(title, []).append((opening, fold, box[3]))
-        if drag==("advanced_drag",):
+        if drag==("advanced_drag",) and not dragging_headers:
             positions.append((box[0],box[1]+box[3]))
         return original(c, box, x, rest, title, drag, close, fold, opening)
     p._tool_window = observe
@@ -358,7 +351,6 @@ def inspector_motion(index):
             yield .55
             assert ui.side_box and ui.advanced_box
             f.hit(("close_advanced",))
-            outward = positions[start:]
             if kind=="GRADIENT":
                 before = np.array(positions[-1])
                 wheel_start = len(positions)-1
@@ -372,16 +364,17 @@ def inspector_motion(index):
                 for i,(x,y,w,h) in enumerate(boxes):
                     for l,b,width,height in boxes[:i]:
                         assert (x+w<=l or l+width<=x or y+h<=b or b+height<=y), boxes
-                wheel_turn = len(positions)-1
                 f.click(("dismiss",))
                 yield .6
                 assert not ui.sheet and not ui.sheet_hits and ui.advanced_position is None
-                report = window_travel(before, positions[wheel_start:wheel_turn+1], positions[wheel_turn:])
+                report = window_drift(before,positions[wheel_start:])
                 f.result["picker_travel"] = dict(report, boxes=boxes)
-                # Grab a displaced header mid-flight. A stationary mouse must
-                # stop the displacement. Escape must retain automatic layout.
+                # Re-grabbing another header must not move any neighbour.
                 f.click(("stopcolor", *path, "color_a"))
                 yield .065
+                # drag_windows checks each moving header and every stationary
+                # neighbour separately. Exclude intentional travel from drift.
+                dragging_headers = True
                 grip = f.hit(("advanced_drag",), .2)
                 grabbed = ui.advanced_box
                 f.g.invoke(None, f.ctx, f.event(*grip))
@@ -392,33 +385,46 @@ def inspector_motion(index):
                 yield .55
                 assert ui.advanced_position is None and np.allclose(boxes[2],ui.advanced_box,atol=.5)
                 yield from drag_windows()
+                dragging_headers = False
                 f.click(("dismiss",))
                 yield .55
                 assert np.linalg.norm(positions[-1]-before)<.5
                 f.result["picker_travel"]["regrab"] = True
-                # Restore a manually placed picker over the main panel. It
-                # must displace the row without rewriting any saved origin.
+                # Reopen over the main panel, drag again and release. A saved
+                # picker has priority at every point of the overlap.
                 row = np.array((ui.box,ui.side_box,ui.advanced_box))
                 manual = ui.color_position = (ui.box[0],ui.box[1]+ui.box[3]-boxes[3][3])
                 f.click(("stopcolor", *path, "color_a"))
                 yield .6
-                displaced = np.array((ui.box,ui.side_box,ui.advanced_box))
-                moves = np.linalg.norm(displaced[:,:2]-row[:,:2],axis=1)
-                assert np.all(moves>1), (row,displaced)
-                f.hit(("close_advanced",))
-                f.hit(("close_inspector",))
+                initial = np.asarray((ui.box,ui.side_box,ui.advanced_box))
+                np.testing.assert_allclose(initial,row,atol=.5)
+                np.testing.assert_allclose(ui.sheet_box[:2],manual,atol=.5)
+                bpy.ops.screen.screenshot(filepath=str(f.output.with_suffix(".overlay.png")))
+                grip = header_point(("wheel_drag",))
+                assert p._inside(ui.box,*grip)
+                assert p._find(*grip)[0] == ("wheel_drag",)
+                f.g.invoke(None,f.ctx,f.event(*grip))
+                deltas = []
+                for delay in f.glide(grip,-130,-48,24):
+                    yield delay
+                    deltas.append(np.asarray((ui.box,ui.side_box,ui.advanced_box))-row)
+                yield .12
+                f.g.exit(None,f.ctx,False)
+                yield .6
+                assert ui.color_position != manual
+                deltas.append(np.asarray((ui.box,ui.side_box,ui.advanced_box))-row)
+                moves = np.max(np.linalg.norm(np.asarray(deltas)[:,:,:2],axis=2),axis=0)
+                assert np.all(moves<.5),moves
                 f.click(("dismiss",))
                 yield .6
-                assert ui.color_position==manual
                 np.testing.assert_allclose((ui.box,ui.side_box,ui.advanced_box),row,atol=.5)
                 f.result["picker_travel"]["row_distance"] = moves.round(2).tolist()
                 ui.color_position = None
-            turn = len(positions)-1
             f.click(("close_inspector",))
             yield .5
             assert ui.closing_side is None and ui.advanced == target
             assert not ui.side_hits
-            travel[kind] = window_travel(home, outward, positions[turn:])
+            travel[kind] = window_drift(home, positions[start:])
         yield from pinned_windows(path, target)
         yield .55
         f.click(("close_advanced",))

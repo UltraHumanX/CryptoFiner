@@ -812,8 +812,6 @@ class Canvas:
         self.menu_content_alpha=1.
         self.menu_content_clip=None
         self.menu_radius=None
-        self.side_layout=None
-        self.window_slots=None
         self.squeeze=self.fold=0.
         self.in_motion=False
         self.u = scale
@@ -5162,7 +5160,7 @@ def _retire_hits(span):
     start,end=span
     ui.hits=ui.hits[:start]+ui.hits[end:]
     # A fill, Advanced Edit and a color wheel can all be open at once.
-    for name in ("advanced_hits","sheet_hits"):
+    for name in ("side_hits","advanced_hits","sheet_hits"):
         later=getattr(ui,name,None)
         if later and later[0]>=end:
             a,b=later
@@ -5378,14 +5376,17 @@ def _window_position(key):
     if _wheel_active(ui):return ui.sheet[3].get("position")
 
 
-def _manual_windows():
-    """Snapshot visible manual footprints only when a new tool opens."""
-    fixed={}
-    for name,field in (("main_drag","box"),("side_drag","side_box"),("advanced_drag","advanced_box")):
-        key=(name,)
-        box=getattr(ui,field,None)
-        if box and _window_position(key) is not None:fixed[key]=box
-    return fixed
+def _visible_windows(exclude=None):
+    """Snapshot neighbours once. Only the newly opened tool uses this list."""
+    return tuple(box for key,box in (("main",ui.box), ("inspector",ui.side_box),
+                                     ("advanced",ui.advanced_box)) if box and key != exclude)
+
+
+def _inspector_at(x,y):
+    boxes=(ui.advanced_box,ui.side_box)
+    if getattr(ui,"front_tool",None)=="inspector":
+        boxes=boxes[::-1]
+    return next((box for box in boxes if _inside(box,x,y)),None)
 
 
 def _window_release(area,key):
@@ -5432,54 +5433,7 @@ def _free_window(c,x,y,w,h,slots):
     return min((_window_bounds(c,c.u,a,b,w,h) for b in ys for a in xs),key=cost)
 
 
-def _window_shift(c,key,x,y,w,h,home,dragging):
-    row=getattr(c,"window_slots",None) if key!=("wheel_drag",) else None
-    manual=_window_position(key) is not None
-    slots=row
-    if not row and not manual:
-        fixed=getattr(ui,"opening_slots",{}).get(key)
-        if fixed:slots=fixed.values()
-    grab=getattr(ui,"window_grab",None)
-    resume=grab and grab[0]==key
-    if resume:ui.window_grab=None
-    natural=(x,y)
-    if home is None:home=natural
-    returning=home!=natural and bool(getattr(ui,"closing_side",None))
-    if not (slots or resume or returning or dragging or
-            ("window_shift",key,0) in ui.anim.channels or ("window_shift",key,1) in ui.anim.channels):
-        return natural
-    if slots:
-        # A manual position always wins, even on a later picker opening.
-        # Keep the pre-grab slot for neighbours until this picker closes.
-        if not (manual or dragging):x,y=_free_window(c,x,y,w,h,slots)
-        if row:
-            state=ui.sheet[3] if _wheel_active(ui) else {}
-            if key not in state.get("fixed",{}):
-                reserved=state.setdefault("reserved",{})
-                if key not in reserved or not (manual or dragging):
-                    reserved[key]=(x,y,w,h)
-                row.append(reserved[key])
-    unit=WIDTH*c.u
-    def axis(i,destination):
-        channel=("window_shift",key,i)
-        if dragging or resume:
-            ui.anim.reset_track(channel)
-        if dragging:return destination
-        # A fill's opening pose already moves. Follow it exactly until a
-        # picker, a release or an interrupted return needs its own spring.
-        current=ui.anim.channels.get(channel)
-        if not current and not resume and destination==natural[i] and not returning:
-            return destination
-        delta=(destination-home[i])/unit
-        initial=((grab[1] if resume else natural)[i]-home[i])/unit
-        preset=motion.WINDOW_RETURN if not slots else motion.WINDOW_PUSH
-        offset=ui.anim.track(channel,delta,preset,initial=initial)
-        if not slots and not returning and not ui.anim.moving(channel):ui.anim.reset_track(channel)
-        return home[i]+unit*offset
-    return _window_bounds(c,c.u,axis(0,x),axis(1,y),w,h)
-
-
-def _window_pose(c,key,x,y,w,h,home=None):
+def _window_pose(c,key,x,y,w,h):
     # Capture the resting origin so re-grabbing a moving tool never adds
     # the spring offset to the next drag. Content and hits move together.
     u=c.u
@@ -5489,7 +5443,6 @@ def _window_pose(c,key,x,y,w,h,home=None):
     flight=flights and flights.get(key)
     held=gesture and gesture.key==key and gesture.held
     if held and len(ui.window_samples)==1:x,y=ui.window_samples[0][1:]
-    x,y=_window_shift(c,key,x,y,w,h,home,flight or held)
     target=(x,y,w,h,u)
     if flight:
         now=ui.anim.now()
@@ -5509,7 +5462,6 @@ def _window_pose(c,key,x,y,w,h,home=None):
     elif held:
         dx,dy=_window_trail(ui.window_samples,ui.anim.now(),u)
         x,y=_window_bounds(c,u,x-dx,y-dy,w,h)
-        if ui.press==key:ui.window_grab=(key,(x,y))
     return (x,y,w,h),x,target
 
 
@@ -5642,12 +5594,10 @@ _LIGHT_LABELS = (("glossy_direct","Highlights"),("glossy_indirect","Reflections"
 
 def _show_inspector(channel,closing):
     # Reopening an exiting window must preserve both position and velocity.
+    ui.front_tool=channel
     if not closing:
-        key=("advanced_drag",) if channel=="advanced" else ("side_drag",)
-        fixed=_manual_windows()
-        fixed.pop(key,None)
         if not hasattr(ui,"opening_slots"):ui.opening_slots={}
-        ui.opening_slots[key]=fixed
+        ui.opening_slots[channel]=_visible_windows(channel)
     ui.anim.visibility(channel,True,motion.INSPECTOR,restart=not closing)
 
 
@@ -5655,17 +5605,12 @@ def _inspector_progress(channel,visible):
     progress=ui.anim.visibility(channel,visible,motion.INSPECTOR,initial=float(visible))
     if not visible and not ui.anim.moving(channel):
         ui.anim.discard((ui.region,"tool_fade",channel))
-        drag=("advanced_drag",) if channel=="advanced" else ("side_drag",)
-        if channel=="inspector":ui.side_layout_origin=None
-        openings=getattr(ui,"opening_slots",{})
-        openings.pop(drag,None)
-        for fixed in openings.values():fixed.pop(drag,None)
-        for axis in (0,1):ui.anim.reset_track(("window_shift",drag,axis))
+        getattr(ui,"opening_slots",{}).pop(channel,None)
         return None
     return progress
 
 
-def _inspector_window(c,channel,title,origin,w,full_h,progress,closing,*,folded=False,home=None):
+def _inspector_window(c,channel,title,origin,w,full_h,progress,closing,*,folded=False):
     """Shared floating header, reveal, body clipping and retiring hit lifetime."""
     advanced=channel=="advanced"
     drag,close=(("advanced_drag",),("close_advanced",)) if advanced else (("side_drag",),("close_inspector",))
@@ -5673,24 +5618,13 @@ def _inspector_window(c,channel,title,origin,w,full_h,progress,closing,*,folded=
     fold,trim,bend=_tool_fold("advanced_fold" if advanced else "side_fold",folded,title,
                               1 if advanced else 2,u,progress,w)
     x0,t0=origin
+    slots=getattr(ui,"opening_slots",{}).get(channel)
+    if slots and _window_position(drag) is None:
+        x0,bottom=_free_window(c,x0,t0-full_h,w,full_h,slots)
+        t0=bottom+full_h
     t0,h=_fold_geometry(c,t0,full_h,fold)
-    if home is not None:
-        left,anchor=home
-        anchor=t0 if anchor==origin[1] else _fold_geometry(c,anchor,full_h,fold)[0]
-        home=_window_bounds(c,u,left+trim,anchor-h-bend,w-trim,h)
-    box,x,rest=_window_pose(c,drag,x0+trim,t0-h-bend,w-trim,h,home)
+    box,x,rest=_window_pose(c,drag,x0+trim,t0-h-bend,w-trim,h)
     bottom=box[1]
-    if not advanced:
-        # Layout follows the retiring fill until its last drawn frame. Input
-        # bounds disappear as soon as the user closes it.
-        # A dragged fill can cross the stack threshold freely. Keep the
-        # automatic row anchored until this fill has finished closing.
-        if getattr(ui,"side_position",None) is None or not getattr(ui,"side_layout_origin",None):
-            ui.side_layout_origin=origin
-        left,anchor=ui.side_layout_origin
-        if anchor!=origin[1]:t0=_fold_geometry(c,anchor,full_h,fold)[0]
-        left,low=_window_bounds(c,u,left+trim,t0-h-bend,w-trim,h)
-        c.side_layout=(left,low,left-trim,motion.header_scale(progress))
     head=design.TOOL_HEADER_HEIGHT*u
     c.px,c.pw=x-trim,w
     c.x0,c.x1=c.px+design.TITLE_INSET*u,c.px+w-design.TITLE_INSET*u
@@ -5720,19 +5654,6 @@ def _inspector_window(c,channel,title,origin,w,full_h,progress,closing,*,folded=
             ui.advanced_box,ui.advanced_hits=visible,span
         else:
             ui.side_box,ui.side_hits=visible,span
-
-
-def _advanced_origin(c,px,top,w):
-    if ui.advanced_position is not None:return ui.advanced_position
-    gap=8*c.u
-    home=px-w-gap
-    if c.side_layout is None:return home,top
-    left,bottom,expanded_left,scale=c.side_layout
-    # Choose the row from the expanded width, so a shrinking header cannot
-    # switch a narrow editor from a vertical stack to a horizontal one.
-    if expanded_left-w-gap<gap:
-        return home,top+(bottom-gap-top)*scale
-    return home+(left-px)*scale,top
 
 
 def _light_tip(key,settings=None):
@@ -5900,9 +5821,8 @@ def _draw_advanced(c,settings,px,top):
         body=max(body,getattr(ui,"advanced_body_height",body))
     else:ui.advanced_body_height=body
     h=(design.TOOL_HEADER_HEIGHT+name_step+body+design.HEADER_INSET)*u
-    origin=_advanced_origin(c,px,top,w)
-    home=(px-w-8*u,top) if ui.advanced_position is None else None
-    for _ in _inspector_window(c,"advanced","Advanced Edit",origin,w,h,progress,ui.closing_advanced,home=home):
+    origin=ui.advanced_position or (px-w-8*u,top)
+    for _ in _inspector_window(c,"advanced","Advanced Edit",origin,w,h,progress,ui.closing_advanced):
         _gap(c,name_step)
         _advanced_body(c,target,path,item,rows,setup,message,footer,session)
 
@@ -6041,7 +5961,7 @@ def _wheel_open(settings,key,target,adding=False):
         if prop=="color_a" and getattr(owner,"paint",None)=="SOLID":
             alpha_prop="opacity" if hasattr(owner,"opacity") else None
         alpha=getattr(owner,alpha_prop) if alpha_prop else None
-    state=dict(target=None if adding else target,rgb=rgb,hsv=colorsys.rgb_to_hsv(*rgb),fixed=_manual_windows(),
+    state=dict(target=None if adding else target,rgb=rgb,hsv=colorsys.rgb_to_hsv(*rgb),fixed=_visible_windows(),
                mode=getattr(ui,"color_mode","HSV"),alpha=alpha,alpha_prop=alpha_prop,
                initial=(rgb,alpha),options=False)
     ui.anim.channels.pop("wheel_fold",None)
@@ -6049,10 +5969,8 @@ def _wheel_open(settings,key,target,adding=False):
         state["position"]=ui.color_position
     _menu(key,"Add Color" if adding else "Color",[],state,opening=motion.INSPECTOR_OPEN)
     ax,ay,aw,ah=ui.sheet[4]
-    for box in (ui.advanced_box,ui.side_box,ui.box):
-        if _inside(box,ax+aw/2,ay+ah/2):
-            state["source"]=box
-            break
+    cx,cy=ax+aw/2,ay+ah/2
+    state["source"]=_inspector_at(cx,cy) or (ui.box if _inside(ui.box,cx,cy) else ui.sheet[4])
     ui.sheet=(("colorwheel",)+key,*ui.sheet[1:])
     ui.hover=None
     _redraw()
@@ -6153,31 +6071,19 @@ def _wheel_active(view):
     return bool(view.sheet and view.sheet[0][0]=="colorwheel")
 
 
-def _wheel_slot(c,state,anchor,*,reserve=False):
+def _wheel_slot(c,state,anchor):
     """Reserve the final footprint from the trigger's window, not the swatch."""
     u=min(c.u,c.width/(WIDTH+16),c.height/(design.PICKER_HEIGHT+16))
     w,full=WIDTH*u,design.PICKER_HEIGHT*u
     ax,_,aw,_=state.get("source",anchor)
     _,ay,_,ah=anchor
     x=ax-w-8*u if ax>=w+16*u else ax+aw+8*u
-    # Reserve the opening position, even when the picker is moved by hand.
     position=state.get("position")
-    if reserve:position=state.setdefault("opening_position",position)
     if position is not None:x,y=position
     else:
         x,y=_window_bounds(c,u,x,ay+ah/2-full/2,w,full)
-        if state.get("fixed"):x,y=_free_window(c,x,y,w,full,state["fixed"].values())
+        if state.get("fixed"):x,y=_free_window(c,x,y,w,full,state["fixed"])
     return x,y,w,full
-
-
-def _wheel_reservation(c,sheet):
-    _,title,_,state,anchor=sheet
-    x,y,w,h=_wheel_slot(c,state,anchor,reserve=True)
-    u=w/WIDTH
-    if state.get("folded"):
-        _,trim,_=_tool_fold("wheel_fold",True,title,3,u,opening=0.)
-        x,y,w,h=x+trim,y+h-design.HEADER_HEIGHT*u,w-trim,design.HEADER_HEIGHT*u
-    return (*_window_bounds(c,u,x,y,w,h),w,h)
 
 
 def _wheel_draw(c,title,state,anchor):
@@ -7622,8 +7528,6 @@ def _main_frame(c,right,top,full,phase):
 def _panel_stack(c,context,settings,right,top):
     """Keep the pinned notice layer behind every window."""
     u=c.u
-    if _wheel_active(ui):
-        c.window_slots=[_wheel_reservation(c,ui.sheet),*ui.sheet[3].get("fixed",{}).values()]
     cards=_notice(c,context)
     phase,_,_=_tool_fold("main_fold",ui.folded,None,1,u)
     fold=c.fold=min(1.,max(0.,phase))
@@ -7774,10 +7678,13 @@ def _floating_tools(c,settings,px,top):
             ty-=45*u
             c.shape(*_flex(c,ui.press,tx-68*u,ty,136*u,32*u),FILLED,16*u)
             c.text(tx,ty+11*u,label,TEXT,design.TYPE_CAPTION,center=True)
-    _draw_inspector(c,settings,px,top)
-    c.alpha=1.
-    _draw_advanced(c,settings,px,top)
-    c.alpha=1.
+    # The last tool opened is painted last and owns the first hit in overlaps.
+    tools=(_draw_inspector,_draw_advanced)
+    if getattr(ui,"front_tool",None)=="inspector":
+        tools=(_draw_advanced,_draw_inspector)
+    for draw in tools:
+        draw(c,settings,px,top)
+        c.alpha=1.
     if ui.sheet:
         start=len(ui.hits)
         _draw_sheet(c,settings)
@@ -9514,9 +9421,8 @@ class CCB_OT_panel_scroll(bpy.types.Operator):
                                           self.step*3,pixels,ui.sheet_row_height or 1)
         elif ui.sheet and not _wheel_active(ui):
             return _scroll_blocked()
-        elif _inside(ui.advanced_box,*ui.pointer):
-            return _scroll_blocked()
-        elif _inside(ui.side_box,*ui.pointer):
+        elif (tool:=_inspector_at(*ui.pointer)):
+            if tool is ui.advanced_box:return _scroll_blocked()
             if getattr(ui,"side_folded",False) or not ui.side_scroll_max:return _scroll_blocked()
             ui.side_scroll=_scroll_target("side",ui.inspector,ui.side_scroll,ui.side_scroll_max,
                                          self.step*42*ui.overlay_scale,pixels)
