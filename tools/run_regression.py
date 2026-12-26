@@ -18,6 +18,7 @@ from pathlib import Path
 
 from catalog import RUNTIME
 from build_windows import msvc_command
+from regression_summary import BACKGROUND, summarize
 
 ROOT = Path(__file__).resolve().parents[1]
 TEST = ROOT / "tests/regression"
@@ -49,7 +50,6 @@ CASES = {
     "live_sync": "m04/blender_live_sync.py",
     "safety": "m04/blender_data_safety.py",
 }
-BACKGROUND = {"adjustments", "live_sync", "safety", "edges", "light", "shadow"}
 DEFAULT_CASES = [name for name in CASES if name != "ux"]
 SCENE = "CryptoFiner - Test copy.blend"
 
@@ -76,7 +76,8 @@ def report_folder(args):
         title = "Full test"
     else:
         labels = {"ux":"Interface review", "uv":"Image UV", "light":"Light Passes",
-                  "advanced":"Advanced Edit", "drag":"Slider performance", "edges":"Mask edges"}
+                  "advanced":"Advanced Edit", "drag":"Slider performance", "edges":"Mask edges",
+                  "live_sync":"Live Sync"}
         title = " + ".join(labels.get(k,k.title()) for k in args.cases[:3])
         if len(args.cases)>3:
             title += f" + {len(args.cases)-3} more"
@@ -151,7 +152,7 @@ def report_inventory(folder):
                 or getattr(path.lstat(), "st_reparse_tag", 0)
                 or not re.fullmatch(
                     r"00 - (?:Готово|Ошибка)\.txt|ux\.html|progress\.json|summary\.(?:json|txt)|"
-                    r"(?:bench|m03|m04|profile|metal-build|advanced|(?:msvc-lto|metal-arm64|repeat)-[a-z0-9-]+)"
+                    r"(?:bench|m03|m04|profile|metal-build|advanced|(?:msvc-lto|metal-arm64|repeat)-(?:[a-z0-9-]+|live_sync))"
                     r"(?:\.[\w-]+)*\.(?:json|jsonl|log|txt|png|prof)", path.name)):
             return None
         if path.name != "progress.json":
@@ -641,8 +642,6 @@ def execute(args, out):
             )
     if digest(args.scene) != state["scene"]:
         raise RuntimeError("Original scene changed")
-    from regression_summary import summarize
-
     return summarize(out)
 
 

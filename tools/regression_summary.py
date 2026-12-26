@@ -7,6 +7,10 @@ import sys
 from pathlib import Path
 
 
+# Headless scripts return status and process metrics without the GUI probe's DLL field.
+BACKGROUND = frozenset({"adjustments", "live_sync", "safety", "edges", "light", "shadow"})
+
+
 def load(path):
     return json.loads(path.read_text(encoding="utf8"))
 
@@ -382,10 +386,7 @@ def summarize(folder):
                     errors[key + "-edges"] = "Missing edge checks"
                 else:
                     lines.append(f"{key} edges: {data['edges']}")
-            if (
-                case not in ("adjustments", "safety", "edges", "light", "shadow")
-                and data.get("dll") != builds[backend]["sha256"]
-            ):
+            if (case not in BACKGROUND or "dll" in data) and data.get("dll") != builds[backend]["sha256"]:
                 errors[key + "-" + case] = "Invalid result or DLL"
             for field in peaks:
                 peaks[field] = max(peaks[field], data.get(field, 0))

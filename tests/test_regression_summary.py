@@ -7,13 +7,40 @@ import tempfile
 import unittest
 
 sys.path.insert(0, str(Path(__file__).resolve().parents[1] / "tools"))
-from regression_summary import compare_fixed, ux_gallery
+from regression_summary import compare_fixed, load, summarize, ux_gallery
 from run_regression import (BACKEND, new_folder, prune_reports, register_report,
-                            report_folder, retire_manual_render, run_note, save, workspace)
+                            report_folder, report_inventory, retire_manual_render, run_note, save, workspace)
 from unittest.mock import patch
 
 
 class RunNames(unittest.TestCase):
+    def test_live_sync_is_background_and_its_report_rotates(self):
+        with tempfile.TemporaryDirectory() as folder, patch("builtins.print"):
+            out = Path(folder).resolve()
+            label = BACKEND + "-live_sync"
+            save(out/"progress.json", dict(backend=BACKEND, cases=["live_sync"], controls=[],
+                 errors={}, passed=[label, BACKEND+"-native", "bench", "m03", "m04"], skipped=[],
+                 git="test", scene="scene", core_sha256="core",
+                 builds={BACKEND:dict(bytes=1024, sha256="expected")}))
+            values = {str(i):[1.] for i in range(11)}
+            save(out/"bench.json", dict(ms=values, digests=values))
+            save(out/(label+".json"), dict(ok=True, board_mb=1))
+            self.assertEqual(summarize(out), 0)
+            (out/(label+".log")).touch()
+            (out/"00 - Готово.txt").touch()
+            self.assertIn(label+".json", report_inventory(out))
+            save(out/(label+".json"), dict(ok=False))
+            self.assertEqual(summarize(out), 1)
+            save(out/(label+".json"), dict(ok=True, dll="unexpected"))
+            self.assertEqual(summarize(out), 1)
+            state = load(out/"progress.json")
+            state["cases"] = ["tabs"]
+            state["passed"][0] = BACKEND + "-tabs"
+            save(out/"progress.json", state)
+            for result, expected in (({}, 1), ({"dll":"unexpected"}, 1), ({"dll":"expected"}, 0)):
+                save(out/(BACKEND+"-tabs.json"), dict(ok=True, **result))
+                self.assertEqual(summarize(out), expected)
+
     def test_only_the_untouched_manual_render_expires(self):
         with tempfile.TemporaryDirectory() as folder:
             out = Path(folder).resolve()
