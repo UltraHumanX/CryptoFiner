@@ -1,32 +1,74 @@
+from contextlib import contextmanager
+
 import bpy
 from bpy.props import (BoolProperty, CollectionProperty, EnumProperty, FloatProperty,
                        FloatVectorProperty, IntProperty, StringProperty)
 
 from . import grade
 
-_pending_update = False
+_live_updates = {}  # scene session UID -> (PSD path, pending timer)
 muted = False  # set while operators rewrite colours in bulk
 
 
+@contextmanager
+def mute_updates():
+    """Suppress RNA callbacks until the outermost batch completes."""
+    global muted
+    previous = muted
+    muted = True
+    try:
+        yield
+    finally:
+        muted = previous
+
+
+def _cancel_live_update(uid):
+    pending = _live_updates.pop(uid, None)
+    if pending and bpy.app.timers.is_registered(pending[1]):
+        bpy.app.timers.unregister(pending[1])
+
+
+@bpy.app.handlers.persistent
+def _clear_live_updates(*_):
+    for uid in tuple(_live_updates):
+        _cancel_live_update(uid)
+
+
+def _live_target_changed(self, context):
+    # Even switching off and back on before the timer fires cancels the edit.
+    uid = self.id_data.session_uid
+    pending = _live_updates.get(uid)
+    if pending and (not self.live or self.psd_path != pending[0]):
+        _cancel_live_update(uid)
+
+
 def _live_update(self, context):
-    """Colour changed in the list: push it to Photoshop shortly after the user
-    stops dragging, so the picker doesn't spawn a script per mouse move."""
-    global _pending_update
-    settings = context.scene.crypto_color
-    if muted or not settings.live or not settings.psd_path or _pending_update:
+    """Coalesce edits per owning scene without retaining an RNA reference."""
+    if muted:
         return
-    _pending_update = True
+    uid = self.id_data.session_uid
+    settings = self.id_data.crypto_color
+    path = settings.psd_path
+    _live_target_changed(settings, context)
+    if not settings.live or not path or uid in _live_updates:
+        return
 
     def fire():
-        global _pending_update
-        _pending_update = False
+        if _live_updates.get(uid) != (path, fire):
+            return None
+        del _live_updates[uid]
+        scene = next((s for s in bpy.data.scenes if s.session_uid == uid), None)
+        if scene is None or not scene.crypto_color.live or scene.crypto_color.psd_path != path:
+            return None
+        from . import ops
         try:
-            bpy.ops.crypto_color.update_photoshop()
-        except RuntimeError:
-            pass
+            ops.update_photoshop(scene, bpy.context)
+        except Exception as exc:
+            print("CryptoFiner Live Sync failed:", exc)
         return None
 
     bpy.app.timers.register(fire, first_interval=0.6)
+    _live_updates[uid] = path, fire
 
 
 def _grade_update(self, context):
@@ -347,7 +389,7 @@ class CCB_Settings(bpy.types.PropertyGroup):
     tolerance: FloatProperty(name="Tolerance", default=0.3, min=0.0, max=1.0,
                              description="Hue or lightness matching threshold. Zero allows any distance")
     auto_match: BoolProperty(name="Auto Match", default=True)
-    live: BoolProperty(name="Live Sync", default=False,
+    live: BoolProperty(name="Live Sync", default=False, update=_live_target_changed,
                        description="Sync fill colors to Photoshop as you edit")
     items: CollectionProperty(type=CCB_Mask)
     stash: CollectionProperty(type=CCB_Mask)  # masks gone from the render, until they come back
@@ -355,7 +397,7 @@ class CCB_Settings(bpy.types.PropertyGroup):
     rules: CollectionProperty(type=CCB_Rule)
     rule_index: IntProperty()
     show_rules: BoolProperty(default=True)
-    psd_path: StringProperty(subtype="FILE_PATH")
+    psd_path: StringProperty(subtype="FILE_PATH", update=_live_target_changed)
     data_version: IntProperty(default=0)
     author: StringProperty(name="Author",
                            description="Value for $author, defaults to the OS user")
@@ -368,9 +410,12 @@ def register():
     for c in classes:
         bpy.utils.register_class(c)
     bpy.types.Scene.crypto_color = bpy.props.PointerProperty(type=CCB_Settings)
+    bpy.app.handlers.load_pre.append(_clear_live_updates)
 
 
 def unregister():
+    bpy.app.handlers.load_pre.remove(_clear_live_updates)
+    _clear_live_updates()
     del bpy.types.Scene.crypto_color
     for c in reversed(classes):
         bpy.utils.unregister_class(c)

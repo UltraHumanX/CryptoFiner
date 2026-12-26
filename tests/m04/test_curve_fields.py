@@ -14,7 +14,7 @@ class CurveFields(unittest.TestCase):
         tree = ast.parse(source.read_text(encoding="utf-8"))
         body = [f for f in tree.body if isinstance(f, ast.FunctionDef) and
                 (f.name.startswith("_curve_") or f.name in
-                 {"_change_curve", "_finish_curve", "_nudge_value", "_entry_step_text",
+                 {"_entry_number", "_begin_adjustment", "_change_curve", "_finish_curve", "_nudge_value", "_entry_step_text",
                   "_entry_step_spec", "_preview_entry_step", "_end_entry_steps"})]
         cls.code = compile(ast.Module(body, []), str(source), "exec")
 

@@ -40,7 +40,7 @@ class PassStatus(unittest.TestCase):
         load(self.env, "ops.py", {"_BASE_FLAGS", "_LIGHT_FLAGS", "_TRANSMISSION_FLAGS", "_PASS_FLAGS",
                                  "lighting", "_retained_lighting", "PASS_PROPS", "_render_config", "_pass_data",
                                  "NO_RENDER", "_pass_source", "_needs_uv", "_pass_requirements",
-                                 "enable_required", "missing_passes", "pass_status",
+                                 "_enable_flags", "enable_required", "missing_passes", "pass_status",
                                  "configure_lighting", "_wants_lighting", "_matching_lighting", "lighting_for"})
 
     def state(self):

@@ -46,9 +46,10 @@ CASES = {
     "render": "m04/blender_render_notice.py",
     "feedback": "m04/blender_feedback.py",
     "adjustments": "m04/blender_adjustments.py",
+    "live_sync": "m04/blender_live_sync.py",
     "safety": "m04/blender_data_safety.py",
 }
-BACKGROUND = {"adjustments", "safety", "edges", "light", "shadow"}
+BACKGROUND = {"adjustments", "live_sync", "safety", "edges", "light", "shadow"}
 DEFAULT_CASES = [name for name in CASES if name != "ux"]
 SCENE = "CryptoFiner - Test copy.blend"
 

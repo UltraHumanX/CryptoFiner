@@ -1,5 +1,6 @@
 """M04 controls and image picker without a Blender or GPU dependency."""
 import ast
+from contextlib import nullcontext
 from pathlib import Path
 from types import SimpleNamespace as NS
 import unittest
@@ -12,7 +13,7 @@ ROOT = Path(__file__).resolve().parents[2]
 def panel_namespace():
     source = (ROOT / "panel.py").read_text(encoding="utf-8")
     tree = ast.parse(source)
-    functions = {"_act", "_open_image_picker", "_release_image_choices", "_picker_image",
+    functions = {"_act", "_reset_section", "_open_image_picker", "_release_image_choices", "_picker_image",
                  "_image_key", "_start_image_previews", "_picture_tab", "_gap", "_footer","_reveal",
                  "_add_button", "_changed", "_is_set"}
     start = source.index("LIGHT_SLIDERS =")
@@ -65,7 +66,7 @@ class LayoutTests(unittest.TestCase):
         self.assertNotIn("opacity", self.p["FX_FIELDS"])
         self.settings.property_unset.reset_mock()
         self.p["_undo_step"].reset_mock()
-        self.p["props"] = NS(muted=False)
+        self.p["props"] = NS(muted=False, mute_updates=nullcontext)
         self.p["_act"](self.context, ("reset","gradients"))
         self.assertNotIn(("opacity",), [call.args for call in self.settings.property_unset.call_args_list])
         self.assertFalse(self.p["props"].muted)

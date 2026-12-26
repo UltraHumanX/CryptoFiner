@@ -75,6 +75,15 @@ def check_light_worker():
                  and node.name in ("LightingSession", "_decode_render")]
     exec(compile(tree, "ops.py", "exec"), env)
     worker = env["_decode_render"]
+    one = np.ones((1, 1), np.float32)
+    full = slice(0, 1)
+    for window in ((slice(None), full), (full, slice(0, None)), (full, slice(None, 1)),
+                   (full,), (full, 0), (slice(-1, 1), full), (slice(0, 1, 2), full),
+                   (slice(0.0, 1), full), (full, slice(0, 1, 1.0))):
+        assert env["gradient_mask"].factor(one, window, one, 0.) is None, window
+    factor, region = env["gradient_mask"].factor(one, (full, full), one, 0.)
+    np.testing.assert_array_equal(factor, one)
+    assert region == (full, full)
 
     def attr(name, kind, value):
         return name.encode() + b'\0' + kind.encode() + b'\0' + struct.pack('<i', len(value)) + value

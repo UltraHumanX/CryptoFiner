@@ -14,12 +14,18 @@ def factor(mask, window, alpha, feather):
         return None
     if mask.ndim != 2 or alpha.ndim != 2 or mask.dtype != np.float32 or alpha.dtype != np.float32:
         return None
-    y, x = window
-    if not (y.step in (None, 1) and x.step in (None, 1)
-            and 0 <= y.start < y.stop <= alpha.shape[0]
-            and 0 <= x.start < x.stop <= alpha.shape[1]
-            and mask.shape == (y.stop - y.start, x.stop - x.start)):
+    if not isinstance(window, tuple) or len(window) != 2:
         return None
+    y, x = window
+    for axis, extent, size in zip(window, alpha.shape, mask.shape):
+        if not isinstance(axis, slice):
+            return None
+        if not isinstance(axis.start, (int, np.integer)) or not isinstance(axis.stop, (int, np.integer)):
+            return None
+        if axis.step is not None and (not isinstance(axis.step, (int, np.integer)) or axis.step != 1):
+            return None
+        if not 0 <= axis.start < axis.stop <= extent or size != axis.stop - axis.start:
+            return None
     a = alpha[window]
     if not np.isfinite(mask).all() or not np.isfinite(a).all():
         return None

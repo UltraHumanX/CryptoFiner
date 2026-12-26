@@ -349,19 +349,16 @@ void main() {
     return shader
 
 
-def _mask_shader():
-    if "mask_shader" in _gpu:
-        return _gpu["mask_shader"]
-    iface = gpu.types.GPUStageInterfaceInfo("ccb_mask_iface")
+def _rect_shader_info(name):
+    iface = gpu.types.GPUStageInterfaceInfo("ccb_" + name + "_iface")
     iface.smooth("VEC2", "vPos")
     info = gpu.types.GPUShaderCreateInfo()
     info.push_constant("VEC2", "size")
     info.push_constant("VEC4", "rect")
-    info.push_constant("VEC4", "params")  # mask id, tint, outline width in texels, strength
-    info.push_constant("VEC4","sweep")
-    info.push_constant("VEC4","coverageRect")
-    info.push_constant("VEC2","wave")
-    info.sampler(0, "FLOAT_2D", "owners")
+    return info, iface
+
+
+def _finish_rect_shader(name, info, iface, fragment):
     info.vertex_in(0, "VEC2", "pos")
     info.vertex_out(iface)
     info.fragment_out(0, "VEC4", "fragColor")
@@ -371,7 +368,24 @@ void main() {
     gl_Position = vec4(vPos / size * 2.0 - 1.0, 0.0, 1.0);
 }
 """)
-    info.fragment_source("""
+    info.fragment_source(fragment)
+    shader = gpu.shader.create_from_info(info)
+    _gpu[name + "_iface"] = iface
+    _gpu[name + "_shader"] = shader
+    _gpu[name + "_quad"] = batch_for_shader(shader, "TRIS", {"pos": ((0, 0), (2.2, 0), (0, 2.2))})
+    return shader
+
+
+def _mask_shader():
+    if "mask_shader" in _gpu:
+        return _gpu["mask_shader"]
+    info, iface = _rect_shader_info("mask")
+    info.push_constant("VEC4", "params")  # mask id, tint, outline width in texels, strength
+    info.push_constant("VEC4","sweep")
+    info.push_constant("VEC4","coverageRect")
+    info.push_constant("VEC2","wave")
+    info.sampler(0, "FLOAT_2D", "owners")
+    return _finish_rect_shader("mask", info, iface, """
 float memberAt(ivec2 p, ivec2 last) {
     if (coverageRect.z > 0.) {
         if (any(lessThan(p,ivec2(0))) || any(greaterThan(p,last))) return 0.;
@@ -437,36 +451,18 @@ void main() {
     fragColor=vec4(vec3(light/max(.00001,alpha)),alpha*params.w);
 }
 """)
-    shader = gpu.shader.create_from_info(info)
-    _gpu["mask_iface"] = iface
-    _gpu["mask_shader"] = shader
-    _gpu["mask_quad"] = batch_for_shader(shader, "TRIS", {"pos": ((0, 0), (2.2, 0), (0, 2.2))})
-    return shader
 
 
 def _wipe_shader():
     if "wipe_shader" in _gpu:
         return _gpu["wipe_shader"]
-    iface = gpu.types.GPUStageInterfaceInfo("ccb_wipe_iface")
-    iface.smooth("VEC2", "vPos")
-    info = gpu.types.GPUShaderCreateInfo()
-    info.push_constant("VEC2", "size")
-    info.push_constant("VEC4", "rect")
+    info, iface = _rect_shader_info("wipe")
     info.push_constant("VEC4", "dark")
     info.push_constant("VEC4", "light")
     info.push_constant("VEC4", "params")  # divider, checker size, diagnostic, difference gain
     info.sampler(0, "FLOAT_2D", "before")
     info.sampler(1, "FLOAT_2D", "gradedImage")
-    info.vertex_in(0, "VEC2", "pos")
-    info.vertex_out(iface)
-    info.fragment_out(0, "VEC4", "fragColor")
-    info.vertex_source("""
-void main() {
-    vPos = rect.xy + pos * rect.zw;
-    gl_Position = vec4(vPos / size * 2.0 - 1.0, 0.0, 1.0);
-}
-""")
-    info.fragment_source("""
+    return _finish_rect_shader("wipe", info, iface, """
 void main() {
     vec2 uv = (vPos - rect.xy) / rect.zw;
     fragColor = vec4(0.0);
@@ -501,11 +497,6 @@ void main() {
     fragColor = vec4(mix(behind, pow(max(p.rgb, vec3(0.0)), vec3(2.2)), clamp(p.a, 0.0, 1.0)), 1.0);
 }
 """)
-    shader = gpu.shader.create_from_info(info)
-    _gpu["wipe_iface"] = iface
-    _gpu["wipe_shader"] = shader
-    _gpu["wipe_quad"] = batch_for_shader(shader, "TRIS", {"pos": ((0, 0), (2.2, 0), (0, 2.2))})
-    return shader
 
 
 def _wipe_texture():
@@ -724,24 +715,11 @@ def _draw_wipe_line(c, context):
 def _clip_shader():
     if "clip_shader" in _gpu:
         return _gpu["clip_shader"]
-    iface = gpu.types.GPUStageInterfaceInfo("ccb_clip_iface")
-    iface.smooth("VEC2", "vPos")
-    info = gpu.types.GPUShaderCreateInfo()
-    info.push_constant("VEC2", "size")
-    info.push_constant("VEC4", "rect")
+    info, iface = _rect_shader_info("clip")
     info.define("lowInk", "vec4"+str(ACCENT_HOT))
     info.define("highInk", "vec4"+str(ALERT))
     info.sampler(0, "FLOAT_2D", "codes")
-    info.vertex_in(0, "VEC2", "pos")
-    info.vertex_out(iface)
-    info.fragment_out(0, "VEC4", "fragColor")
-    info.vertex_source("""
-void main() {
-    vPos = rect.xy + pos * rect.zw;
-    gl_Position = vec4(vPos / size * 2.0 - 1.0, 0.0, 1.0);
-}
-""")
-    info.fragment_source("""
+    return _finish_rect_shader("clip", info, iface, """
 void main() {
     vec2 uv = (vPos - rect.xy) / rect.zw;
     fragColor = vec4(0.0);
@@ -756,11 +734,6 @@ void main() {
     }
 }
 """)
-    shader = gpu.shader.create_from_info(info)
-    _gpu["clip_iface"] = iface
-    _gpu["clip_shader"] = shader
-    _gpu["clip_quad"] = batch_for_shader(shader, "TRIS", {"pos": ((0, 0), (2.2, 0), (0, 2.2))})
-    return shader
 
 
 def _clip_texture():
@@ -1165,13 +1138,9 @@ def _new_stop(scene, gradient, t):
     if len(gradient.stops) >= grade.MAX_STOPS:
         return None
     color, alpha = grade.color_at(gradient, t)
-    was_muted = props.muted
-    props.muted = True
-    try:
+    with props.mute_updates():
         stop = gradient.stops.add()
         stop.color, stop.alpha, stop.position = color, alpha * 100.0, round(t * 100.0)
-    finally:
-        props.muted = was_muted
     if not drag_preview.move(scene, ui, gradient, stop=True):
         _request_stop_edit(scene, gradient)
     index=len(gradient.stops)-1
@@ -1216,12 +1185,8 @@ def _move_stop(gradient, which, t):
         else:
             setattr(owner, prop, position)
         return
-    was_muted = props.muted
-    props.muted = True
-    try:
+    with props.mute_updates():
         setattr(owner, prop, position)
-    finally:
-        props.muted = was_muted
     scene = gradient.id_data
     if not drag_preview.move(scene, ui, gradient, stop=True):
         grade.request(scene)
@@ -2517,12 +2482,9 @@ def _finish_reorder(context,key,cancel):
         ui.row_springs={}
         receiver=_owner(settings,target)
         values=ops.gradient_values(owner.layers[src])
-        muted=props.muted
-        props.muted=True
-        try:
+        with props.mute_updates():
             ops._set_gradient(receiver.layers.add(),values)
             receiver.layer_index=len(receiver.layers)-1
-        finally:props.muted=muted
         ui.tab="picture" if target[0]=="picture" else "layers"
         ui.scroll=0
         if ui.tab=="picture":
@@ -2718,15 +2680,11 @@ def _select_source(item,source):
     if len(item.selections)>=selection_colors.LIMIT:
         _say("Remove a color to add another")
         return
-    muted=props.muted
-    props.muted=True
-    try:
+    with props.mute_updates():
         rule=item.selections.add()
         rule.source_color=source
         rule.replacement=selection_colors.display(rule.source_color)
         item.selection_index=len(item.selections)-1
-    finally:
-        props.muted=muted
     ui.reveal="mask_selection"
     _undo_step()
     _redraw()
@@ -2991,23 +2949,44 @@ def _curve_preview(scene,e,value):
     grade.set_curve(scene,json.dumps(edit["data"]),index=index)
 
 
+def _entry_number(text):
+    try:
+        value = float(text.replace(",", ".").replace("−", "-"))
+    except ValueError:
+        raise ValueError("Enter a number")
+    if not math.isfinite(value):
+        raise ValueError("Enter a finite number")
+    return value
+
+
+def _entry_hex(text):
+    if not re.fullmatch(r"#?[0-9a-fA-F]{6}", text):
+        raise ValueError("Enter six HEX digits")
+    return hexc(text.lstrip("#"))[:3]
+
+
 def _curve_commit(scene,e,text):
-    try:value=float(text.replace(",",".").replace("−","-"))
-    except ValueError:raise ValueError("Enter a number")
-    if not math.isfinite(value):raise ValueError("Enter a finite number")
+    value = _entry_number(text)
     _curve_preview(scene,e,value)
     edit=e["target"]
     if json.dumps(edit["data"])!=edit["original"]:_undo_step()
     elif "before_step" in e:_curve_restore(scene,edit)
 
 
-def _curve_begin_preview(context,index):
+def _begin_adjustment(context, path, adjustment, label, targets=None):
     try:
-        path=("mask",index) if index is not None else ("picture",)
-        drag_preview.begin(context,ui,None,path,adjustment="curves")
-    except (RuntimeError,ValueError,BufferError,MemoryError,ImportError) as exc:
-        ui.drag_preview=None
-        print('CryptoFiner curve preview unavailable:',exc)
+        options = {}
+        if targets is not None:
+            options = dict(all_objects=len(targets) > 1, targets=tuple(it.name for it in targets))
+        drag_preview.begin(context, ui, None, path, adjustment=adjustment, **options)
+    except (RuntimeError, ValueError, BufferError, MemoryError, ImportError) as exc:
+        ui.drag_preview = None
+        print(f"CryptoFiner {label} preview unavailable:", exc)
+
+
+def _curve_begin_preview(context, index):
+    path = ("mask", index) if index is not None else ("picture",)
+    _begin_adjustment(context, path, "curves", "curve")
 
 
 def _curve_drag(context,key,x,fine):
@@ -3209,6 +3188,10 @@ def _levels(c,st,scene,owner_index=None):
     _gap(c,16)
 
 
+def _level_text(prop, value):
+    return "%.2f" % value if prop == "level_middle" else str(round(value * 2.55))
+
+
 def _level_row(c,st,owner_index=None):
     _gap(c,design.LEVEL_ROW)
     if c.dry:return
@@ -3220,7 +3203,7 @@ def _level_row(c,st,owner_index=None):
         box=(x,c.y+design.LEVEL_INSET*u,design.LEVEL_WIDTH*u,design.FIELD_HEIGHT*u)
         v=getattr(st,prop)
         amount=_unit(v,.1,5.,1.) if i==1 else v*.01
-        _scrub_cell(c,k,box,amount,"%.2f"%v if i==1 else str(round(v*2.55)))
+        _scrub_cell(c,k,box,amount,_level_text(prop, v))
 
 class CCB_PreviewColor(bpy.types.PropertyGroup):
     color_a:bpy.props.FloatVectorProperty(size=3,subtype="COLOR_GAMMA",min=0,max=1,default=(.15,.17,.22))
@@ -3547,13 +3530,9 @@ def _adjustments(item):
     return {prop:getattr(item,prop) for prop in (*TUNE_FIELDS, "curves", "level_black", "level_white", "level_middle")}
 
 def _apply_adjustments(scene,targets,values):
-    muted=props.muted
-    props.muted=True
-    try:
+    with props.mute_updates():
         for item in targets:
             for prop,value in values.items():setattr(item,prop,value)
-    finally:
-        props.muted=muted
     grade.request(scene)
 
 def _mixed(st,prop):
@@ -3594,9 +3573,7 @@ class _RowDrag:
         if self.anchor[0]!="mark" and self.active!=active:
             # One composite request per range change, even on a large mouse jump.
             changed=False
-            muted=props.muted
-            props.muted=True
-            try:
+            with props.mute_updates():
                 for k in self.active^active:
                     item=self.target(settings,k)
                     pointer,old=self.original[k]
@@ -3605,8 +3582,7 @@ class _RowDrag:
                     if item.enabled!=value:
                         item.enabled=value
                         changed=True
-            finally:props.muted=muted
-            if changed and not muted:grade.request(settings.id_data)
+            if changed and not props.muted:grade.request(settings.id_data)
         self.active=active
 
     def finish(self,context,cancel):
@@ -4347,12 +4323,9 @@ def _move_uv(context,settings,key,x,y):
     if key[0]=="uvdrag":
         du,dv=matrix@(np.array((x,y))-ui.press_at_xy)
         dx,dy=ui.press_value
-        muted=props.muted
-        props.muted=True
-        try:
+        with props.mute_updates():
             g.image_x=dx+100*du
             g.image_y=dy+100*dv
-        finally:props.muted=muted
         if not drag_preview.move(context.scene,ui,g):
             if str(key[-1]).startswith("layer:"):grade.request_fill(context.scene,path)
             else:grade.request(context.scene)
@@ -4375,27 +4348,15 @@ def _begin_fill_control(context, settings, key):
         return
     if len(key)>1 and key[1] in {"light","selection"} and key[0] in {"slider","sv","number"}:
         if ops.lighting_for(context.scene) is None:return
-        try:
-            drag_preview.begin(context,ui,None,("picture",),adjustment="light")
-        except (RuntimeError, ValueError, BufferError, MemoryError, ImportError) as exc:
-            ui.drag_preview=None
-            print("CryptoFiner light preview unavailable:",exc)
+        _begin_adjustment(context, ("picture",), "light", "light")
         return
     if key[0] == 'slider' and key[1] in {'mask','picture'} and len(key)==(4 if key[1]=='mask' else 3):
         path=key[1:-1]
         targets=_targets(settings,key)
-        try:
-            drag_preview.begin(context,ui,None,path,adjustment=key[-1],all_objects=len(targets)>1,targets=tuple(it.name for it in targets))
-        except (RuntimeError,ValueError,BufferError,MemoryError,ImportError) as exc:
-            ui.drag_preview=None
-            print('CryptoFiner adjustment preview unavailable:',exc)
+        _begin_adjustment(context, path, key[-1], "adjustment", targets)
         return
     if key[0] == 'level':
-        try:
-            drag_preview.begin(context,ui,None,key[1:-1] or ("picture",),adjustment=key[-1])
-        except (RuntimeError,ValueError,BufferError,MemoryError,ImportError) as exc:
-            ui.drag_preview=None
-            print('CryptoFiner adjustment preview unavailable:',exc)
+        _begin_adjustment(context, key[1:-1] or ("picture",), key[-1], "adjustment")
         return
     if key[0] in {"amount","uvdrag","uvscale","uvrotate","sv","huebar"}:
         path = key[1:]
@@ -4411,11 +4372,7 @@ def _begin_fill_control(context, settings, key):
     g = _owner(settings,path)
     if g:
         if path[0]=='mask' and grade._material_tint(settings.items[path[1]])==g:
-            try:
-                drag_preview.begin(context,ui,None,path,adjustment='material_tint')
-            except (RuntimeError,ValueError,BufferError,MemoryError,ImportError) as exc:
-                ui.drag_preview=None
-                print('CryptoFiner material preview unavailable:',exc)
+            _begin_adjustment(context, path, "material_tint", "material")
         else:
             _begin_drag_preview(context,settings,g,path)
 
@@ -4434,13 +4391,9 @@ def _set_fill_value(settings,path,owner,prop,value):
         return
     if getattr(owner,prop)==value:
         return
-    was_muted = props.muted
-    props.muted = True
-    try:
+    with props.mute_updates():
         setattr(owner,prop,value)
-    finally:
-        props.muted = was_muted
-    if was_muted:
+    if props.muted:
         return
     scene = settings.id_data
     if preview and state.get('adjustment') is not None and drag_preview.adjust(scene,ui):
@@ -4488,13 +4441,10 @@ def _move_handle(context, settings, key, x, y, snap):
             angle = round(angle / 15.0) * 15.0
         reach = math.hypot(vx, vy)
         cos, sin = math.cos(math.radians(angle)), math.sin(math.radians(angle))
-        props.muted = True
-        try:
+        with props.mute_updates():
             gradient.angle = angle
             base = grade.gradient_line(gradient, box, size)[5]
             gradient.scale = min(max(reach * (2.0 if radial else 1.0) / base * 100.0, 1.0), 1000.0)
-        finally:
-            props.muted = False
         if gradient.kind == "RADIAL" and key == "hstart":
             radius = base * gradient.scale / 200
             centre = (anchor[0] - cos * radius, anchor[1] - sin * radius)
@@ -4503,11 +4453,8 @@ def _move_handle(context, settings, key, x, y, snap):
             centre = (anchor[0] + sign * cos * reach / 2, anchor[1] + sign * sin * reach / 2)
     if centre:
         left, bottom, right, top = box
-        props.muted = True
-        try:
+        with props.mute_updates():
             gradient.offset = (centre[0] / size[0] - (left + right) / 2, centre[1] / size[1] - (bottom + top) / 2)
-        finally:
-            props.muted = False
     if ui.edit==("bg",):_redraw()
     elif not drag_preview.move(context.scene, ui, gradient):
         grade.request_handle(context.scene, ui.edit)
@@ -4975,22 +4922,22 @@ def _take_pick(context, x, y):
 
 
 def _reset(scene, owner, names):
-    props.muted = True
-    try:
+    with props.mute_updates():
         for name in names:
             prop=owner.bl_rna.properties[name]
             setattr(owner,name,tuple(prop.default_array) if getattr(prop,"is_array",False) else prop.default)
-    finally:
-        props.muted = False
     grade.request(scene)
     _undo_step()
 
 
+def _clear_background_cache():
+    for key in ("bg_plan", "bg_front", "bg_buffer", "bg_stamp"):
+        _gpu.pop(key, None)
+
+
 def _factory_reset(scene):
     st=scene.crypto_color
-    muted=props.muted
-    props.muted=True
-    try:
+    with props.mute_updates():
         # Only reset edits. Never change which pass, layer or mask generation
         # the editor is attached to, or discard a missing object's saved edits.
         st.layers.clear()
@@ -5007,8 +4954,6 @@ def _factory_reset(scene):
                 if prop.identifier not in sampled:item.property_unset(prop.identifier)
             item.color=item.source
         scene.property_unset("ccb_preview")
-    finally:
-        props.muted=muted
     for v in _views.values():
         v.preset_base=v.sheet=None
         _clear_compare(v)
@@ -5023,14 +4968,61 @@ def _factory_reset(scene):
         v.side_scroll=0
         v.channel="RGB"
         v.unmatched=set()
-    for key in ("bg_stamp","bg_front","bg_buffer","bg_plan","wipe_texture","wipe_version"):_gpu.pop(key,None)
+    _clear_background_cache()
+    _gpu.pop("wipe_texture", None)
+    _gpu.pop("wipe_version", None)
     grade.set_curve(scene,"")
     _redraw()
 
+def _reset_section(context, section, item):
+    scene = context.scene
+    settings = scene.crypto_color
+    place = ("mask", settings.index) if section=="mask_tune" else ("picture",)
+    if section=="gradients":
+        return _act(context,("clearstack","picture"))
+    if section=="background":
+        scene.property_unset("ccb_preview")
+        if ui.edit==("bg",):ui.edit=None
+        _clear_background_cache()
+        _undo_step()
+        _redraw()
+        return
+    if section=="mask_selection":
+        if item is not None:
+            _close_selection_wheel()
+            item.selections.clear()
+            item.selection_index=0
+            _commit_selection(scene)
+        return
+    if section=="mask_levels":
+        if item is not None:
+            grade.set_curve(scene,"",refresh=False,index=settings.index)
+            _reset(scene,item,[spec[0] for spec in LEVEL_SLIDERS])
+        return
+    if section=="levels":grade.set_curve(scene,"")
+    if section in ("effects","settings"):
+        if section=="settings":
+            ui.clip=False
+            ui.clip_codes=None
+            _set_scale(context,DEFAULT_SCALE)
+            if not _compare_magnet(context):_set_compare_magnet(context,True)
+            if not _changed(settings,CONFIG_FIELDS):return
+            _clear_compare(ui)
+        for name in FX_FIELDS if section=="effects" else CONFIG_FIELDS:
+            settings.property_unset(name)
+        grade.request(scene)
+        _undo_step()
+        return
+    group=_marked(settings) if place[0]=="mask" else ()
+    if group:
+        if _batch_adjust(settings,((obj,k,obj.bl_rna.properties[k].default) for obj in group
+                                    for k,*_ in SECTION_SLIDERS[section])):_undo_step()
+    else:_reset(scene,_owner(settings,place),[spec[0] for spec in SECTION_SLIDERS[section]])
+
+
 def _reset_mask(scene, item):
     """Back to how the render came: its colour and nothing on it. The list stays."""
-    props.muted = True
-    try:
+    with props.mute_updates():
         item.color = item.source
         item.recipe = ""
         item.fill_type = "SOLID"
@@ -5055,8 +5047,6 @@ def _reset_mask(scene, item):
         item.stack_opacity=100
         ui.edit = None
         item.grad1.enabled = item.grad2.enabled = False
-    finally:
-        props.muted = False
     _reset(scene, item, ("fill", "keep_light", "exposure", "highlights", "shadows", "hue", "saturation", "temperature","contrast","tint"))
 
 
@@ -6134,10 +6124,33 @@ def _wheel_channel(settings,state,i,value):
         _wheel_write(settings,state,rgb,(h,*colorsys.rgb_to_hsv(*rgb)[1:]))
 
 
-def _wheel_add(settings,state):
-    if state["target"] is None and _edit_palette(settings,"add",rgb=state["rgb"],alpha=state["alpha"]):
-        _undo_step()
-        _redraw()
+def _wheel_action(scene, key):
+    settings = scene.crypto_color
+    kind = key[0]
+    state=ui.sheet[3]
+    if kind=="wheel_add":
+        if state["target"] is None and _edit_palette(settings,"add",rgb=state["rgb"],alpha=state["alpha"]):
+            _undo_step()
+            _redraw()
+    elif kind=="wheel_fold":
+        state["folded"]=not state.get("folded",False)
+        state["options"]=False
+    elif kind=="wheel_mode":
+        state["options"]=not state["options"]
+    elif kind=="wheel_type":
+        ui.color_mode=state["mode"]=key[1]
+        state["options"]=False
+    elif kind=="wheel_pick":
+        if ui.pick is not None:_stop_pick()
+        else:_activate_pick(scene,("colorwheel",))
+    elif kind=="wheel_hex":
+        _entry(_hex(state["rgb"]),"wheel",(state,None),key)
+    elif kind=="wheel_channel":
+        i=key[1]
+        mode=state["mode"]
+        limit=_wheel_limit(mode,i)
+        value=state["alpha"] if i==3 else _wheel_channels(state)[i]*limit
+        _entry(str(round(value,2)),"wheel",(state,i),key)
 
 
 def _wheel_move(settings,key,x,y):
@@ -6278,7 +6291,7 @@ def _field_default(kind,target):
     spec=owner.bl_rna.properties[prop]
     if kind=="hex":return _hex(spec.default_array)
     value=spec.default
-    if kind=="level":return "%.2f"%value if prop=="level_middle" else str(round(value*2.55))
+    if kind=="level":return _level_text(prop, value)
     if kind=="number":return "%.*f"%(_digits(fmt[0]),_display(prop,value))
     return str(value)
 
@@ -6445,9 +6458,7 @@ def _entry_step_spec(e,view):
 
 
 def _entry_step_text(text,prop,limits,direction,fine,coarse):
-    try:value=float(text.strip().rstrip("%°").replace(",",".").replace("−","-"))
-    except ValueError:raise ValueError("Enter a number")
-    if not math.isfinite(value):raise ValueError("Enter a finite number")
+    value = _entry_number(text.strip().rstrip("%°"))
     if prop=="min_pixels" and not value.is_integer():raise ValueError("Enter a positive integer")
     value=_nudge_value(prop,value,limits,direction,fine,coarse)
     value=min(limits[1],max(limits[0],value))
@@ -6610,8 +6621,7 @@ class CCB_OT_edit_field(bpy.types.Operator):
                     state,i=e["target"]
                     if not _wheel_active(v) or v.sheet[3] is not state:raise ValueError("Picker closed")
                     if i is None:
-                        if not re.fullmatch(r"#?[0-9a-fA-F]{6}",value):raise ValueError("Enter six HEX digits")
-                        _wheel_write(context.scene.crypto_color,state,hexc(value.lstrip("#"))[:3])
+                        _wheel_write(context.scene.crypto_color,state,_entry_hex(value))
                     else:
                         mode=state["mode"]
                         limit=_wheel_limit(mode,i)
@@ -6636,9 +6646,7 @@ class CCB_OT_edit_field(bpy.types.Operator):
                     owner=_owner(context.scene.crypto_color,path)
                     if owner is None:raise ValueError("Layer unavailable")
                     if e["kind"]=="hex":
-                        if not re.fullmatch(r"#?[0-9a-fA-F]{6}",value):
-                            raise ValueError("Enter six HEX digits")
-                        value=hexc(value.lstrip("#"))[:3]
+                        value=_entry_hex(value)
                     if e["kind"]=="pixels":
                         if not value.isdecimal() or not 1<=int(value)<=2147483647:raise ValueError("Enter a positive integer")
                         value=int(value)
@@ -6647,9 +6655,7 @@ class CCB_OT_edit_field(bpy.types.Operator):
                         if not math.isfinite(value):raise ValueError("Enter a finite number")
                         if prop!="level_middle":value=value*100/255.
                     if e["kind"]=="number":
-                        try:value=float(value.rstrip("%°").replace(",",".").replace("−","-"))
-                        except ValueError:raise ValueError("Enter a number")
-                        if not math.isfinite(value):raise ValueError("Enter a finite number")
+                        value = _entry_number(value.rstrip("%°"))
                         _set_slider(context.scene.crypto_color,("slider",)+path+(prop,),_snap(value,fmt[0]))
                     else:setattr(owner,prop,value)
                     _undo_step()
@@ -7846,24 +7852,11 @@ def _undo_step():
     _later(lambda: bpy.ops.ed.undo_push(message="CryptoFiner"))
 
 
-FEEDBACK={
-"A01":("Compare enabled","Drag the divider to compare."),
-"A03":("Image copied to clipboard",""),
-"A04":("Could not copy image","Check clipboard access and retry."),
-"A05":("Image saved",""),
-"A06":("Could not save image","Choose a writable folder and retry."),
-"A07":("Sent to Photoshop",""),
-"A08":("Photoshop unavailable","Open Photoshop and try again."),
-"G09":("Preset applied",""),"G10":("Preset modified","Use Save As to keep a copy."),
-"G13":("Global and object effects reset",""),"G15":("Preset saved",""),
-"O07":("Adjustments applied",""),"O08":("Auto Match","All objects matched."),
-"O09":("Auto Match","Some objects matched."),"O10":("Auto Match","No matching objects."),
-"L04":("Effects cleared",""),"L15":("Object reset","")}
-
-
 def _feedback(code,message=None,detail=None):
-    text,hint=FEEDBACK[code]
-    _say(message or text,hint if detail is None else detail,code in {"A04","A06","A08"},code)
+    title, _, icon, _ = notices.EVENTS[code]
+    if code == "O09" and detail is None:
+        detail = "Some objects matched."
+    _say(message or title, detail or "", icon == "error", code)
 
 def _say(text,detail="",error=False,code=""):
     v=ui
@@ -8060,6 +8053,43 @@ def _notice_action(context,key):
             _redraw()
 
 
+def _layer_action(scene, key):
+    settings = scene.crypto_color
+    base=key[2:]
+    owner=_owner(settings,base)
+    i=min(max(owner.layer_index,0),len(owner.layers)-1)
+    if i<0:return
+    action=key[1]
+    if action=="rename":
+        ui.target=(base+("layer:%d"%i,),"label")
+        _entry(owner.layers[i].label or owner.layers[i].paint.title(),"name",ui.target,("selectlayer",)+ui.target[0])
+        return
+    with props.mute_updates():
+        if action=="delete":
+            previous=drag_preview.before_delete(scene,owner,i)
+            layer=owner.layers[i]
+            removed=(base[1] if base[0]=="mask" else -1,i,layer.paint,layer.image.name if layer.image else "")
+            owner.layers.remove(i)
+            drag_preview.after_delete(scene,owner,previous)
+            i=max(0,i-1)
+        elif action=="copy":
+            data=ops.gradient_values(owner.layers[i])
+            data["label"]=(data["label"] or data["paint"].title())+" copy"
+            ops._set_gradient(owner.layers.add(),data)
+            i+=1
+            owner.layers.move(len(owner.layers)-1,i)
+        else:
+            dest=max(0,min(i+(1 if action=="up" else -1),len(owner.layers)-1))
+            owner.layers.move(i,dest)
+            i=dest
+        owner.layer_index=i
+    if action=="delete":_close_inspector()
+    else:_inspect(settings,base+("layer:%d"%i,))
+    ui.stop="color_a"
+    grade.request(scene,("delete",removed) if action=="delete" else None)
+    _undo_step()
+
+
 def _act(context, key):
     """A click finished on `key`."""
     scene = context.scene
@@ -8118,10 +8148,7 @@ def _act(context, key):
     if kind=="bg_enable":
         scene.ccb_preview.enabled=not scene.ccb_preview.enabled
         if not scene.ccb_preview.enabled:
-            _gpu.pop("bg_plan",None)
-            _gpu.pop("bg_front",None)
-            _gpu.pop("bg_buffer",None)
-            _gpu.pop("bg_stamp",None)
+            _clear_background_cache()
         _redraw()
         return
     if kind=="bg_type":
@@ -8133,7 +8160,7 @@ def _act(context, key):
     if kind=="level":
         path=key[1:-1] or ("picture",)
         val=getattr(_owner(settings,path),key[-1])
-        _entry("%.2f"%val if key[-1]=="level_middle" else str(round(val*2.55)),"level",(path,key[-1]),key)
+        _entry(_level_text(key[-1], val),"level",(path,key[-1]),key)
         return
     if kind=="area_px":
         _entry(str(settings.min_pixels),"pixels",(("picture",),"min_pixels"),key)
@@ -8169,9 +8196,7 @@ def _act(context, key):
         index=key[2] if key[1]=="mask" else -1
         removed=tuple((index,i,g.paint,g.image.name if g.image else "")
                       for i,g in reversed(list(enumerate(owner.layers))))
-        muted=props.muted
-        props.muted=True
-        try:
+        with props.mute_updates():
             owner.layers.clear()
             owner.layer_index=0
             owner.stack_mode="PASS"
@@ -8180,7 +8205,6 @@ def _act(context, key):
             if key[1]=="mask":
                 owner.fill=0
                 owner.recipe=""
-        finally:props.muted=muted
         grade.request(scene,("delete",*removed) if removed else None)
         _undo_step()
         return
@@ -8188,29 +8212,7 @@ def _act(context, key):
         ui.side_folded=not getattr(ui,"side_folded",False)
         return
     if kind.startswith("wheel_") and _wheel_active(ui):
-        state=ui.sheet[3]
-        if kind=="wheel_add":
-            _wheel_add(settings,state)
-        elif kind=="wheel_fold":
-            state["folded"]=not state.get("folded",False)
-            state["options"]=False
-        elif kind=="wheel_mode":
-            state["options"]=not state["options"]
-        elif kind=="wheel_type":
-            ui.color_mode=state["mode"]=key[1]
-            state["options"]=False
-        elif kind=="wheel_pick":
-            if ui.pick is not None:_stop_pick()
-            else:_activate_pick(scene,("colorwheel",))
-        elif kind=="wheel_hex":
-            _entry(_hex(state["rgb"]),"wheel",(state,None),key)
-        elif kind=="wheel_channel":
-            i=key[1]
-            mode=state["mode"]
-            limit=_wheel_limit(mode,i)
-            value=state["alpha"] if i==3 else _wheel_channels(state)[i]*limit
-            _entry(str(round(value,2)),"wheel",(state,i),key)
-        return
+        return _wheel_action(scene, key)
     if kind=="dismiss":
         _retire_sheet()
         return
@@ -8280,9 +8282,8 @@ def _act(context, key):
     elif kind=="reset_image":
         g=_owner(settings,key[1:])
         if g:
-            props.muted=True
-            try:g.image_x,g.image_y,g.image_scale,g.image_rotation=0.,0.,100.,0.
-            finally:props.muted=False
+            with props.mute_updates():
+                g.image_x,g.image_y,g.image_scale,g.image_rotation=0.,0.,100.,0.
             grade.request(scene)
             _undo_step()
     elif kind in {"choice","inspector_choice"}:
@@ -8319,42 +8320,7 @@ def _act(context, key):
             _inspect(settings,key[1:])
             ui.stop="color_a"
     elif kind=="layerop":
-        base=key[2:]
-        owner=_owner(settings,base)
-        i=min(max(owner.layer_index,0),len(owner.layers)-1)
-        if i<0:return
-        action=key[1]
-        if action=="rename":
-            ui.target=(base+("layer:%d"%i,),"label")
-            _entry(owner.layers[i].label or owner.layers[i].paint.title(),"name",ui.target,("selectlayer",)+ui.target[0])
-            return
-        props.muted=True
-        try:
-            if action=="delete":
-                previous=drag_preview.before_delete(scene,owner,i)
-                layer=owner.layers[i]
-                removed=(base[1] if base[0]=="mask" else -1,i,layer.paint,layer.image.name if layer.image else "")
-                owner.layers.remove(i)
-                drag_preview.after_delete(scene,owner,previous)
-                i=max(0,i-1)
-            elif action=="copy":
-                data=ops.gradient_values(owner.layers[i])
-                data["label"]=(data["label"] or data["paint"].title())+" copy"
-                ops._set_gradient(owner.layers.add(),data)
-                i+=1
-                owner.layers.move(len(owner.layers)-1,i)
-            else:
-                dest=max(0,min(i+(1 if action=="up" else -1),len(owner.layers)-1))
-                owner.layers.move(i,dest)
-                i=dest
-            owner.layer_index=i
-        finally:
-            props.muted=False
-        if action=="delete":_close_inspector()
-        else:_inspect(settings,base+("layer:%d"%i,))
-        ui.stop="color_a"
-        grade.request(scene,("delete",removed) if action=="delete" else None)
-        _undo_step()
+        _layer_action(scene, key)
     elif kind == "fold":
         ui.folded = not ui.folded
         ui.anim.track("main_fold",float(ui.folded),motion.INSPECTOR_OPEN)
@@ -8372,48 +8338,7 @@ def _act(context, key):
         _set_section_open(key[1],not ui.open.get(key[1],False))
         if context.area:context.area.tag_redraw()
     elif kind == "reset":
-        place = ("mask", settings.index) if key[1]=="mask_tune" else ("picture",)
-        section=key[1]
-        if section=="gradients":
-            return _act(context,("clearstack","picture"))
-        if section=="background":
-            scene.property_unset("ccb_preview")
-            if ui.edit==("bg",):ui.edit=None
-            for name in ("bg_buffer","bg_stamp","bg_front","bg_plan"):_gpu.pop(name,None)
-            _undo_step()
-            _redraw()
-            return
-        if section=="mask_selection":
-            if item is not None:
-                _close_selection_wheel()
-                item.selections.clear()
-                item.selection_index=0
-                _commit_selection(scene)
-            return
-        if section=="mask_levels":
-            if item is not None:
-                grade.set_curve(scene,"",refresh=False,index=settings.index)
-                _reset(scene,item,[spec[0] for spec in LEVEL_SLIDERS])
-            return
-        if section=="levels":grade.set_curve(scene,"")
-        if section in ("effects","settings"):
-            if section=="settings":
-                ui.clip=False
-                ui.clip_codes=None
-                _set_scale(context,DEFAULT_SCALE)
-                if not _compare_magnet(context):_set_compare_magnet(context,True)
-                if not _changed(settings,CONFIG_FIELDS):return
-            if section=="settings":_clear_compare(ui)
-            for name in FX_FIELDS if section=="effects" else CONFIG_FIELDS:
-                settings.property_unset(name)
-            grade.request(scene)
-            _undo_step()
-            return
-        group=_marked(settings) if place[0]=="mask" else ()
-        if group:
-            if _batch_adjust(settings,((obj,k,obj.bl_rna.properties[k].default) for obj in group
-                                        for k,*_ in SECTION_SLIDERS[section])):_undo_step()
-        else:_reset(scene,_owner(settings,place),[spec[0] for spec in SECTION_SLIDERS[section]])
+        return _reset_section(context, key[1], item)
     elif kind == "clip":
         _toggle_clip(scene)
     elif kind == "glare":
@@ -8421,10 +8346,8 @@ def _act(context, key):
         # A cold switch must never allocate a new full-resolution replay here.
         drag_preview.begin(context,ui,None,("picture",),adjustment="glare",ready_only=True)
         if ui.drag_preview:
-            muted=props.muted
-            props.muted=True
-            try:settings.glare = not settings.glare
-            finally:props.muted=muted
+            with props.mute_updates():
+                settings.glare = not settings.glare
             if drag_preview.adjust(scene,ui):
                 drag_preview.finish(scene,ui)
             else:
@@ -8575,16 +8498,13 @@ def _stored(prop,value):
 def _batch_adjust(settings,changes):
     # Apply one RNA transaction per pointer event. Let the compositor coalesce
     # consecutive updates rather than scheduling a render per object.
-    muted=props.muted
-    props.muted=True
     changed=False
-    try:
+    with props.mute_updates():
         for obj,prop,value in changes:
             if abs(getattr(obj,prop)-value)>1.e-7:
                 setattr(obj,prop,value)
                 changed=True
-    finally:props.muted=muted
-    if changed and not muted and not drag_preview.adjust(settings.id_data,ui):grade.request(settings.id_data)
+    if changed and not props.muted and not drag_preview.adjust(settings.id_data,ui):grade.request(settings.id_data)
     return changed
 
 
@@ -9762,8 +9682,7 @@ class CCB_OT_choose(bpy.types.Operator):
             base=ui.layer_base
             owner=_owner(settings,base)
             if owner is None:return {"CANCELLED"}
-            props.muted=True
-            try:
+            with props.mute_updates():
                 g=owner.layers.add()
                 g.paint=self.value
                 g.enabled=True
@@ -9771,8 +9690,6 @@ class CCB_OT_choose(bpy.types.Operator):
                 g.mode="NORMAL"
                 owner.layer_index=len(owner.layers)-1
                 path=base+("layer:%d"%owner.layer_index,)
-            finally:
-                props.muted=False
             _inspect(settings,path)
             if base[0]=="mask":ui.scroll=0
         else:
@@ -9784,12 +9701,8 @@ class CCB_OT_choose(bpy.types.Operator):
                 return {"CANCELLED"}
             if prop == "paint" and path[0] != "bg":
                 # The request below synchronizes this change after _inspect.
-                was_muted = props.muted
-                props.muted = True
-                try:
+                with props.mute_updates():
                     owner.paint = self.value
-                finally:
-                    props.muted = was_muted
             else:
                 setattr(owner,prop,self.value)
             if prop=="fill_type":
@@ -9947,10 +9860,7 @@ def _on_load(*_):
     ui.anim.reset()
     ui.row_springs={}
     ui.button_keys=set()
-    _gpu.pop("bg_plan",None)
-    _gpu.pop("bg_front",None)
-    _gpu.pop("bg_buffer",None)
-    _gpu.pop("bg_stamp",None)
+    _clear_background_cache()
     ui.uv_frame=None
     ui.tab = "picture"
     ui.drag_preview = None

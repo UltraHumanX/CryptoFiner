@@ -28,7 +28,7 @@ def exercise():
     assert f.scene.name in detail,detail
     assert f.hit(("render_now",)) and len(p.ui.notice_boxes)==2
     f.result["camera"]=[title,detail]
-    cases=[*p.FEEDBACK.values(),(title,detail),("Cryptomatte missing","Press F12 to refresh Material masks."),
+    cases=[*(event[:2] for event in p.notices.EVENTS.values()),(title,detail),("Cryptomatte missing","Press F12 to refresh Material masks."),
            ("Missing render passes","Object · Material · Asset · UV"),("Update available","CryptoFiner 0.8.0"),
            ("UV enabled","Press F12 to render again."),("Preview still updating","Try again shortly."),
            ("Render changed","Try again."),("Press F12 to refresh the masks.",""),

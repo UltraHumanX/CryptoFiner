@@ -227,8 +227,7 @@ def match_rules(settings, items=None):
     rule_range = crypto.lightness_range(
         [tuple(r.source) for r in settings.rules if not crypto.is_colour(r.source, render=False)])
     changed = 0
-    props.muted = True
-    try:
+    with props.mute_updates():
         for it in items:
             rule = pick_rule(settings, it, render_range, rule_range)
             if not rule:last_unmatched.add(it.name)
@@ -247,8 +246,6 @@ def match_rules(settings, items=None):
                 else:
                     it.fill = 100.0
                 changed += 1
-    finally:
-        props.muted = False
     grade.sync(settings.id_data)
     return changed
 
@@ -404,7 +401,7 @@ def _pass_requirements(context, uv=False, *, missing_only=False):
     check_uv = not missing_only or not getattr(layer, "use_pass_uv", False)
     if uv or (check_uv and _needs_uv(settings)):
         required.append("UV")
-    if scene.render.engine == "CYCLES" and getattr(settings, "light_pass", False):
+    if _wants_lighting(scene):
         required.extend(_LIGHT_FLAGS)
         if getattr(settings, "light_transmission", False):
             required.extend(_TRANSMISSION_FLAGS)
@@ -472,6 +469,17 @@ def pass_status(context):
     return "READY", "Required passes available"
 
 
+def _enable_flags(layer, properties):
+    changed = False
+    for prop in properties:
+        if not getattr(layer, prop):
+            setattr(layer, prop, True)
+            changed = True
+    if changed:
+        layer.update_render_passes()
+    return changed
+
+
 def enable_required(context, all_types=False, *, uv=False):
     required, problem = _pass_requirements(context, uv)
     if problem or rendering():
@@ -483,14 +491,7 @@ def enable_required(context, all_types=False, *, uv=False):
     if legacy:
         # Explicit legacy opt-in only. Keep the RNA toggle's restoration state.
         layer.ccb_all_passes = True
-    changed = False
-    for kind in required:
-        prop = _PASS_FLAGS[kind]
-        if not getattr(layer, prop):
-            setattr(layer, prop, True)
-            changed = True
-    if changed:
-        layer.update_render_passes()
+    changed = _enable_flags(layer, (_PASS_FLAGS[kind] for kind in required))
     if (changed or legacy) and pass_status(context)[0]!="READY":
         context.scene.crypto_color.status = NO_RENDER
     return True
@@ -536,11 +537,6 @@ def _exr_ok(fmt):
     return ok
 
 
-def _file_output_nodes(scene):
-    return [n for tree in grade.compositor_trees(scene) for n in tree.nodes
-            if n.bl_idname == "CompositorNodeOutputFile"]
-
-
 def scene_checks(context):
     """[(label, ok)] for everything the ACES 2.0 setup would change."""
     scene = context.scene
@@ -551,7 +547,7 @@ def scene_checks(context):
         checks.append(("ACEScg Working Space", bpy.data.colorspace.working_space == ACESCG))
     checks.append(("ACES 2.0 without a look", v.view_transform == ACES2_VIEW and v.look == "None"))
     checks.append(("Multilayer EXR, 32-bit ZIP, ACEScg", _exr_ok(scene.render.image_settings)))
-    nodes = _file_output_nodes(scene)
+    nodes = grade.file_output_nodes(scene)
     if nodes:
         checks.append(("Apply to File Output nodes (%d)" % len(nodes), all(_exr_ok(n.format) for n in nodes)))
     checks.append(("Cryptomatte Pass", bool(getattr(context.view_layer, PASS_PROPS[settings.layer]))))
@@ -578,7 +574,7 @@ class CCB_OT_setup_aces(bpy.types.Operator):
     def draw(self, context):
         # Same order as scene_checks: each toggle next to what it would fix.
         names = (["working_space"] if hasattr(bpy.data, "colorspace") else []) + ["view", "output"]
-        names += (["file_nodes"] if _file_output_nodes(context.scene) else []) + ["crypto"]
+        names += (["file_nodes"] if grade.file_output_nodes(context.scene) else []) + ["crypto"]
         col = self.layout.column()
         for name, (label, ok) in zip(names, scene_checks(context)):
             row = col.row()
@@ -603,7 +599,7 @@ class CCB_OT_setup_aces(bpy.types.Operator):
             _set_exr_format(scene.render.image_settings)
             done.append("EXR")
         if self.file_nodes:
-            for node in _file_output_nodes(scene):
+            for node in grade.file_output_nodes(scene):
                 _set_exr_format(node.format)
                 node.save_as_render = False  # keep EXR data scene-linear
                 done.append(node.name)
@@ -693,8 +689,11 @@ def _graded_path(scene):
     folder = os.path.dirname(bpy.path.abspath(tokens.resolve(scene.render.filepath, scene)))
     if os.path.normpath(folder or ".").replace(os.sep, "/") in (".", "/tmp"):
         folder = out_dir(scene.crypto_color)
-    stem = os.path.splitext(bpy.path.basename(bpy.data.filepath))[0] or "render"
-    return os.path.join(folder, stem + time.strftime("_%H%M%S.png"))
+    return os.path.join(folder, _render_stem() + time.strftime("_%H%M%S.png"))
+
+
+def _render_stem():
+    return os.path.splitext(bpy.path.basename(bpy.data.filepath))[0] or "render"
 
 
 def _output_display(scene, image):
@@ -841,9 +840,7 @@ def migrate_fill(item):
     """Keep earlier material tints below display-space layers."""
     if item.fill_type!="GRADIENT" and item.fill<=0:
         return False
-    was_muted=props.muted
-    props.muted=True
-    try:
+    with props.mute_updates():
         g=item.layers.add()
         if item.fill_type=="GRADIENT":
             _set_gradient(g,gradient_values(item.ramp))
@@ -862,8 +859,6 @@ def migrate_fill(item):
         item.fill_type="SOLID"
         item.fill=0
         return True
-    finally:
-        props.muted=was_muted
 
 
 def _typical_colors(mask, combined, display):
@@ -1031,13 +1026,7 @@ def configure_lighting(context):
         flags = {**flags, **_TRANSMISSION_FLAGS}
     if not all(hasattr(layer, prop) for prop in flags.values()):
         return False
-    changed = False
-    for prop in flags.values():
-        if not getattr(layer, prop):
-            setattr(layer, prop, True)
-            changed = True
-    if changed:
-        layer.update_render_passes()
+    _enable_flags(layer, flags.values())
     # A toggle changes the next render's flags, never the existing EXR.
     # Reinstate only data still matching this mask generation and source.
     lighting = _matching_lighting(context.scene, _retained_lighting)
@@ -1318,8 +1307,7 @@ def _apply_masks(scene, folder, masks, measured, jobs, owners=None, combined=Non
     selected = settings.items[settings.index].name if settings.index < len(settings.items) else ""
     glowing = glowing_names(settings.layer)
     materials = material_colors(settings.layer)
-    props.muted = True
-    try:
+    with props.mute_updates():
         settings.items.clear()
         for i, (m, found) in enumerate(zip(masks, measured)):
             it = settings.items.add()
@@ -1343,8 +1331,6 @@ def _apply_masks(scene, folder, masks, measured, jobs, owners=None, combined=Non
             gone = settings.stash.add()
             gone.name = name
             _set_mask_values(gone, old[name])
-    finally:
-        props.muted = False
     # Only the private temporary output can be shared by unrelated unsaved scenes.
     project = bpy.data.filepath
     _temporary_render.clear()
@@ -1410,6 +1396,16 @@ def _beauty_name(settings):
     return "Render (ACEScct)" if settings.color_mode == "ACES" else "Render"
 
 
+def _prepare_masks(operator, settings, *, reread=True):
+    if reread or not settings.items:
+        if _call(bpy.ops.crypto_color.read_masks, operator) != {"FINISHED"}:
+            return False
+    if not settings.items:
+        operator.report({"WARNING"}, "No Cryptomatte masks found")
+        return False
+    return True
+
+
 class CCB_OT_send(bpy.types.Operator):
     bl_idname = "crypto_color.send_photoshop"
     bl_label = "Send to Photoshop"
@@ -1419,15 +1415,10 @@ class CCB_OT_send(bpy.types.Operator):
 
     def execute(self, context):
         settings = context.scene.crypto_color
-        if self.reread or not settings.items:
-            if _call(bpy.ops.crypto_color.read_masks, self) != {"FINISHED"}:
-                return {"CANCELLED"}
-        if not settings.items:
-            self.report({"WARNING"}, "No Cryptomatte masks found")
+        if not _prepare_masks(self, settings, reread=self.reread):
             return {"CANCELLED"}
         folder = out_dir(settings)
-        stem = os.path.splitext(bpy.path.basename(bpy.data.filepath))[0] or "render"
-        psd = os.path.join(folder, stem + "_color.psd")
+        psd = os.path.join(folder, _render_stem() + "_color.psd")
         if context.scene.session_uid in _psd_builds:
             self.report({"WARNING"}, "Wait for Photoshop to finish saving")
             return {"CANCELLED"}
@@ -1468,6 +1459,20 @@ class CCB_OT_send(bpy.types.Operator):
         return {"FINISHED"}
 
 
+def _launch_script(operator, context, jsx, action, success=None):
+    """Keep operator reports separate from timer errors and PSD build receipts."""
+    try:
+        run_in_photoshop(context, jsx, action)
+    except Exception as exc:
+        if operator is None:
+            raise
+        operator.report({"ERROR"}, "Failed to start Photoshop: %s" % exc)
+        return {"CANCELLED"}
+    if success:
+        operator.report({"INFO"}, success)
+    return {"FINISHED"}
+
+
 class CCB_OT_append(bpy.types.Operator):
     bl_idname = "crypto_color.append_photoshop"
     bl_label = "Update PSD"
@@ -1493,13 +1498,8 @@ class CCB_OT_append(bpy.types.Operator):
         }
         jsx = os.path.join(folder, "append.jsx")
         photoshop.append_script(jsx, data)
-        try:
-            run_in_photoshop(context, jsx, "new render")
-        except Exception as e:  # noqa: BLE001
-            self.report({"ERROR"}, "Failed to start Photoshop: %s" % e)
-            return {"CANCELLED"}
-        self.report({"INFO"}, "Sent the render and new masks to Photoshop")
-        return {"FINISHED"}
+        return _launch_script(self, context, jsx, "new render",
+                              "Sent the render and new masks to Photoshop")
 
 
 def _png_size(path):
@@ -1514,18 +1514,14 @@ class CCB_OT_masks(bpy.types.Operator):
 
     def execute(self, context):
         settings = context.scene.crypto_color
-        if _call(bpy.ops.crypto_color.read_masks, self) != {"FINISHED"}:
-            return {"CANCELLED"}
-        if not settings.items:
-            self.report({"WARNING"}, "No Cryptomatte masks found")
+        if not _prepare_masks(self, settings):
             return {"CANCELLED"}
         folder = out_dir(settings)
         beauty = os.path.join(folder, "beauty.png")
         width, height = _png_size(beauty)
-        stem = os.path.splitext(bpy.path.basename(bpy.data.filepath))[0] or "render"
         data = {
             "beauty": beauty.replace("\\", "/"),
-            "title": stem + " masks",
+            "title": _render_stem() + " masks",
             "width": width,
             "height": height,
             "psd": settings.psd_path.replace("\\", "/"),
@@ -1535,13 +1531,8 @@ class CCB_OT_masks(bpy.types.Operator):
         }
         jsx = os.path.join(folder, "masks.jsx")
         photoshop.masks_script(jsx, data)
-        try:
-            run_in_photoshop(context, jsx, "masks")
-        except Exception as e:  # noqa: BLE001
-            self.report({"ERROR"}, "Failed to start Photoshop: %s" % e)
-            return {"CANCELLED"}
-        self.report({"INFO"}, "Sent %d masks to Photoshop" % len(settings.items))
-        return {"FINISHED"}
+        return _launch_script(self, context, jsx, "masks",
+                              "Sent %d masks to Photoshop" % len(settings.items))
 
 
 class CCB_OT_send_graded(bpy.types.Operator):
@@ -1564,7 +1555,7 @@ class CCB_OT_send_graded(bpy.types.Operator):
             self.report({"ERROR"}, "Render first (F12)")
             return {"CANCELLED"}
         width, height = _png_size(picture)
-        stem = os.path.splitext(bpy.path.basename(bpy.data.filepath))[0] or "render"
+        stem = _render_stem()
         data = {
             "beauty": picture.replace("\\", "/"),
             "title": stem + " graded",
@@ -1579,13 +1570,20 @@ class CCB_OT_send_graded(bpy.types.Operator):
         }
         jsx = os.path.join(folder, "graded.jsx")
         photoshop.masks_script(jsx, data)
-        try:
-            run_in_photoshop(context, jsx, "graded image")
-        except Exception as e:  # noqa: BLE001
-            self.report({"ERROR"}, "Failed to start Photoshop: %s" % e)
-            return {"CANCELLED"}
-        self.report({"INFO"}, "Sent to Photoshop")
-        return {"FINISHED"}
+        return _launch_script(self, context, jsx, "graded image", "Sent to Photoshop")
+
+
+def update_photoshop(scene, context, operator=None):
+    """The timer supplies its own scene. Context is only for launch preferences."""
+    settings = scene.crypto_color
+    data = {"psd": settings.psd_path.replace("\\", "/"), "group": GROUP_NAME,
+            "items": script_items(settings)}
+    # Photoshop opens the script asynchronously. Two live scenes may share
+    # an output folder, including its Windows .vbs launcher.
+    name = "update.jsx" if operator is not None else f"live-{scene.session_uid}.jsx"
+    jsx = os.path.join(out_dir(settings), name)
+    photoshop.update_script(jsx, data)
+    return _launch_script(operator, context, jsx, "color update")
 
 
 class CCB_OT_update(bpy.types.Operator):
@@ -1598,16 +1596,7 @@ class CCB_OT_update(bpy.types.Operator):
         if not settings.psd_path:
             self.report({"WARNING"}, "Send the render to Photoshop first")
             return {"CANCELLED"}
-        data = {"psd": settings.psd_path.replace("\\", "/"), "group": GROUP_NAME,
-                "items": script_items(settings)}
-        jsx = os.path.join(out_dir(settings), "update.jsx")
-        photoshop.update_script(jsx, data)
-        try:
-            run_in_photoshop(context, jsx, "color update")
-        except Exception as e:  # noqa: BLE001
-            self.report({"ERROR"}, "Failed to start Photoshop: %s" % e)
-            return {"CANCELLED"}
-        return {"FINISHED"}
+        return update_photoshop(context.scene, context, self)
 
 
 class CCB_OT_ps_tag(bpy.types.Operator):
@@ -1618,12 +1607,7 @@ class CCB_OT_ps_tag(bpy.types.Operator):
     def execute(self, context):
         jsx = os.path.join(out_dir(context.scene.crypto_color), "tag.jsx")
         photoshop.tag_script(jsx, {"profile": colorspace.ICC_FOR_DISPLAY["sRGB"]})
-        try:
-            run_in_photoshop(context, jsx, "document profile")
-        except Exception as e:  # noqa: BLE001
-            self.report({"ERROR"}, "Failed to start Photoshop: %s" % e)
-            return {"CANCELLED"}
-        return {"FINISHED"}
+        return _launch_script(self, context, jsx, "document profile")
 
 
 class CCB_OT_ps_export(bpy.types.Operator):
@@ -1636,12 +1620,7 @@ class CCB_OT_ps_export(bpy.types.Operator):
         jsx = os.path.join(out_dir(settings), "export.jsx")
         photoshop.export_script(jsx, {"profile": colorspace.ICC_FOR_DISPLAY["sRGB"],
                                       "format": settings.export_format})
-        try:
-            run_in_photoshop(context, jsx, "sRGB export")
-        except Exception as e:  # noqa: BLE001
-            self.report({"ERROR"}, "Failed to start Photoshop: %s" % e)
-            return {"CANCELLED"}
-        return {"FINISHED"}
+        return _launch_script(self, context, jsx, "sRGB export")
 
 
 class CCB_OT_match(bpy.types.Operator):
@@ -1670,14 +1649,11 @@ class CCB_OT_reset(bpy.types.Operator):
 
     def execute(self, context):
         settings = context.scene.crypto_color
-        props.muted = True
-        try:
+        with props.mute_updates():
             for it in settings.items:
                 it.color = it.source
                 it.fill = 0.0
                 if it.layers and it.layers[0].tint_source:it.layers[0].enabled=False
-        finally:
-            props.muted = False
         grade.sync(context.scene)
         if settings.live:
             _call(bpy.ops.crypto_color.update_photoshop, self)
@@ -2125,16 +2101,13 @@ classes = (CCB_OT_enable_passes, CCB_OT_setup_aces,
 
 def _move_fades():
     "Legacy fade controls end opacity."
-    props.muted = True
-    try:
+    with props.mute_updates():
         for scene in bpy.data.scenes:
             settings = scene.crypto_color
             for owner in (settings, *settings.items, *settings.stash):
                 for gradient in (owner.grad1, owner.grad2):
                     if gradient.fade > 0.0:
                         gradient.alpha_b, gradient.fade = 100.0 - gradient.fade, 0.0
-    finally:
-        props.muted = False
 
 
 _pending_masks = []

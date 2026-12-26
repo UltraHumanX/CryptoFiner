@@ -114,6 +114,11 @@ def compositor_trees(scene):
     return [tree] if tree is not None else []
 
 
+def file_output_nodes(scene):
+    return [node for tree in compositor_trees(scene) for node in tree.nodes
+            if node.bl_idname == "CompositorNodeOutputFile"]
+
+
 def is_on(scene):
     return scene.crypto_color.grade_initialized
 

@@ -63,7 +63,7 @@ def panel_functions(source):
     _percent_label _number_hover _slider_grip _rail_grip _arrival _bubble
     _switch _switch_atom _control_label _scrub_cell _stop_percent _level_row _unit
     _slider _display _axis _digits _snap _nudge_value _key_limits _key_slider _background_controls _hex
-    _entry_step_text _entry_step_spec
+    _entry_number _entry_step_text _entry_step_spec _level_text
     _list_cell _option_cell _menu_frame _button _title _message_text
     _draw_sheet_content _menu_rows _choice_menu _add_menu _browser_menu _visible_rows _blend_key
     _notice_copy _notice_lines _notice_opacity _window_bounds _window_pose _tool_shell _tool_window _surface _notice_card _notice_actions _pipette _throw_velocity _throw_path _coast_offset _window_trail _tool_fold _body_visibility _capsule_rebound _fold_height _fold_geometry

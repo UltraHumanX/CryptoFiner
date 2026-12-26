@@ -1,5 +1,6 @@
 """Viewport UV projection and direct manipulation without Blender or a GPU."""
 import ast
+from contextlib import nullcontext
 import math
 from pathlib import Path
 from types import SimpleNamespace as NS
@@ -38,7 +39,7 @@ class UVEditor(unittest.TestCase):
                      uv_layer=42, press_version=5, box=None, side_box=None, advanced_box=None, sheet_box=None,
                      hits=[], size_hidden=False, sheet=None, line=None)
         self.screen = (-13., 27., 787., 507.)
-        env = dict(np=np, math=math, ops=self.ops, ui=self.ui, props=NS(muted=False),
+        env = dict(np=np, math=math, ops=self.ops, ui=self.ui, props=NS(muted=False, mute_updates=nullcontext),
                    drag_preview=NS(move=Mock(return_value=True)), HANDLES=("wipe",),
                    _set_fill_value=lambda settings, path, g, prop, value: setattr(g, prop, value),
                    _frame_on_screen=lambda ctx: self.screen, _line=lambda *args: None,

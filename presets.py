@@ -93,8 +93,8 @@ def _plain(values):
     for key, value in values.items():
         if isinstance(value, dict):
             out[key] = _plain(value)
-        elif key in ("stops","layers"):
-            out[key] = [_plain(stop) for stop in value]
+        elif key in ("stops", "layers", "selections"):
+            out[key] = [_plain(record) for record in value]
         elif isinstance(value, (str, bool, int, float)):
             out[key] = value
         else:
