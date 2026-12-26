@@ -1243,6 +1243,20 @@ def exercise():
     f.result.update(target=item.name, controls=keys, ready=True)
     bpy.ops.screen.screenshot(filepath=str(f.output.with_suffix(".open.png")))
     if not interactive:
+        before=ui.advanced_box
+        f.hit(("light_toggle", *target))
+        f.click(("advanced_fold",))
+        yield .65
+        assert ui.advanced_folded and ui.advanced_box[2]<before[2]
+        assert abs(ui.advanced_box[3]-p.design.HEADER_HEIGHT*ui.overlay_scale)<1
+        assert not any(key[0] in {"light_solo","light_color","light_list"} for key,*_ in ui.hits)
+        f.hit(("light_toggle", *target))
+        bpy.ops.screen.screenshot(filepath=str(f.output.with_suffix(".folded.png")))
+        f.click(("advanced_fold",))
+        yield .65
+        assert not ui.advanced_folded and np.allclose(before,ui.advanced_box,atol=.5)
+        check_pass_rows(target,profile.visible(item,False))
+        f.result["lighting_fold"]=True
         yield from pass_list_check(session, index)
         if profile.main != profile.available:
             f.click(("light_list", *target))
@@ -1367,7 +1381,7 @@ def exercise():
     tinted = viewer()
     assert np.array_equal(base[:, 3], tinted[:, 3])
     assert np.any(tinted != changed), "Tint failed"
-    # Reset in the picker affects one tint, unlike Reset Light in Advanced Edit.
+    # The picker resets one tint. Edit Lighting resets the whole object light mix.
     reset=f.hit(("wheel_reset",))
     assert reset[0]<f.hit(("wheel_pick",))[0] and p._field_open(("light_color",*target,chosen))
     bpy.ops.screen.screenshot(filepath=str(f.output.with_suffix(".tint.png")))
@@ -1416,6 +1430,9 @@ def exercise():
     toggle("light_toggle", "bypass")
     yield from settle()
     assert np.array_equal(viewer(), base), "Bypass must be neutral"
+    assert not any(key[0] in {"light_color","light_solo"} or key[:2]==("slider","light")
+                   for key,*_ in ui.hits), "Bypassed lighting still captures input"
+    bpy.ops.screen.screenshot(filepath=str(f.output.with_suffix(".bypass.png")))
     toggle("light_toggle", "restore")
     yield from settle()
     assert np.array_equal(viewer(), tinted), "Bypass return"

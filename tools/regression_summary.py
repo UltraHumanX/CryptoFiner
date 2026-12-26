@@ -365,7 +365,7 @@ def summarize(folder):
                         errors[key+"-curves"] = "Curve gesture gap over 100 ms"
                     elif gap > 33:
                         warnings.append(f"Curve gesture gap {gap} ms")
-                lines.append(f"Advanced Edit on {data.get('target')}, changed {data.get('changed')} pixels, "
+                lines.append(f"Edit Lighting on {data.get('target')}, changed {data.get('changed')} pixels, "
                              f"max outside mask {data.get('outside_max')}")
                 selection = data.get("selection")
                 if selection:

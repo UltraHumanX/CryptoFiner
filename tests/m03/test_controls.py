@@ -86,7 +86,7 @@ def panel_functions(source):
 def view_for(env):
     view = SimpleNamespace(anim=motion.Runtime(native, lambda _: None, lambda: view.time),
                            time=1., region=1, tab="mask", wipe=None, press=None, hover=None, hits=[],
-                           adjustments=True, sheet=None, box=None, side_box=None, advanced_box=None, sheet_box=None, gesture=None)
+                           advanced_folded=False, adjustments=True, sheet=None, box=None, side_box=None, advanced_box=None, sheet_box=None, gesture=None)
     env["ui"] = view
     return view
 
@@ -99,6 +99,31 @@ class ControlTests(unittest.TestCase):
     def setUp(self):
         self.ui = view_for(self.env)
         self.c = Canvas(1., self.ui)
+
+    def test_lighting_header_hits_align_and_disable_independently(self):
+        from unittest.mock import patch
+        target=("CryptoObject","card")
+        for u in (.65,1.,1.25,2.):
+            c=Canvas(u,self.ui)
+            box=(52.,40.,design.LIGHT_WIDTH*u,308*u)
+            c.alpha=1.
+            for available,on,changed in ((True,True,True),(True,False,False),(False,True,False)):
+                self.ui.hits.clear()
+                c.calls.clear()
+                c.light_actions=target,available,on,changed
+                with patch.dict(self.env,_icon=lambda c,name,*a,**kw:c.calls.append(("icon",name))):
+                    self.p._tool_shell(c,box,box[0],(*box,u),"Edit Lighting",
+                                       ("advanced_drag",),("close_advanced",),0.)
+                hits={k[0]:rect for k,*rect in self.ui.hits}
+                self.assertEqual("light_toggle" in hits,available)
+                self.assertEqual("light_reset" in hits,available and changed)
+                self.assertIn(("icon","eye" if on else "eye_closed"),c.calls)
+                for i,key in enumerate(("close_advanced","advanced_fold","light_toggle","light_reset")):
+                    if key not in hits:continue
+                    x,y,w,h=hits[key]
+                    self.assertAlmostEqual(x,box[0]+(352-48*i)*u)
+                    self.assertAlmostEqual(y,box[1]+252*u)
+                    self.assertEqual((w,h),(40*u,40*u))
 
     def test_picker_add_uses_the_header_action_row(self):
         from unittest.mock import patch
@@ -478,9 +503,9 @@ class ControlTests(unittest.TestCase):
         scales=[motion.header_scale(i/240) for i in range(241)]
         self.assertEqual((scales[0],scales[-1]),(0.,1.))
         self.assertTrue(all(0<=b-a<.02 for a,b in zip(scales,scales[1:])))
-        for title,count in (("Color",3),("Gradient Fill",2),("Advanced Edit",1)):
+        for title,count in (("Color",3),("Gradient Fill",2),("Edit Lighting",4)):
             for progress in (0.,.1,.34,.7,1.,1.04):
-                phase,trim,bend=self.p._tool_fold(title,False,title,count,1.,progress)
+                phase,trim,bend=self.p._tool_fold(title,False,title,count,1.,progress,408 if count==4 else 360)
                 self.assertAlmostEqual(phase,1-progress if progress<=1 else -.03*math.tanh((progress-1)/.03))
                 if progress==0:self.assertGreater(trim,0.)
                 if progress==1:self.assertEqual((trim,bend),(0.,0.))
@@ -595,9 +620,9 @@ class ControlTests(unittest.TestCase):
                     self.assertEqual(len(dividers),3)
                     for i,(x,y,w,h,ink) in enumerate(dividers):
                         self.assertEqual((x,w,h,ink),(c.x0,c.x1-c.x0,2*u,design.LINE))
-                        # The slider heading gives back 8 units as the body opens.
-                        extra = (design.HEADER_INSET-8)*phase if i<2 else 0.
-                        self.assertAlmostEqual(y-c.y,((3-i)*54+extra)*u)
+                        # The heading is fixed, only the body animates.
+                        extra = 12*phase if i<2 else 0.
+                        self.assertAlmostEqual(y-c.y,((3-i)*54-2+extra)*u)
 
     def test_open_selection_palette_gutters_and_hit_rows(self):
         from unittest.mock import Mock, patch
@@ -641,7 +666,7 @@ class ControlTests(unittest.TestCase):
                     bottom = lines[1][1]
                     _,y,_,h = hits["selection_swatch"]
                     self.assertAlmostEqual(y+h,ui.hits[0][2])
-                    self.assertAlmostEqual(texts["Selection Colors"]-(y+h/2),30*u)
+                    self.assertAlmostEqual(texts["Selection Colors"]-(y+h/2),39*u)
                     swatches = [hit[1:] for hit in ui.hits if hit[0][0]=="selection_swatch"]
                     dots = [args for kind,args,*extras in c.calls if kind=="shape" and extras[0].get("dash",0)<0
                             and abs(args[1]+args[3]/2-(y+h/2))<.01]
@@ -655,12 +680,12 @@ class ControlTests(unittest.TestCase):
                         rx,ry,rw,rh = hits["selection_color"]
                         self.assertEqual((rw,rh),(design.SETTING_WIDTH*u,design.FIELD_HEIGHT*u))
                         self.assertAlmostEqual(rx+rw,c.x1)
-                        self.assertAlmostEqual(y-(ry+rh),design.HEADER_INSET*u)
-                        self.assertAlmostEqual(hits["selection_remove"][1]-bottom,design.HEADER_INSET*u)
+                        self.assertAlmostEqual(y-(ry+rh),8*u)
+                        self.assertAlmostEqual(hits["selection_remove"][1]-bottom,8*u)
                     else:
                         baseline = texts["Choose a swatch or sample the object"]
-                        self.assertAlmostEqual(y+h/2-baseline,40*u)
-                        self.assertAlmostEqual(baseline-bottom,20*u)
+                        self.assertAlmostEqual(y+h/2-baseline,46*u)
+                        self.assertAlmostEqual(baseline-bottom,22*u)
 
     def test_notice_copy_and_wrapping(self):
         camera='No camera found in scene "Scene" (used in compositor)'
@@ -783,9 +808,9 @@ class ControlTests(unittest.TestCase):
                                   layer=layer, lift=lift, moving=moving)
                 hit = self.c.calls[-1]
                 self.assertEqual(hit, ("hit", (key,8,200,344,48,(200,52)) if layer
-                                      else (key,8,200,344,40)))
+                                      else (key,8,200,344,36)))
 
-    def test_menu_frame_and_compact_action_bounds(self):
+    def test_menu_frame_and_standard_action_bounds(self):
         from unittest.mock import patch
         for width, outlined, radius in ((170,False,18),(222,True,18),(320,True,28),(360,True,32)):
             self.c.calls.clear()
@@ -797,7 +822,7 @@ class ControlTests(unittest.TestCase):
             self.assertEqual(self.c.calls[-1], ("hit", (("background",),10,20,width,126)))
         for key in (("open_dir",), ("move_image",1)):
             self.p._button(self.c, 10, 320, 20, "Action", key)
-            self.assertEqual(self.c.calls[-1], ("hit", (key,10,20,320,32)))
+            self.assertEqual(self.c.calls[-1], ("hit", (key,10,20,320,40)))
 
     def test_control_rows_keep_hit_bounds_during_capture(self):
         state = SimpleNamespace(level_black=0., level_middle=1., level_white=100.)
@@ -820,15 +845,15 @@ class ControlTests(unittest.TestCase):
                     self.assertEqual(len(hits), 4)
                     self.assertEqual(hits[0][-1], (1., 16*u))
                     for i, hit in enumerate(hits[1:]):
-                        self.assertAlmostEqual(hit[1], (20+i*110)*u)
-                        self.assertEqual(hit[3:5], (100*u, 38*u))
+                        self.assertAlmostEqual(hit[1], (20+i*112)*u)
+                        self.assertEqual(hit[3:5], (96*u, 40*u))
                 self.assertEqual(fixed, resting)
             c.dry = True
             c.calls.clear()
             y = c.y
             self.p._switch(c, "Bloom", ("glare",), False)
             self.p._level_row(c, None)
-            self.assertAlmostEqual(y-c.y, 108*u)
+            self.assertAlmostEqual(y-c.y, 110*u)
             self.assertFalse(c.calls)
 
     def test_levels_bind_only_the_selected_object(self):
@@ -859,6 +884,25 @@ class ControlTests(unittest.TestCase):
             self.assertEqual([args[1:] for op,args,*_ in c.calls if op == "hit"], [
                 (130,387,140,26,(138,124,-3.,3.,"%.1f")),
                 (282,387,58,26,("+1.25","%.2f"))])
+
+    def test_slider_groups_use_the_same_pitch_and_light_value_clearance(self):
+        for u in (.7,1.,1.25,2.):
+            c=Canvas(u,self.ui)
+            c.clip=None
+            for path,start,end,x in ((("picture",),20,340,138),(("light","Object","card"),50,356,157)):
+                c.x0,c.x1,c.y=start*u,end*u,520.
+                self.ui.hits.clear()
+                owner=SimpleNamespace(gain=100.,id_data=SimpleNamespace(crypto_color=None),
+                                      bl_rna=SimpleNamespace(properties={"gain":SimpleNamespace(default=100.)}))
+                c.owner=lambda _:owner
+                for _ in range(3):
+                    self.p._slider(c,path,("gain","Gain",0.,400.,"%.1f%%"))
+                rails=self.ui.hits[::2]
+                for i,(_,left,bottom,w,h,data) in enumerate(rails):
+                    self.assertAlmostEqual(data[0],x*u)
+                    self.assertAlmostEqual(data[1],124*u)
+                    self.assertAlmostEqual(bottom+h/2,520-(20+36*i)*u)
+                    self.assertLessEqual(left+w,self.ui.hits[2*i+1][1]+1e-6)
 
     def test_keyboard_steps_and_soft_limits(self):
         for prop,limits,steps in [
@@ -977,7 +1021,7 @@ class ControlTests(unittest.TestCase):
                 self.p._background_controls(c, ctx)
             self.assertEqual(drawn, [(name,32) for name in ["custom_equalizer", *icons]])
             self.assertIn("Include in Output", [args[2] for op,args,*_ in c.calls if op=="text"])
-            self.assertIn((48,465,"Type"), [args[:3] for op,args,*_ in c.calls if op=="text"])
+            self.assertIn((48,463,"Type"), [args[:3] for op,args,*_ in c.calls if op=="text"])
 
     def test_setting_rows_use_resting_field_bounds(self):
         for u in (.65, 1., 1.1388888, 1.5, 2.):
@@ -986,13 +1030,13 @@ class ControlTests(unittest.TestCase):
             c.dry = True
             key = ("preview",)
             self.p._setting_row(c, "Preview", "Live", key)
-            self.assertAlmostEqual(c.y, 520-44*u)
+            self.assertAlmostEqual(c.y, 520-48*u)
             self.assertFalse(c.calls)
             c.dry = False
             self.p._setting_row(c, "Preview", "Live", key)
-            self.assertAlmostEqual(c.y, 520-88*u)
-            self.assertEqual(c.calls[0][1][:3], (20*u, c.y+16*u, "Preview"))
-            self.assertEqual(c.calls[-1], ("hit", (key, c.x1-170*u, c.y+3*u, 170*u, 38*u)))
+            self.assertAlmostEqual(c.y, 520-96*u)
+            self.assertEqual(c.calls[0][1][:3], (20*u, c.y+19*u, "Preview"))
+            self.assertEqual(c.calls[-1], ("hit", (key, c.x1-170*u, c.y+4*u, 170*u, 40*u)))
             c.calls.clear()
             self.p._setting_row(c, "Working Space", "Scene Linear")
             self.assertEqual([op for op, *_ in c.calls], ["text", "text"])
@@ -1013,12 +1057,12 @@ class ControlTests(unittest.TestCase):
                     self.assertEqual(len(chip[1]), 6)
                     self.assertEqual(chip[2]["edge"], (*design.TEXT[:3],design.SWATCH_RIM))
                     self.assertEqual(chip[2]["dash"],-1.)
-                    self.assertEqual(c.calls[-1],("hit",(key,c.x1-170*u,c.y+3*u,170*u,38*u)))
+                    self.assertEqual(c.calls[-1],("hit",(key,c.x1-170*u,c.y+4*u,170*u,40*u)))
                     self.assertIn("#336699",[a[1][2] for a in c.calls if a[0]=="text"])
 
     def test_inline_error_and_input_bounds(self):
         self.env["_draw_input"] = lambda c, e, box, size: c.calls.append(("input", box, size))
-        for kind, h, inset, size in (("amount", 38, 3, 12), ("slider_number", 26, 0, 13),
+        for kind, h, inset, size in (("amount", 40, 4, 14), ("slider_number", 26, 0, 13),
                                      ("area_px", 44, 3, 14), ("wheel_channel", 38, 0, 14)):
             key = (kind,)
             self.ui.hits = [(key, 10., 50., 64., h, None)]

@@ -588,7 +588,7 @@ def settled():
 
 
 def light_gesture():
-    """Drive the same Advanced Edit control before layers, transforms and UV."""
+    """Drive the same Edit Lighting control before layers, transforms and UV."""
     yield from settled()
     p, ui, scene, settings = f.p, f.p.ui, f.scene, f.settings
     session = f.ops.lighting_for(scene)

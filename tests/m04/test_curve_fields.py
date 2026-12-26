@@ -39,13 +39,13 @@ class CurveFields(unittest.TestCase):
         env = dict(ui=self.ui, json=json, math=math, grade=NS(curve_node=node, set_curve=write),
                    _undo_step=lambda: self.undo.append(1), bpy=NS(app=NS(background=True)),
                    drag_preview=NS(finish=lambda *a, **kw: None, begin=lambda *a, **kw: None),
-                   design=NS(SLIDER_WIDTH=124, LEVEL_LABEL_OFFSET=52, LEVEL_INSET=6, LEVEL_ROW=80,
-                             CONTENT_WIDTH=320, FIELD_GAP=10, TYPE_CAPTION=12, TYPE_BODY=14, FIELD_HEIGHT=38),
+                   design=NS(SLIDER_WIDTH=124, CURVE_COORD_ROW=50, CURVE_COORD_GAP=8,
+                             CURVE_COORD_HEIGHT=38, TYPE_BODY=14),
                    _kick_bubble=lambda *a: None, MUTED=None,
                    _reveal=lambda c, key, on: [None] if on else [],
                    _gap=lambda c, h: setattr(c, "y", c.y-h*c.u),
-                   _scrub_cell=lambda c, *args: c.cells.append(args),
-                   _scrub_capsule=lambda c, *args: c.disabled.append(args))
+                   _scrub_cell=lambda c, *args, **kw: c.cells.append((*args,kw["prefix"])),
+                   _scrub_capsule=lambda c, *args, **kw: c.disabled.append((*args,kw["prefix"])))
         exec(self.code, env)
         self.p = NS(**env)
 
@@ -103,10 +103,10 @@ class CurveFields(unittest.TestCase):
         self.assertEqual((c.y, c.cells), (400, []))
         e = self.select(i=0, axis=1)
         self.p._curve_fields(c, None, self.ui.curve_selection, self.original[3])
-        self.assertEqual(c.y, 240)
+        self.assertEqual(c.y, 300)
         self.assertEqual(len(c.cells), 1)
-        self.assertEqual(c.cells[0][:2], (e["key"], (340, 252, 310, 76)))
-        self.assertEqual(c.disabled[0][1], (10, 252, 310, 76))
+        self.assertEqual(c.cells[0][:2], (e["key"], (338, 316, 312, 76)))
+        self.assertEqual(c.disabled[0][1], (10, 316, 312, 76))
         self.p._curve_commit(self.scene, e, "1.5")
         self.assertEqual(self.writes[-1][1][3][0], [0., 1., "AUTO"])
 
@@ -117,8 +117,10 @@ class CurveFields(unittest.TestCase):
             self.p._curve_fields(c, 0, self.ui.curve_selection, self.original[3])
             left,right = [cell[1] for cell in c.cells]
             self.assertAlmostEqual(right[0]+right[2], c.x1)
-            self.assertAlmostEqual(right[0]-left[0]-left[2], 10*u)
+            self.assertAlmostEqual(right[0]-left[0]-left[2], 8*u)
             self.assertEqual(left[1:],right[1:])
+            self.assertEqual([cell[-1] for cell in c.cells], ["In","Out"])
+            self.assertFalse(c.text.called)
         self.remove_at(0,1)
         c.cells.clear()
         with patch.dict(self.p._curve_fields.__globals__, _reveal=lambda *args: [None]):

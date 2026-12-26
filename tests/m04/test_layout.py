@@ -106,7 +106,7 @@ class LayoutTests(unittest.TestCase):
             actions[key]=(x,x+w,size,kw.get("hit",True))
         self.p.update(_action_atom=action, _hover=Mock(), _text_button=Mock(), _copy_shimmer=Mock(),
                       design=NS(TYPE_BODY=15,HEADER_INSET=16,PANEL_RADIUS=36,OPTION_GAP=4,
-                                FOOTER_HEIGHT=108,ACTION_HEIGHT=40), WIDTH=360,
+                                FOOTER_HEIGHT=110,ACTION_HEIGHT=40), WIDTH=360,
                       FILLED=1, ACCENT_HOT=2, ROW=3, TEXT=4, FAINT=5, TEXT_DOWN=6, ON_WHITE=7,
                       PILL=0, PANEL=0)
         for u in (.65,1.,1.75,2.):
@@ -123,7 +123,7 @@ class LayoutTests(unittest.TestCase):
             copy,paste,add=(actions[key] for key in (("copy_adj",),("paste_adj",),("addlayer","mask",0)))
             self.assertAlmostEqual(copy[0],add[0])
             self.assertAlmostEqual(paste[1],add[1])
-            self.assertAlmostEqual(paste[0]-copy[1],6*u)
+            self.assertAlmostEqual(paste[0]-copy[1],8*u)
             self.assertEqual(copy[2],add[2])
             self.assertEqual(paste[2],add[2])
             self.assertEqual(c.hit.call_args_list[-1].args[0],("open_dir","footer"))

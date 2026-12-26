@@ -1,5 +1,11 @@
 # CryptoFiner Changes
 
+## Unreleased
+
+- **Edit Lighting** replaces Advanced Edit in Objects. Use the eye to hide or restore lighting edits on the selected object. Reset and collapse are available in the window header.
+- **Curves & Levels** shows the selected point’s In and Out values side by side. Drag a value or click to enter a number. Black, Midtone and White share a separate row.
+- The editor uses larger headings, consistent slider spacing and equal-width action buttons.
+
 ## 0.8.4 - Windows x64 and macOS on Apple Silicon (stable)
 
 [Release](https://github.com/UltraHumanX/CryptoFiner/releases/tag/v0.8.4) · [Windows x64](https://github.com/UltraHumanX/CryptoFiner/releases/download/v0.8.4/CryptoFiner-0.8.4-Windows-x64.zip) · [macOS Apple Silicon](https://github.com/UltraHumanX/CryptoFiner/releases/download/v0.8.4/CryptoFiner-0.8.4-macOS-arm64.zip) · [Source](https://github.com/UltraHumanX/CryptoFiner/tree/7beaed2ddd1da83d38d2612c99a42c36834b5044)

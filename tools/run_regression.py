@@ -69,14 +69,14 @@ def new_folder(parent, stem):
 def report_folder(args):
     """Reserve a human-readable name atomically, including concurrent launches."""
     if args.advanced_ui:
-        title = "Advanced Edit - Manual"
+        title = "Edit Lighting - Manual"
     elif args.light_stress:
         title = "Light Passes - Stress"
     elif args.cases == DEFAULT_CASES:
         title = "Full test"
     else:
         labels = {"ux":"Interface review", "uv":"Image UV", "light":"Light Passes",
-                  "advanced":"Advanced Edit", "drag":"Slider performance", "edges":"Mask edges",
+                  "advanced":"Edit Lighting", "drag":"Slider performance", "edges":"Mask edges",
                   "live_sync":"Live Sync"}
         title = " + ".join(labels.get(k,k.title()) for k in args.cases[:3])
         if len(args.cases)>3:
@@ -473,7 +473,7 @@ def main():
     parser.add_argument("--light-stress", action="store_true",
                         help="Exercise just the Cycles light controls with long smooth gestures")
     parser.add_argument("--advanced-ui", action="store_true",
-                        help="Open the private Advanced Edit scene for manual use until Blender closes")
+                        help="Open the private Edit Lighting scene for manual use until Blender closes")
     args = parser.parse_args()
     if args.advanced_ui or args.light_stress:
         args.cases = ["advanced"]
@@ -577,7 +577,7 @@ def execute(args, out):
                 sp.run([args.blender, *base, "-P", TEST / "blender_probe.py", "--", work / key / "cfprobe",
                         source, out / "advanced.json"], **options)
             if not (out / "advanced.json").exists() or not json.loads((out / "advanced.json").read_text("utf8")).get("ready"):
-                raise RuntimeError("Advanced Edit did not open. See advanced.log and advanced.json")
+                raise RuntimeError("Edit Lighting did not open. See advanced.log and advanced.json")
             return 0
         check(
             key + "-native",

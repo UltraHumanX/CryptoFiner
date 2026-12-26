@@ -32,7 +32,8 @@ assert hasattr(bpy.types,"CCB_MT_tokens")
 assert not hasattr(bpy.types,"CCB_PT_picker")
 assert callable(addon.panel._wheel_draw)
 atlas=addon.panel.icons
-assert len(atlas.NAMES)==len(atlas.INDEX)==26
+assert len(atlas.NAMES)==len(atlas.INDEX)==28
+assert {"eye","eye_closed"} <= set(atlas.NAMES)
 assert len(atlas.pixels())==len(atlas.NAMES)*96*96
 assert all(atlas.value(key)>0 for key in atlas._NATIVE)
 assert set(atlas.NAMES)=={svg.stem for svg in (root/"resources/icons").glob("*.svg")}
@@ -64,7 +65,7 @@ def spacing():
         assert abs(result["expanded_radius"]-result["folded_radius"])<1e-5,result
         assert result["body_edges"] == [0, 0], result
         assert result["insets"] == [16, 16, 16], result
-        result["empty_card"] = True
+        result["empty_inline"] = True
         result["ok"] = True
     except Exception:
         result["ok"] = False
@@ -217,7 +218,7 @@ def collapsed():
             assert len(positions)>2 and len(set(positions))==1,positions
             # The logical capsule stops at 72. Its painted surface rebounds
             # around the stable hit box instead of shrinking the hit target.
-            assert max(heights)>72.25 and abs(min(heights)-72.)<.01,heights
+            assert heights and all(abs(height-72.)<.01 for height in heights),heights
             assert max(result["rebound"])>72.25
             result["fold_range"]=[min(heights),max(heights)]
             assert abs(result["folded_radius"]-36.)<1e-5,result
@@ -254,10 +255,19 @@ def measure():
                     if abs(y + h - py - ph) < .1:
                         if canvas.fold==0.:result["expanded_radius"]=args[1]/canvas.u
                         result["body_edges"] = [round(v / canvas.u, 3) for v in (x - px, px + pw - x - w)]
-                if not canvas.dry and abs(h / canvas.u - 84) < .1 and abs(w / canvas.u - 328) < .1:
-                    px, py, pw, _ = ui.box
-                    result["insets"] = [round(v / canvas.u) for v in
-                                        (x - px, px + pw - x - w, y - py - 112 * canvas.u)]
+                if not canvas.dry and ui.box:
+                    # The empty state is an inline row. Measure its badge and
+                    # action against the panel, including the floating tray.
+                    u=canvas.u
+                    px,py,pw,_=ui.box
+                    if abs(h/u-84)<.1 and abs(w/u-328)<.1:
+                        raise AssertionError("Unexpected empty-state backplate")
+                    if abs(h/u-36)<.1 and abs(w/u-36)<.1 and abs((x-px)/u-16)<.1:
+                        tray=panel.design.FOOTER_HEIGHT+panel.design.OPTION_GAP
+                        result["insets"]=[round((x-px)/u),None,round((y-py)/u-tray-2)]
+                    if ("insets" in result and abs(h/u-40)<.1 and 70<w/u<100
+                            and abs((px+pw-x-w)/u-16)<.1):
+                        result["insets"][1]=round((px+pw-x-w)/u)
                 return original_shape(canvas, x, y, w, h, *args, **kwargs)
             panel.Canvas.shape = record
             area.tag_redraw()
@@ -275,7 +285,7 @@ def check_palette_shaders():
         assert panel._clip_shader()
         canvas=panel.Canvas(region,1.)
         canvas.dry=False
-        panel._thumb(canvas,SimpleNamespace(paint="IMAGE",image=sample),-32,-32,24,24,12)
+        panel._color_thumb(canvas,("layer",0),SimpleNamespace(paint="IMAGE",image=sample),-32,-32,24,0.)
         panel._image_thumb(canvas,sample,-48,-48,40,40,8,checker=True)
         assert "thumb" in panel._gpu
         result["palette_shaders"]=True
@@ -373,9 +383,10 @@ def verify():
                     assert abs(x+w/2-ui.box[0]-ui.box[2]/2)<.01
                     assert abs(y+h/2-ui.box[1]-ui.box[3]/2)<.01
                     result["rebound"].append(h/canvas.u)
-                if not canvas.dry and fill is panel.PANEL and (x,y,w,h)==ui.box:
-                    heights.append(h/canvas.u)
-                    result["folded_radius"]=radius/canvas.u
+                if not canvas.dry and fill is panel.PANEL and canvas.fold==1 and w>=ui.box[2]:
+                    heights.append(ui.box[3]/canvas.u)
+                    if (x,y,w,h)==ui.box:
+                        result["folded_radius"]=radius/canvas.u
                 return original_shape(canvas,x,y,w,h,fill,radius,*args,**style)
             panel.Canvas.shape=record_fold
             result["fold_heights"]=heights
