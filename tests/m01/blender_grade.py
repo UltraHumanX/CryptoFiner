@@ -334,6 +334,16 @@ with tempfile.TemporaryDirectory() as tmp:
     points[3].insert(1, (.5, .62, "AUTO"))
     stored = json.dumps(points)
     assert grade._tones_in_use(settings, curve_override=stored, index=0)
+    with patch.object(grade, "sync", wraps=grade.sync) as full:
+        grade.set_curve(scene, stored, index=0)
+        full.assert_not_called()
+    edited = pixels(tmp, "object_curve_only")
+    grade.sync(scene)
+    np.testing.assert_array_equal(edited, pixels(tmp, "object_curve_full_sync"))
+    assert delta(base, edited) > .001
+    grade.set_curve(scene, "", index=0)
+    assert local.mute and not grade._tones_in_use(settings)
+    np.testing.assert_array_equal(base, pixels(tmp, "object_curve_removed"))
     grade.set_curve(scene, stored, index=0)
     assert not grade._tones_in_use(settings, curve_override="", index=0)
     assert grade.curve_is_flat(grade.curve_node(scene))

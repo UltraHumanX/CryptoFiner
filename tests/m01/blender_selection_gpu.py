@@ -16,7 +16,29 @@ drag = importlib.import_module(root.name + ".drag_preview")
 light = importlib.import_module(root.name + ".light_mix")
 
 
+def check_edges():
+    sys.path.insert(0, str(Path(__file__).resolve().parent))
+    from blender_selection_edges import edge_samples
+    alpha, albedo, rule, delta = edge_samples()
+    one = np.ones_like(alpha)
+    passes = dict.fromkeys(light.REQUIRED, (one,) * 3)
+    passes["Diffuse Color"] = tuple(albedo.transpose(2, 0, 1))
+    mixer = light.Mixer(SimpleNamespace(combined=(one, one, one, alpha), passes=passes))
+    mask = one.copy()
+    mask[0, -1] = .5
+    session = SimpleNamespace(mixer=mixer, masks=[(mask, (slice(0, 1), slice(0, 8)))])
+    state = dict(light_base_tex=drag._texture(mixer.base.copy()), size=(8, 1), offset=(0, 0))
+    edit = (0, "selection", ((1.,) * 3, (0.,) * 3, (rule,)))
+    result = preview.mix(state, {}, session, (edit,))
+    pixels = np.array(result.read(), dtype=np.float32).reshape(mixer.base.shape)
+    expected = mixer.base.copy()
+    expected[..., :3] += delta
+    np.testing.assert_array_equal(pixels[..., 3], alpha)
+    np.testing.assert_allclose(pixels, expected, atol=2.e-7, rtol=0.)
+
+
 def check():
+    check_edges()
     # Build top-down EXR inputs with varying coverage, illumination and alpha.
     y, x = np.indices((7, 9), dtype=np.float32)
     one = np.ones_like(x)

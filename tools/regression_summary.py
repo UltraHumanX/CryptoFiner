@@ -337,6 +337,15 @@ def summarize(folder):
                         lines.append(f"{glass['name']} with Bloom and Show Clipping, {len(steps)} passes, "
                                      f"{len(rapid)} rapid edits, worst p95 {max(s['p95_ms'] for s in steps)} ms, "
                                      f"peak between gestures {peak} ms")
+                        for step in steps:
+                            if "change_to_draw_ms" in step:
+                                delay = step["change_to_draw_ms"]
+                                label = step["key"].replace("transmission_", "Glass ").title()
+                                lines.append(f"{label}, {step['changes']} updates, max change to draw {delay} ms")
+                                if delay > 100:
+                                    errors[key+"-"+step["key"]] = f"{label} draw delay over 100 ms"
+                                elif delay > 33:
+                                    warnings.append(f"{label} draw delay {delay} ms")
                         if peak>100:errors[key+"-glass"] = "Glass gesture gap over 100 ms"
                         elif peak>33:warnings.append(f"Glass gesture gap {peak} ms")
                 if motion:
@@ -363,8 +372,12 @@ def summarize(folder):
                     summary["advanced"]["selection"] = selection
                     if selection.get("edge_probe"):
                         probe = selection["edge_probe"]
-                        lines.append(f"Selection edge pairs {probe['paired']}, raw misses {probe['raw_misses']}, "
-                                     f"alpha-normalized misses {probe['normalized_misses']}")
+                        if "sampled" in probe:
+                            lines.append(f"Selection edge eyedropper, {probe['sampled']} samples, "
+                                         f"max error {probe['sample_max_error']}")
+                        lines.append(f"Neighbour comparison, {probe['paired']} edge pairs, "
+                                     f"{probe['raw_misses']} differences before alpha normalization, "
+                                     f"{probe['normalized_misses']} after")
                     lines.append(f"Selection Colors on {selection.get('target')}, "
                                  f"{selection.get('colors')} colors, {selection.get('draws')} draws, "
                                  f"after release {selection.get('after_max_ms')} ms, "

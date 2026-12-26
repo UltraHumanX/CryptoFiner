@@ -56,6 +56,85 @@ def settle():
     yield .15
 
 
+def capture_preview(state, *textures, wait_for_settle=False):
+    """Read GPU textures in the next draw, outside gesture timings."""
+    captured = []
+    def capture():
+        if not captured:
+            for name in textures:
+                captured.append(np.array(state[name].read(), dtype=np.float32, copy=True))
+    editor = bpy.types.SpaceImageEditor
+    handle = editor.draw_handler_add(capture, (), "WINDOW", "POST_PIXEL")
+    try:
+        f.area.tag_redraw()
+        if wait_for_settle:
+            yield from settle()
+        else:
+            yield .2
+    finally:
+        editor.draw_handler_remove(handle, "WINDOW")
+    assert len(captured)==len(textures)
+    return captured
+
+
+def trace_frames(steps):
+    """Split slow input frames into work before yielding and Blender's event loop."""
+    clock = time.perf_counter
+    traces = f.result["frame_peaks"] = {}
+    spans = {}
+
+    def watch(module, name):
+        original = getattr(module, name)
+        def timed(*args, **kwargs):
+            if name == "_curve_after_light":
+                key = args[-1]
+                f.result["curve_cache"] = dict(request=key, slots={
+                    slot:dict(key=k, fixed=bool(s.get("fixed")), viewer=s.get("viewer_key"))
+                    for slot,(k,s) in module._ready.items()})
+            start = clock()
+            try:
+                return original(*args, **kwargs)
+            finally:
+                spans[name] = spans.get(name, 0.) + (clock()-start)*1000
+        setattr(module, name, timed)
+
+    for module, methods in (
+        (f.p, ("_curve_tick", "_curve_retry_preview", "_draw_panel", "_warm_after_layout", "_undo_step", "_finish_curve")),
+        (f.p.drag_preview, ("begin", "_render", "finish", "adjust", "_viewer_region", "_viewer_pixels",
+                            "_rebase", "prime_curve_light", "_curve_after_light", "_light_input", "_upload")),
+        (f.grade, ("_apply_edit", "_sync_lighting", "sync", "set_curve", "_sync_levels", "_sync_log")),
+    ):
+        for name in methods:
+            watch(module, name)
+    while True:
+        spans.clear()
+        prior = getattr(f.p.ui, "press", None)
+        start = clock()
+        try:
+            wait = next(steps)
+        except StopIteration:
+            return
+        sent = clock()
+        key = f.p.ui.press
+        if prior and prior[0] == "graph" and not key and "set_curve" in spans:
+            traces["curve_release"] = dict(input_ms=round((sent-start)*1000, 2),
+                                           spans={k:round(v, 2) for k,v in spans.items()})
+        yield wait
+        # A generator step that opens a control can also include a screenshot
+        # or a reference readback. The press itself is measured separately.
+        if not key or key[0] not in {"graph", "slider"} or wait > .02:
+            continue
+        label = "curve" if key[0] == "graph" else str(key[-1])
+        if key!=prior:
+            label+="_first_draw"
+            start=sent
+        elapsed = (clock()-start)*1000
+        if elapsed > traces.get(label, {}).get("ms", 0):
+            traces[label] = dict(ms=round(elapsed, 2), input_ms=round((sent-start)*1000, 2),
+                                 wait_ms=round(wait*1000, 2), busy=f.grade.busy(),
+                                 spans={k:round(v, 2) for k,v in spans.items()})
+
+
 def observe_gestures(view, interactive):
     """Keep synchronous costs separate from test-only screenshots and readbacks."""
     clock = time.perf_counter
@@ -463,13 +542,29 @@ def selection_edge_probe(mixer, region, tolerance, feather):
     mask,(ys,xs) = region
     alpha = mixer.base[::-1][ys,xs,3]
     rows,cols = np.nonzero((mask>=.5) & (alpha>=.2) & (alpha<=.8))
-    result = dict(candidates=len(rows), paired=0, raw_misses=0, normalized_misses=0)
+    result = dict(candidates=len(rows), paired=0, raw_misses=0, normalized_misses=0,
+                  sampled=0, sample_max_error=0.)
     if not len(rows):return result
     # Read a sparse set of original texels, without allocating full-frame passes.
     height = len(mixer.base)
     def samples(r,c):
         coords = (height-1-ys.start-r, xs.start+c)
         return np.maximum(mixer.diffuse("Diffuse Color",coords)[...,:3],0.)
+    # Neighbour differences are not a correctness oracle. Verify the actual
+    # eyedropper against the same EXR texel, including bottom-up addressing.
+    stride = max(1, (len(rows)+4095)//4096)
+    rr,cc = rows[::stride],cols[::stride]
+    reference = samples(rr,cc)/alpha[rr,cc,None]
+    for r,c,rgb in zip(rr,cc,reference):
+        picked = mixer.sample(region, int(xs.start+c), int(height-1-ys.start-r))
+        if max(rgb)<=.001:
+            assert picked is None, (picked, rgb)
+        else:
+            assert picked is not None, (r, c, rgb)
+            error = float(np.max(np.abs(rgb-picked)))
+            result["sample_max_error"] = max(result["sample_max_error"], error)
+            assert error==0., (r, c, picked, rgb)
+        result["sampled"] += 1
     for radius in (1,2,3):
         for dy,dx in ((-radius,0),(radius,0),(0,-radius),(0,radius)):
             r = np.clip(rows+dy,0,mask.shape[0]-1)
@@ -754,19 +849,8 @@ def selection_check(session, index):
     assert f.grade._compositing["started"] == generation
     assert state["light_uploaded"] == f.grade.light_edits(settings)
     # Fetch the last preview only outside the timed interval in a draw context.
-    captured, raw = [], []
-    def capture():
-        if not captured:
-            captured.append(np.array(state["output"].read(), dtype=np.float32, copy=True).reshape(-1,4))
-            raw.append(np.array(state["under_tex"].read(), dtype=np.float32, copy=True))
-    editor = bpy.types.SpaceImageEditor
-    handle = editor.draw_handler_add(capture, (), "WINDOW", "POST_PIXEL")
-    try:
-        f.area.tag_redraw()
-        yield .2
-    finally:
-        editor.draw_handler_remove(handle, "WINDOW")
-    assert captured
+    captured, raw = yield from capture_preview(state, "output", "under_tex")
+    captured = captured.reshape(-1,4)
     last = time.perf_counter()
     f.g.exit(None, f.ctx, False)
     release = [1000*(time.perf_counter()-last)]
@@ -780,10 +864,10 @@ def selection_check(session, index):
     report["after_max_ms"] = round(max(release),2)
     yield from settle()
     shifted = viewer()
-    difference = np.abs(shifted-captured[0])
+    difference = np.abs(shifted-captured)
     report["preview"] = dict(max_abs=float(difference.max()), mean=float(difference.mean()),
                              over_8bit=int(np.count_nonzero(difference.max(axis=1)>1/255)))
-    assert np.isfinite(difference).all() and np.any(captured[0] != base)
+    assert np.isfinite(difference).all() and np.any(captured != base)
     report["precision"] = scene.render.compositor_precision
     report["device"] = scene.render.compositor_device
     # Compare against a separate float64 calculation before display conversion.
@@ -791,7 +875,7 @@ def selection_check(session, index):
     direct, indirect, (rule,) = state["light_uploaded"][-1][2]
     source_rgb, dest, tol, feather, strength = rule
     original = session.mixer.base
-    live = raw[0].reshape(original.shape)
+    live = raw.reshape(original.shape)
     np.testing.assert_array_equal(live[..., 3], original[..., 3])
     np.testing.assert_array_equal(live.reshape(-1,4)[outside], original.reshape(-1,4)[outside])
     report["raw_max"] = 0.
@@ -883,7 +967,7 @@ def rapid_glass(target, available):
 
 def effects_check(session, glass, available, original_index):
     """Run the actual transmission controls through Bloom and Show Clipping."""
-    p, ui, scene, settings = f.p, f.p.ui, f.scene, f.settings
+    p, ui, settings = f.p, f.p.ui, f.settings
     index = settings.items.find(glass)
     target = settings.layer,glass
     assert index>=0 and not settings.glare and not ui.clip
@@ -920,18 +1004,31 @@ def effects_check(session, glass, available, original_index):
         assert state and state.get("bloom") and state.get("raw_input"), (key,"Missing live Bloom preview")
         previous = preview.draws
         times = []
+        pending = None
+        latency = []
+        last_value = getattr(settings.items[index],prop)
         captures = []
         render = preview._render
         def watch(s,cache,*,warm=False):
+            nonlocal pending
             before = preview.draws
             render(s,cache,warm=warm)
             if s is state and not warm and preview.draws>before:
                 times.append(time.perf_counter())
+                if pending is not None:
+                    latency.append(1000*(times[-1]-pending))
+                    pending = None
                 if captures and captures[0] is None:
                     captures[0] = np.array(s["under_tex"].read(),dtype=np.float32,copy=True)
         preview._render = watch
         try:
-            yield from sweep(grip,-45,60)
+            for delay in sweep(grip,-45,60):
+                value = getattr(settings.items[index],prop)
+                if value!=last_value and pending is None:
+                    pending = time.perf_counter()
+                last_value = value
+                yield delay
+            assert latency and pending is None, (key, len(latency), pending)
             gaps = np.diff(times)*1000
             assert len(gaps)>=20 and max(gaps)<100, (key,len(gaps),max(gaps,default=0))
             captures.append(None)
@@ -964,10 +1061,12 @@ def effects_check(session, glass, available, original_index):
         changed = viewer()
         assert np.any(changed!=bloom) and np.any(raw!=session.mixer.base), key
         result["gestures"].append(dict(key=key,draws=preview.draws-previous,press_ms=round(press,2),
+            changes=len(latency),change_to_draw_ms=round(max(latency),2),
             p95_ms=round(float(np.percentile(gaps,95)),2),worst_ms=round(float(max(gaps)),2),
             release_ms=round(release,2),after_ms=round(max(after,default=0.),2),
             raw_max=float(np.max(np.abs(raw-expected)))))
-        del captures,raw,expected,changed
+        captures.clear()
+        del raw,expected,changed
     if stress:
         result["rapid"] = yield from rapid_glass(target,available)
     f.click(("light_reset",*target))
@@ -1002,6 +1101,7 @@ def curves_after_light(index):
     assert p._find(*q)[0] == ("graph",)
     before = viewer()
     groups = len(bpy.data.node_groups)
+    warmed = {id(state["stationary_tex"]) for _,state in p.drag_preview._ready.values()}
     item.light_glossy_direct = 215
     p.grade.sync(scene)
     busy = p.grade.busy()
@@ -1017,14 +1117,30 @@ def curves_after_light(index):
         gpu_frames += int(bool(ui.drag_preview and ui.drag_preview.get("curve_draw")))
         timings.append((time.perf_counter()-start)*1000)
     fallback = ui.curve_fallback
+    state = ui.drag_preview
+    reused = bool(state and id(state.get("stationary_tex")) in warmed)
     expected = json.dumps(ui.curve_data)
     start = time.perf_counter()
     f.g.exit(None, f.ctx, False)
+    release = (time.perf_counter()-start)*1000
     report = f.result["curves_after_light"] = dict(busy=busy, gpu_frames=gpu_frames, fallback=fallback,
-        p95_ms=round(float(np.percentile(timings, 95)), 2), worst_ms=round(max(timings), 2),
-        release_ms=round((time.perf_counter()-start)*1000, 2))
-    yield from settle()
+        reused_atlas=reused, worst_ms=round(max(timings), 2), release_ms=round(release, 2))
     assert gpu_frames and not fallback and item.curves == expected, report
+    # Read the settled GPU underlay outside the timed gesture. A local
+    # replay has bottom-up offsets within the full-frame CPU reference.
+    captured, = yield from capture_preview(state, "under_tex", wait_for_settle=True)
+    report["p95_ms"] = round(float(np.percentile(timings, 95)), 2)
+    session = f.ops.lighting_for(scene)
+    gain = item.light_glossy_direct/100.
+    raw = session.mixer.render_objects({index: {"glossy_direct": (gain,)*3}}, session.masks)
+    x0,y0 = state["offset"]
+    tex = state["under_tex"]
+    crop = raw[y0:y0+tex.height,x0:x0+tex.width]
+    actual = captured.reshape(crop.shape)
+    np.testing.assert_array_equal(actual[...,3],crop[...,3])
+    np.testing.assert_allclose(actual,crop,rtol=2e-6,atol=1e-6)
+    report["raw_max"] = float(np.max(np.abs(actual-crop)))
+    del state, raw, crop, actual, tex, captured
     assert len(bpy.data.node_groups) == groups, "Temporary curve leaked"
     assert not np.array_equal(before, viewer())
     ui.scroll = ui.scroll_max
@@ -1207,7 +1323,8 @@ def exercise():
     f.result["raw_max"] = float(np.max(np.abs(raw-expected)))
     assert np.array_equal(raw[...,3],expected[...,3])
     np.testing.assert_allclose(raw, expected, rtol=2e-6, atol=1e-6)
-    del expected, raw
+    del expected
+    raw = None
     assert all(getattr(it, prop) == 100. for it in settings.items if it.name != item.name)
     changed = viewer()
     assert np.array_equal(base[:, 3], changed[:, 3]), "Changed alpha"
@@ -1215,7 +1332,8 @@ def exercise():
     f.result["predicted_vs_commit"] = dict(max_abs=float(difference.max()), mean=float(difference.mean()),
                                            over_8bit=int(np.count_nonzero(difference.max(axis=1)>1/255)))
     assert np.isfinite(difference).all() and np.any(frames[0] != base)
-    del frames, difference
+    frames.clear()
+    del difference
     delta = np.max(np.abs(changed-base), axis=1)
     assert delta.max() > 1e-4, (chosen, delta.max())
     mask, (ys, xs) = session.masks[session.names.index(item.name)]
@@ -1350,4 +1468,4 @@ def exercise():
     f.result.update(reset_exact=True, bypass_exact=True, tint_changed=True, ok=True)
 
 
-f.steps = exercise()
+f.steps = trace_frames(exercise()) if stress else exercise()

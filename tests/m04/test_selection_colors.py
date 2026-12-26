@@ -19,6 +19,34 @@ mix_spec.loader.exec_module(mix)
 
 
 class SelectionColors(unittest.TestCase):
+    def test_hdr_crop_preserves_straight_keys_and_opaque_mixtures(self):
+        alpha = np.ones((6, 8), np.float32)
+        box = slice(1, 3), slice(2, 6)
+        alpha[box][0] = (1., .75, .5, .25)
+        source = np.array((2.25, .25, .0625), np.float32)
+        other = np.array((.25, 1., .5), np.float32)
+        coverage = np.ones((2, 4), np.float32)
+        coverage[1] = (1., .75, .5, .25)
+        raw = np.full((*alpha.shape, 3), 9., np.float32)
+        raw[box] = alpha[box][..., None] * source
+        raw[box][1] += (1. - coverage[1, :, None]) * (other - source)
+        passes = dict.fromkeys(mix.REQUIRED, (alpha,) * 3)
+        passes["Diffuse Color"] = tuple(raw.transpose(2, 0, 1))
+        mixer = mix.Mixer(SimpleNamespace(combined=(alpha,) * 4, passes=passes))
+        region = coverage, box
+        with patch.dict(sys.modules, {"selection_fixture": SimpleNamespace(selection_colors=colors)}):
+            self.assertEqual(mixer.palette(region), (tuple(source),))
+            for x in range(2, 6):
+                self.assertEqual(mixer.sample(region, x, 4), tuple(source))
+            self.assertEqual(mixer.sample(region, 4, 3), tuple((source + other) / 2))
+            self.assertIsNone(mixer.sample(region, 5, 3))
+        film = mixer.diffuse("Diffuse Color", (slice(3, 5), box[1]))
+        keys = colors.straighten(film[..., :3], film[..., 3])
+        np.testing.assert_array_equal(keys[1], np.broadcast_to(source, (4, 3)))
+        np.testing.assert_array_equal(keys[0], raw[box][1])
+        np.testing.assert_array_equal(mixer.diffuse("Diffuse Color", (slice(3, 5), box[1]))[::-1, :, :3],
+                                      raw[box])
+
     def test_partial_film_keys_and_raw_light_amplitude(self):
         # A mixed opaque pixel has fractional object coverage but full film alpha.
         alpha = np.array([[1., .5, .25, 1.], [0., 1.e-7, 1.e-6, 2.e-6]], np.float32)

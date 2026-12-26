@@ -149,8 +149,9 @@ def _inputs(pool, session, requests):
     for index, key, box in requests:
         x0, y0, x1, y1 = box
         pixels = (x1-x0)*(y1-y0)
-        for plane in SELECTION_PLANES if key == "selection" else (key,):
-            sizes[plane, box] = 16*pixels
+        if key is not None:
+            for plane in SELECTION_PLANES if key == "selection" else (key,):
+                sizes[plane, box] = 16*pixels
         sizes[index, box] = 4*pixels
     if sum(sizes.values()) > _INPUT_BYTES:
         raise MemoryError("Light preview input budget exceeded")
@@ -295,14 +296,19 @@ def warm_next(state, cache, session, index, keys):
     return True
 
 
-def warm(state, cache, session, index, key):
-    """Prime one visible term without changing the last mixed result."""
+def warm(state, cache, session, index, key, *, split=False):
+    """Prime one term, returning True if its RGB plane still needs a draw."""
     pool, work = _resources(state, cache, session)
     box = _crop(state, session, index)
     if box is None:
         return
     _program(cache, key in SELECTION_PLANES or key == "selection")
     _targets(work, 1)
+    if split and (index, box) not in pool["inputs"]:
+        # A curve grab may coincide with Blender starting a composite. Keep
+        # the large RGBA upload off that first frame, even on a cold GPU.
+        _inputs(pool, session, [(index, None, box)])
+        return True
     _inputs(pool, session, [(index, key, box)])
 
 

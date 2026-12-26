@@ -1159,7 +1159,9 @@ def set_curve(scene, stored, *, refresh=True, index=None):
             node["cf_curve"] = stored
         node.inputs["Factor"].default_value = 1.0  # setting a socket is what updates the tree
     if refresh:
-        request(scene)
+        # A global curve can finish Reset All. Only a single object's
+        # curve is independent of the other grading and lighting controls.
+        request(scene, ("curve", index) if index is not None else None)
 
 
 def _glowing(settings):
@@ -2158,9 +2160,9 @@ def _apply_edit(scene, handle):
     """Resolve RNA and current node references after undo."""
     if handle is None or not is_on(scene):
         return sync(scene)
-    if handle[0] == "light":
-        # A completed light gesture changes only the radiance delta. Resolve
-        # fresh RNA references after undo and let mixed requests use full sync.
+    if handle[0] in {"light", "curve"}:
+        # Resolve fresh RNA references after undo. Mixed requests are
+        # coalesced into a full sync by request().
         tree = tree_of(scene)
         if tree is None or tree.get("cf_graph_revision") != GRAPH_REVISION:
             return sync(scene)
@@ -2169,6 +2171,17 @@ def _apply_edit(scene, handle):
         if render is None or output is None or tree.get("cf_stack") != _stack_key(settings, render):
             return sync(scene)
         nodes = {node.name: node for node in tree.nodes}
+        if handle[0] == "curve":
+            i = handle[1]
+            if not 0 <= i < len(settings.items):
+                return sync(scene)
+            shared = ("Log In", "Log Out", "Log Scale", "Log Unscale", "Contrast", "Gamma", "Offset", "Curves")
+            local = ("Levels", "Levels Middle", "Curves", "Levels Mix")
+            if (FRAME not in nodes or any(PREFIX + name not in nodes for name in shared)
+                    or any(PREFIX + f"{name} {i}" not in nodes for name in local)):
+                return sync(scene)
+            _sync_levels(nodes, settings.items[i], i)
+            return _sync_log(nodes, settings)
         if (FRAME not in nodes or any(PREFIX + name not in nodes for name in
                 ("Glare", "Glare Add", "Straight")) or
                 any(PREFIX + f"Factor {i}" not in nodes for i in range(len(settings.items)))):

@@ -7259,6 +7259,16 @@ def _preview_can_warm(context,view):
 
 
 def _warm_after_layout(context):
+    if (ui.press and ui.press[0] in {"graph","curve_field"} and getattr(ui,"curve_scene",None)
+            and ui.curve_retry_until and ui.curve_retry_until!=getattr(ui,"curve_primed",None)
+            and not ui.drag_preview and grade.busy()
+            and ui.curve_scene==(context.scene.name,context.scene.session_uid)):
+        ui.curve_primed=ui.curve_retry_until
+        try:
+            if drag_preview.prime_curve_light(context.scene,ui.curve_owner,_gpu):
+                ui.curve_primed=None
+        except (RuntimeError,ValueError,ImportError,MemoryError,BufferError) as exc:
+            print("CryptoFiner curve preparation unavailable:",exc)
     if ui.press or getattr(ui,"drag_preview",None) or not grade.is_on(context.scene):
         return
     if not _preview_can_warm(context,ui):

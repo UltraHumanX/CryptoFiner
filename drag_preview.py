@@ -489,6 +489,63 @@ def _curve_target(state,settings,path):
     state['curve_target']=settings.items[index].name if index is not None else None
 
 
+def prime_curve_light(scene,index,cache):
+    """Upload the changed pass while the curve timer waits for the Viewer."""
+    from . import light_preview
+    session=ops.lighting_for(scene)
+    if session is None:return
+    entry=_ready.get('local') if index is not None else None
+    if not entry or entry[0][0][2]!=('mask',index):
+        entry=_ready.get('global')
+    if not entry:return
+    key,state=entry
+    if (key[0][:2]!=(scene.session_uid,ops.mask_map_version) or not state.get('fixed')
+            or not state.get('raw_input') or state.get('feather_tiles')):
+        return
+    for edit in grade.light_edits(scene.crypto_color):
+        owner,term,_=edit
+        if term!='selection' and edit not in state['light_edits']:
+            state.setdefault('light_base_tex',state['under_tex'])
+            return light_preview.warm(state,cache,session,owner,term,split=True)
+
+
+def _curve_after_light(scene,viewer,key):
+    """Recalibrate a warmed replay after a light-only commit, outside the draw callback."""
+    from . import raw_preview
+    if ops.raw_preview_source is None or not viewer.has_data or ops.lighting_for(scene) is None:
+        return
+    slots=('global',) if key[0][2]==('picture',) else ('local','global')
+    for slot in slots:
+        entry=_ready.get(slot)
+        if entry is None:continue
+        prior,state=entry
+        # Blender 5.3 may run the additional settle job scheduled by grade.
+        jobs=key[1]-prior[1]
+        if (prior[0][:2]!=key[0][:2] or prior[0]!=key[0] and not is_global_adjustment(state)
+                or jobs not in (1,2) or key[2]-prior[2]!=jobs or not state.get('fixed')
+                or not state.get('raw_input') or state.get('feather_tiles') or 'released' in state
+                or state.get('viewer_key',())[-2:]!=(viewer.session_uid,tuple(viewer.size))):
+            continue
+        signature=_signature(scene)
+        # Light edits are the final prefix field. Everything baked into the
+        # texture atlas, the curve tables and the numeric uniforms must match.
+        prefix=signature[0]
+        if (state.get('grade_prefix')!=prefix[:-1] or state['light_edits']==prefix[-1]
+                or state['grain']!=signature[1]/100
+                or state['fixed']!=_static_inputs(scene,raw_preview.key(scene),signature)):
+            continue
+        x,y=state['offset']
+        w,h=state['output'].width,state['output'].height
+        pixels=_viewer_pixels(scene,viewer)[y:y+h,x:x+w]
+        del _ready[slot]
+        state.pop('raw_previous_tex',None)
+        state.pop('shown',None)
+        state.update(base=pixels,light_start=prefix[-1],light_edits=prefix[-1],
+                     revision=key[1],viewer_key=_viewer_key(scene,viewer),prepared=False,
+                     current=None,control=True,adjustment='curves')
+        return state
+
+
 def begin(context, ui, g, path=None, *, adjustment=None, all_objects=False, targets=(), use_ready=True, ready_only=False):
     global _reuse
     ui.drag_preview = None
@@ -568,6 +625,17 @@ def begin(context, ui, g, path=None, *, adjustment=None, all_objects=False, targ
                     full['raw_revision']+=1
                 ui.drag_preview=full
                 return
+        if adjustment=='curves':
+            # The curve timer retries when the Viewer settles. Do not evict
+            # that gesture's immutable inputs while the job is in flight.
+            if grade.busy():return
+            if ready_now is None or ready_now[0]!=key:
+                state=_curve_after_light(scene,viewer,key)
+                if state is not None:
+                    _reuse=None
+                    _curve_target(state,settings,path)
+                    ui.drag_preview=state
+                    return
         _prune_ready(scene)
         slot=_ready_slot(key)
         ready=_ready.pop(slot,None)
@@ -2103,6 +2171,7 @@ def warmup(context,ui,cache,*,global_only=False,blend_path=None):
         if state.get('raw_input'):
             signature=_signature(scene)
             state['fixed']=_static_inputs(scene,colorspace,signature)
+            state['grade_prefix']=signature[0][:-1]
             state['snapshot']=(colorspace,signature) if not state['fixed'] else None
         state['viewer_key']=_viewer_key(scene,viewer)
         _ready[slot]=(key,state)
@@ -2324,6 +2393,9 @@ def _render(state,cache,*,warm=False):
         cache[program]=_shader(False,uv,state['colorspace'] if raw else None)
     if 'output' not in state:
         _upload(state,cache,warm=warm)
+    elif 'base' in state:
+        # The retry timer can read the Viewer but only a draw may upload it.
+        state['base_tex']=_texture(state.pop('base'))
     if raw and 'light_edits' in state:
         _light_input(state,cache)
     w,h=state['output'].width,state['output'].height
