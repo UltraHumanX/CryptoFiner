@@ -208,7 +208,6 @@ class State:
             "settings": False,"legacy":False, "mask_tune": True, "mask_levels": False, "mask_selection": False, "mask_gradients": False}
     wipe_zone = None
     wipe = None  # where the line of Before / After is, 0 to 1 across the frame; None when it is off
-    compare_view = 0
     inspecting = False
     image_cursor = None
     wipe_pixels = None  # the picture without corrections, bottom row first
@@ -459,29 +458,12 @@ def _wipe_shader():
     info, iface = _rect_shader_info("wipe")
     info.push_constant("VEC4", "dark")
     info.push_constant("VEC4", "light")
-    info.push_constant("VEC4", "params")  # divider, checker size, diagnostic, difference gain
+    info.push_constant("VEC2", "params")  # divider and checker size
     info.sampler(0, "FLOAT_2D", "before")
-    info.sampler(1, "FLOAT_2D", "gradedImage")
     return _finish_rect_shader("wipe", info, iface, """
 void main() {
     vec2 uv = (vPos - rect.xy) / rect.zw;
     fragColor = vec4(0.0);
-    if (params.z > 0.5) {
-        ivec2 extent = textureSize(gradedImage, 0);
-        ivec2 at = ivec2(floor(uv * vec2(extent)));
-        if (any(lessThan(at, ivec2(0))) || any(greaterThanEqual(at, extent))) return;
-        vec4 graded = texelFetch(gradedImage, at, 0);
-        vec3 value = vec3(clamp(graded.a, 0.0, 1.0));
-        if (params.z > 1.5) {
-            // PNG is straight display RGB. The raw Viewer is already
-            // premultiplied. Compare both over black before display encoding.
-            vec4 clean = texelFetch(before, at, 0);
-            vec3 original = clean.rgb * clamp(clean.a, 0.0, 1.0);
-            value = abs(graded.rgb - original) * params.w;
-        }
-        fragColor = vec4(pow(clamp(value, 0.0, 1.0), vec3(2.2)), 1.0);
-        return;
-    }
     if (uv.x < 0.0 || uv.y < 0.0 || uv.x > 1.0 || uv.y > 1.0 || vPos.x > params.x) {
         return;
     }
@@ -503,57 +485,18 @@ def _wipe_texture():
     if ui.wipe_pixels is None:
         return None
     version=ui.region,ui.wipe_version
-    # Keep the original Wipe footprint. A magnified difference needs an
-    # unrounded reference, which can also serve Wipe until Compare closes.
-    full=ui.compare_view==2
-    if _gpu.get("wipe_version") not in ((version,True),(version,full)):
+    if _gpu.get("wipe_version") != version:
         height, width = ui.wipe_pixels.shape[:2]
         data = gpu.types.Buffer("FLOAT", width * height * 4, ui.wipe_pixels.ravel())
-        _gpu["wipe_texture"] = gpu.types.GPUTexture((width, height), format="RGBA32F" if full else "RGBA16F", data=data)
-        _gpu["wipe_version"] = (version,full)
+        _gpu["wipe_texture"] = gpu.types.GPUTexture((width, height), format="RGBA16F", data=data)
+        _gpu["wipe_version"] = version
     return _gpu["wipe_texture"]
 
 
-def _compare_texture(context):
-    """Share a settled Viewer upload and never hold a prediction as the result."""
-    scene=context.scene
-    if (ops.reading or ops.rendering() or grade.busy() or ui.wipe_read!=ops.read_count
-            or (ui.press and ui.press[0] in DRAG_KEYS and ui.press[0] not in WINDOW_DRAGS)
-            or getattr(ui,"drag_preview",None)):
-        return None
-    if ui.compare_view==2 and ui.wipe_source!=ops._pass_source(scene):return None
-    image=context.space_data.image
-    if not _raw_viewer(scene,image):return None
-    key=drag_preview._viewer_key(scene,image)
-    w,h=key[-1]
-    if not w or not h or ui.wipe_pixels is None or ui.wipe_pixels.shape[:2]!=(h,w):
-        return None
-    cached=_gpu.get("compare_frame")
-    if cached and cached[0]==key:return cached[1]
-    texture=drag_preview._viewer_region(scene,image,0,0,w,h,full=True)
-    if grade.busy() or key!=drag_preview._viewer_key(scene,image):return None
-    _gpu["compare_frame"]=key,texture
-    return texture
-
-
 def _clear_compare(view):
-    view.wipe=view.wipe_pixels=view.wipe_zone=view.wipe_source=view.wipe_timer=None
-    view.compare_view=0
-    for key in ("wipe_texture","wipe_version","compare_frame"):_gpu.pop(key,None)
-
-
-def _set_compare_view(scene,index):
-    if ui.wipe is None or index not in (0,1,2):return
-    if index and not grade.is_on(scene):
-        _say("Open the graded Viewer first")
-        return
-    ui.compare_view=index
-    ui.wipe_zone=None
-    if index:
-        ui.feedback=tuple(row for row in ui.feedback if row[4]!="A01")
-    else:
-        _gpu.pop("compare_frame",None)
-        ui.anim.reset_track("compare_y")
+    view.wipe = view.wipe_pixels = view.wipe_zone = view.wipe_timer = None
+    _gpu.pop("wipe_texture", None)
+    _gpu.pop("wipe_version", None)
 
 
 def _load_wipe(scene):
@@ -568,7 +511,6 @@ def _load_wipe(scene):
         ui.wipe_pixels = np.ascontiguousarray(ops._load_display(path)[::-1])
     ui.wipe_version += 1
     ui.wipe_read = ops.read_count
-    ui.wipe_source = ops._pass_source(scene)
     return True
 
 
@@ -601,7 +543,6 @@ def _toggle_wipe(scene):
         _say("Render first (F12)")
         return
     ui.anim.reset_track("compare_y")
-    ui.compare_view = 0
     ui.wipe_zone = None
     ui.wipe = 0.5
     _feedback("A01")
@@ -624,45 +565,30 @@ def _frame_on_screen(context):
     return -u0*w,-v0*h,(1-u0)*w,(1-v0)*h
 
 
-def _draw_wipe(c, context, preview=None):
-    """Return True only when a diagnostic replaces the usual canvas overlays."""
-    if ui.wipe is None:return False
-    mode=ui.compare_view
-    if mode:
-        ui.wipe_zone=None
-        if preview is not None:return False
-        try:
-            graded=_compare_texture(context)
-            if graded is None:return False
-            texture=graded if mode==1 else _wipe_texture()
-        except (RuntimeError,ValueError,BufferError,MemoryError,ReferenceError):
-            _set_compare_view(context.scene,0)
-            _say("Compare preview unavailable")
-            return False
-        ui.uv_hit=ui.image_move=None
-    else:
-        texture=graded=_wipe_texture()
-    if texture is None:return False
+def _draw_wipe(c, context):
+    if ui.wipe is None:
+        return
+    texture = _wipe_texture()
+    if texture is None:
+        return
     x0, y0, x1, y1 = _frame_on_screen(context)
-    if x1<=x0 or y1<=y0:return False
+    if x1 <= x0 or y1 <= y0:
+        return
     theme = context.preferences.themes[0].user_interface
     shader = _wipe_shader()
     gpu.state.blend_set("ALPHA")
     shader.bind()
     shader.uniform_float("size", (c.width, c.height))
-    offset=.5 if mode else 0.
-    shader.uniform_float("rect", (x0+offset, y0+offset, x1 - x0, y1 - y0))
+    shader.uniform_float("rect", (x0, y0, x1 - x0, y1 - y0))
     shader.uniform_float("dark", (*theme.transparent_checker_primary, 1.0))
     shader.uniform_float("light", (*theme.transparent_checker_secondary, 1.0))
-    shader.uniform_float("params", (x0 + (x1 - x0) * ui.wipe, drag_preview.checker_size(theme), float(mode), 4.))
+    shader.uniform_float("params", (x0 + (x1 - x0) * ui.wipe, drag_preview.checker_size(theme)))
     shader.uniform_sampler("before", texture)
-    shader.uniform_sampler("gradedImage",graded)
     _gpu["wipe_quad"].draw(shader)
-    return bool(mode)
 
 
 def _draw_wipe_line(c, context):
-    if ui.wipe is None or ui.compare_view:
+    if ui.wipe is None:
         ui.wipe_zone=None
         return
     u = c.u
@@ -1658,10 +1584,10 @@ def _hex(rgb):
     return "#%02X%02X%02X" % tuple(int(round(min(max(v, 0.0), 1.0) * 255)) for v in rgb)
 
 
-def _color_chip(c,key,rgb,x,y,d,*,owner=None,edge=None):
+def _color_chip(c,key,rgb,x,y,d,*,owner=None):
     """Same animated swatch for compact controls and full HEX fields."""
     box=_grip_box(c,key,x,y,d,d,owner=owner)
-    c.shape(*box,(*rgb,1.),min(box[2:])/2,edge=edge,edge_w=c.u if edge else 0.)
+    c.shape(*box,(*rgb,1.),min(box[2:])/2)
 
 
 def _color_thumb(c,key,g,x,y,d):
@@ -2236,7 +2162,7 @@ def _gradient(c, settings, base, which, number):
         _stop_percent(c,pos_key,x+3*u,y,46,position,("Position","%.1f%%"))
         c.shape(x+55*u,y+13*u,2*u,6*u,FAINT,u)
         dot=("stopcolor",)+path+(which,)
-        _color_chip(c,dot,rgb,x+65*u,y+8*u,16*u,edge=MUTED)
+        _color_chip(c,dot,rgb,x+65*u,y+8*u,16*u)
         code=("stophex",)+path+(which,)
         hot=_ease((ui.region,"hot",code),float(c.hovered(code)))
         label=_hex(rgb)
@@ -2636,8 +2562,7 @@ def _selection_controls(c,settings):
                 radius=10*u
                 if source==rgb:
                     c.shape(cx-14*u,cy-14*u,28*u,28*u,PANEL,14*u,edge=TEXT,edge_w=1.5*u)
-                _color_chip(c,key,selection_colors.display(rgb),cx-radius,cy-radius,2*radius,
-                            edge=_hover(c,key,TRACK,MUTED))
+                _color_chip(c,key,selection_colors.display(rgb),cx-radius,cy-radius,2*radius)
                 c.hit(key,x,c.y,step,row)
             _pipette(c,c.x1,cy-12*u,("selection_pick",*target))
         if rule is None:
@@ -2819,7 +2744,7 @@ def _field(c,x,y,w,label,key,rgb=None):
     transitioning=opened or bool(closing and closing[0]==key)
     _field_shell(c,key,x,y,w,fill,edge,None if blend_mode else motion.Button.DROPDOWN)
     if rgb is not None:
-        _color_chip(c,("thumb",)+key,rgb,x+w-31*u,y+7*u,24*u,owner=key,edge=(*TEXT[:3],.18))
+        _color_chip(c,("thumb",)+key,rgb,x+w-31*u,y+7*u,24*u,owner=key)
     pad=14*u
     muted=rgb is None and (label=="Select preset" or (ui.box and x<ui.box[0]))
     c.text(x+pad,y+14*u,c.fit(label,w-pad-32*u),MUTED if muted else TEXT)
@@ -3724,14 +3649,9 @@ def _footer(c, settings):
             c.y=bottom
             c.alpha=inherited
     _gap(c,design.OPTION_GAP)
-    if c.dry:c.measure_reveal("compare_modes",ui.wipe is not None)
-    modes=c.ranges["compare_modes"][0]
-    h=(design.FOOTER_HEIGHT+modes*design.TOOL_ACTION_STEP)*u
+    h=design.FOOTER_HEIGHT*u
     c.shape(c.px,c.y-h,c.pw,h,PANEL,design.PANEL_RADIUS*u)
     _gap(c,design.HEADER_INSET)
-    for _ in _reveal(c,"compare_modes"):
-        _pills(c,("compare_view",),("Wipe","Alpha","Diff ×4"),ui.compare_view)
-        _gap(c,design.GROUP_INSET)
     _gap(c,design.ACTION_HEIGHT)
     w=(width-2*gap)/3
     for i,(label,key) in enumerate((("Compare","compare"),("Copy","copy_image"),("Save","save"))):
@@ -4664,8 +4584,6 @@ def _control_tip(key,settings):
                 "object_tool":"Edit top visible fill"}
         return prefix[kind]+" · "+settings.items[key[1]].name
     if kind=="selection_swatch":return "Source color · "+_hex(selection_colors.display(key[-1]))
-    if kind=="compare_view":return ("Drag the divider to compare","White is opaque · Black is transparent",
-                                    "Absolute RGB difference on black · Amplified 4×")[key[1]]
     if kind in {"slider","slider_number"} and key[-1]=="g_offset":
         return "Add the same amount to all RGB channels, including shadows"
     return _light_tip(key,settings) or _TIPS.get(kind)
@@ -5960,7 +5878,7 @@ def _advanced_body(c,target,path,item,rows,setup,message,footer,session):
         c.x0,c.x1=left,right
         swatch=("light_color",*target,k)
         rgb=tuple(getattr(item,"light_color_"+k))
-        _color_chip(c,swatch,rgb,c.x0-u,c.y+4*u,18*u,edge=_hover(c,swatch,TRACK,MUTED))
+        _color_chip(c,swatch,rgb,c.x0-u,c.y+4*u,18*u)
         c.hit(swatch,c.x0-4*u,c.y,24*u,design.NUMBER_HEIGHT*u)
         c.alpha=inherited
         x=right-d+4*u
@@ -7563,7 +7481,7 @@ def _canvas_overlays(c,context,settings):
     if drawn is None:drawn=_draw_blend(context,c)
     _draw_background(c, context, drawn)
     ui.uv_hit=ui.image_move=None
-    if _draw_wipe(c,context,drawn):return
+    _draw_wipe(c,context)
     if drawn is None:_draw_clip(c, context)
     if _show_selection_mask(c,context,settings) or ui.inspecting:return
     ui.image_move=ui.inspector if _uv_frame(context,settings,ui.inspector) is not None else None
@@ -7729,7 +7647,7 @@ def _expanded_panel(c,context,settings,right,top,fold,compact_h,phase):
         if not c.in_motion and c.ranges[focus][0]>=1 and at_target:ui.reveal=None
     px,top=_main_frame(c,right,top,height,phase)
     opacity=_body_visibility(fold)
-    tray=design.FOOTER_HEIGHT+design.OPTION_GAP+design.TOOL_ACTION_STEP*c.ranges["compare_modes"][0]
+    tray=design.FOOTER_HEIGHT+design.OPTION_GAP
     main_h=ui.box[3]-tray*u*opacity
     y=ui.box[1]
     c.shape(px,top-main_h,w,main_h,PANEL,min(main_h,compact_h)/2)
@@ -8141,11 +8059,6 @@ def _act(context, key):
     settings = scene.crypto_color
     kind = key[0]
     if kind=="light_solo":return
-    if kind=="compare_view":
-        if ui.wipe is not None:
-            _set_compare_view(scene,key[1])
-            _kick_bubble(("compare_view",))
-        return
     item = None
     if settings.index < len(settings.items):
         item = settings.items[settings.index]
@@ -8670,7 +8583,7 @@ def _begin_panel_edit(context, key):
     # A default or legacy scene may have no compositor yet. Drawing the
     # editor must never change scene data or touch a running render.
     if not key or key[0] in WINDOW_DRAGS or key[0] in {"side_fold","wheel_fold","fold","passes","install_update","dismiss_version","render_now","notice_action","section",
-                              "open_dir","tophotoshop","copy_image","save","compare","compare_view","selection_show","light_solo"}:
+                              "open_dir","tophotoshop","copy_image","save","compare","selection_show","light_solo"}:
         return True
     scene=context.scene
     if grade.is_on(scene):
@@ -8839,7 +8752,7 @@ class CCB_GT_panel(bpy.types.Gizmo):
         if not _panel_ready(context):return -1
         x, y = location
         if ui.pointer!=(x,y):ui.image_cursor=None
-        if (ui.wipe is not None and not ui.compare_view and ui.pointer!=(x,y) and
+        if (ui.wipe is not None and ui.pointer!=(x,y) and
                 (_inside(ui.wipe_zone,x,y) or _inside(ui.wipe_zone,*ui.pointer))):
             context.area.tag_redraw()
         ui.pointer=(x,y)

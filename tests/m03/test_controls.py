@@ -1003,6 +1003,10 @@ class ControlTests(unittest.TestCase):
                     c=Canvas(u,self.ui)
                     c.x0,c.x1=20*u,340*u
                     self.p._color_row(c,key,(.2,.4,.6))
+                    chip, = [call for call in c.calls if call[0]=="shape" and call[1][4]==(.2,.4,.6,1.)]
+                    self.assertEqual(len(chip[1]), 6)
+                    self.assertNotIn("edge", chip[2])
+                    self.assertNotIn("edge_w", chip[2])
                     self.assertEqual(c.calls[-1],("hit",(key,c.x1-170*u,c.y+3*u,170*u,38*u)))
                     self.assertIn("#336699",[a[1][2] for a in c.calls if a[0]=="text"])
 

@@ -342,7 +342,14 @@ def mix(state, cache, session, edits):
             shader, quad = _program(cache, key == "selection")
             target, fb = targets[n % 2]
             with fb.bind():
-                gpu.state.viewport_set(0, 0, base.width, base.height)
+                # Only the last term changed. Its previous target still holds
+                # the identical prefix outside this box. The shader fetches by
+                # absolute fragment coordinates, including in an offset viewport.
+                if (n == start == len(visible) - 1 and len(old) == len(visible)
+                        and old[n][3] == box and gpu.platform.backend_type_get() == "VULKAN"):
+                    gpu.state.viewport_set(box[0]-x, box[1]-y, box[2]-box[0], box[3]-box[1])
+                else:
+                    gpu.state.viewport_set(0, 0, base.width, base.height)
                 shader.bind()
                 shader.uniform_sampler("previousImage", source)
                 shader.uniform_sampler("coverageMap", inputs[index, box][1])

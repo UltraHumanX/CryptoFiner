@@ -163,18 +163,10 @@ def exercise():
     reference=viewer()
     p._toggle_wipe(scene)
     yield .6
-    divider=ui.wipe
-    for mode,name in ((1,"alpha"),(2,"difference"),(0,"wipe-restored")):
-        f.click(("compare_view",mode))
-        yield from capture(name)
-        assert ui.compare_view==mode and ui.wipe==divider
-        assert np.array_equal(reference,viewer()),name
-        if mode:
-            assert not ui.wipe_zone and not any(k==("wipe",) for k,*_ in ui.hits)
-            assert p._gpu["compare_frame"][0]==p.drag_preview._viewer_key(scene,f.ops.viewer_image())
-        else:assert ui.wipe_zone
+    assert ui.wipe == .5 and ui.wipe_zone and any(k == ("wipe",) for k,*_ in ui.hits)
+    assert np.array_equal(reference, viewer())
     p._toggle_wipe(scene)
-    assert "compare_frame" not in p._gpu
+    assert ui.wipe is None and "wipe_texture" not in p._gpu
     action("tab",1)
     section("mask_levels")
     yield .7

@@ -106,13 +106,19 @@ class LayoutTests(unittest.TestCase):
             actions[key]=(x,x+w,size,kw.get("hit",True))
         self.p.update(_action_atom=action, _hover=Mock(), _text_button=Mock(), _copy_shimmer=Mock(),
                       design=NS(TYPE_BODY=15,HEADER_INSET=16,PANEL_RADIUS=36,OPTION_GAP=4,
-                                FOOTER_HEIGHT=108,TOOL_ACTION_STEP=48,ACTION_HEIGHT=40), WIDTH=360,
+                                FOOTER_HEIGHT=108,ACTION_HEIGHT=40), WIDTH=360,
                       FILLED=1, ACCENT_HOT=2, ROW=3, TEXT=4, FAINT=5, TEXT_DOWN=6, ON_WHITE=7,
                       PILL=0, PANEL=0)
         for u in (.65,1.,1.75,2.):
             c=NS(u=u,px=10,pw=360*u,y=800,shape=Mock(),hit=Mock(),apply=True,progress=1.,
-                 dry=False,add=False,wave=0.,alpha=1.,ranges={"compare_modes":(0,0)})
+                 dry=False,add=False,wave=0.,alpha=1.)
             self.p["_footer"](c,self.settings)
+            bottom = c.y
+            self.ui.wipe = .5
+            c.y = 800
+            self.p["_footer"](c,self.settings)
+            self.assertEqual(c.y, bottom)
+            self.ui.wipe = None
             self.p["_add_button"](c,("mask",0))
             copy,paste,add=(actions[key] for key in (("copy_adj",),("paste_adj",),("addlayer","mask",0)))
             self.assertAlmostEqual(copy[0],add[0])

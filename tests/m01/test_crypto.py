@@ -41,6 +41,16 @@ with patch.object(crypto.exr,"read_file",return_value=b""), \
      patch.object(crypto.exr,"_read_validated",return_value=channels) as batch:
     for backend in (native.lib,None):
         native.lib = backend
+        # Two empty blocks, then one valid sample on the last row of the rank.
+        ids = np.full((513, 3), key, np.uint32).view(np.float32)
+        coverage = np.zeros_like(ids)
+        coverage[12] = (np.nan, np.inf, -.5)
+        coverage[-1, 1] = .25
+        checks = []
+        sparse, = native.masks({"id": ids, "cov": coverage}, [("id", "cov")], {}, 1,
+                               crypto._counted, lambda: checks.append(True))
+        assert sparse["offset"] == (512, 1) and len(checks) == 3 * 3 + 1
+        np.testing.assert_array_equal(sparse["mask"], [[.25]])
         assert crypto.mmh3_32(b"",42) == 0x087fcd5c
         parse.reset_mock()
         batch.reset_mock()
@@ -197,5 +207,56 @@ def check_replay_factors(session, decoded, gradient):
         assert session.preview_factors["Box"][0] == 2. and prefix[2]["Box"][0] == 2.
 
 
+def check_feather():
+    """Compare strip filtering to a whole-image Gaussian including real image boundaries."""
+    gradient = importlib.import_module("cf_fixture.gradient_mask")
+    rng = np.random.default_rng(855)
+    alpha = rng.random((277, 517), dtype=np.float32)[::-1]
+    alpha[::9, ::3] = 0.
+    for window in (np.s_[0:277, 0:517], np.s_[9:277, 17:505], np.s_[2:3, 516:517]):
+        mask = rng.random(alpha[window].shape, dtype=np.float32)
+        factor, bounds = gradient.factor(mask, window, alpha, 0.)
+        factor.setflags(write=False)
+        base = np.zeros_like(alpha)
+        np.divide(mask, alpha[window], where=alpha[window] != 0, out=base[window])
+        np.clip(base, 0, 1, out=base)
+        for feather in (0., .125, 1., 1.25, 2., 6., 12.):
+            image = base
+            radius = int(np.ceil(feather))
+            if radius:
+                weights = np.exp(-4.5 * (np.arange(-radius, radius+1) / feather)**2)
+                weights = (weights / weights.sum()).astype(np.float32)
+                for axis in (1, 0):
+                    padded = np.pad(image, [(radius, radius) if i == axis else (0, 0)
+                                            for i in range(2)], mode="edge")
+                    image = np.zeros_like(base)
+                    for i, weight in enumerate(weights):
+                        samples = padded[i:i+277, :] if axis == 0 else padded[:, i:i+517]
+                        image += weight * samples
+            actual = np.zeros_like(base)
+            blurred, region = gradient.blur_normalized(factor, bounds, alpha.shape, feather)
+            actual[region] = blurred
+            assert actual.tobytes() == image.tobytes(), (window, feather)
+        assert factor.tobytes() == base[window].tobytes()
+        for invalid in (-1., 12.1, np.inf, np.nan):
+            assert gradient.blur_normalized(factor, bounds, alpha.shape, invalid) is None
+
+
+def check_rule_colours():
+    # Equal-valued Blender floats and NumPy scalars can round differently.
+    # The cache must also track edits to a mutable source and evict old colours.
+    colour = [.125, .375, .75]
+    for dtype in (float, np.float32, np.float64, float):
+        for i in range(300):
+            colour[0] = dtype(i / 256)
+            colour[1:] = [dtype(.375), dtype(.75)]
+            reference = crypto.oklab(crypto.srgb_to_linear([min(max(x, 0.), 1.) for x in colour]))
+            assert crypto._display_lab(*colour) == reference
+            assert crypto.oklab_distance(colour, tuple(colour)) == 0.
+    assert crypto._display_lab.cache_info().currsize <= 256
+
+
+check_rule_colours()
+check_feather()
 check_light_worker()
 print("M01 crypto PASS")

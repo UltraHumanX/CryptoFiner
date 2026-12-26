@@ -27,6 +27,67 @@ fn separate(reads: &[(usize, usize)], writes: &mut [(usize, usize)]) -> bool {
             .any(|&w| reads.iter().any(|&r| overlaps(r, w)))
 }
 use std::slice::{from_raw_parts as read, from_raw_parts_mut as write};
+
+// SSE2 is baseline on x86-64. The caller validates both disjoint n-byte spans.
+#[cfg(target_arch = "x86_64")]
+unsafe fn undo_zip_sse2(p: *const u8, q: *mut u8, n: usize) {
+    use std::arch::x86_64::*;
+    #[inline]
+    unsafe fn scan(p: *const u8, carry: &mut __m128i) -> __m128i {
+        let mut v = _mm_loadu_si128(p.cast());
+        v = _mm_add_epi8(v, _mm_slli_si128::<1>(v));
+        v = _mm_add_epi8(v, _mm_slli_si128::<2>(v));
+        v = _mm_add_epi8(v, _mm_slli_si128::<4>(v));
+        v = _mm_add_epi8(v, _mm_slli_si128::<8>(v));
+        // Subtracting 128 per delta affects only odd-length prefixes modulo 256.
+        v = _mm_xor_si128(v, _mm_set1_epi16(128));
+        v = _mm_add_epi8(v, *carry);
+        let last = _mm_shufflehi_epi16::<255>(_mm_unpackhi_epi8(v, v));
+        *carry = _mm_shuffle_epi32::<255>(last);
+        v
+    }
+
+    let pairs = n / 2;
+    let half = n - pairs;
+    // The odd stream continues the same predictor. Its initial value depends
+    // on the sum of all even-stream deltas, including a possible extra byte.
+    let mut sums = _mm_setzero_si128();
+    let mut i = 0;
+    while i + 16 <= half {
+        sums = _mm_add_epi8(sums, _mm_loadu_si128(p.add(i).cast()));
+        i += 16;
+    }
+    let sums = _mm_sad_epu8(sums, _mm_setzero_si128());
+    let mut seed = _mm_cvtsi128_si32(_mm_add_epi64(sums, _mm_srli_si128::<8>(sums))) as u8;
+    if half % 2 == 0 {
+        seed ^= 128;
+    }
+    for j in i..half {
+        seed = seed.wrapping_add(*p.add(j));
+    }
+    let mut even = _mm_set1_epi8(-128);
+    let mut odd = _mm_set1_epi8(seed as i8);
+    i = 0;
+    while i + 16 <= pairs {
+        let a = scan(p.add(i), &mut even);
+        let b = scan(p.add(half + i), &mut odd);
+        _mm_storeu_si128(q.add(2 * i).cast(), _mm_unpacklo_epi8(a, b));
+        _mm_storeu_si128(q.add(2 * i + 16).cast(), _mm_unpackhi_epi8(a, b));
+        i += 16;
+    }
+    let mut a = _mm_cvtsi128_si32(even) as u8;
+    let mut b = _mm_cvtsi128_si32(odd) as u8;
+    for j in i..pairs {
+        a = a.wrapping_add(*p.add(j)).wrapping_sub(128);
+        b = b.wrapping_add(*p.add(half + j)).wrapping_sub(128);
+        *q.add(2 * j) = a;
+        *q.add(2 * j + 1) = b;
+    }
+    if half != pairs {
+        *q.add(n - 1) = seed;
+    }
+}
+
 #[no_mangle]
 pub unsafe extern "C" fn undo(p: *const u8, q: *mut u8, n: usize) {
     std::panic::catch_unwind(move || {
@@ -34,6 +95,10 @@ pub unsafe extern "C" fn undo(p: *const u8, q: *mut u8, n: usize) {
             return ();
         }
 
+        #[cfg(target_arch = "x86_64")]
+        if n >= 32 {
+            return undo_zip_sse2(p, q, n);
+        }
         let mut sum = 128u8;
         for (i, &v) in read(p, n).iter().enumerate() {
             sum = sum.wrapping_add(v).wrapping_sub(128);

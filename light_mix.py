@@ -238,15 +238,21 @@ class Mixer:
                 rows = slice(y, y + self._rows)
                 w, a = weight[rows], alpha[rows]
                 select = (w >= .99) & (a >= .99) if interior else (w > 0) & (a > 0)
-                n = np.count_nonzero(select)
-                if not n:
+                columns = np.flatnonzero(select.any(axis=0))
+                if not len(columns):
                     continue
                 denominator += np.abs(combined[rows, :, :3][select]).sum(dtype=np.float64)
-                region = slice(ys.start + y, min(ys.stop, ys.start + y + self._rows)), xs
+                # Trim only completely empty columns at either end of this strip.
+                # The selected samples and the reduction order stay identical.
+                left, right = columns[0], columns[-1] + 1
+                select = select[:, left:right]
+                region = (slice(ys.start + y, min(ys.stop, ys.start + y + self._rows)),
+                          slice(xs.start + left, xs.start + right))
                 for (key, c), (light, tint) in self._planes.items():
                     values = light[::-1][region][select].astype(np.float64)
                     if tint is not None:
                         values *= tint[::-1][region][select]
-                    sums[key] += np.abs(values).sum()
+                    np.abs(values, out=values)
+                    sums[key] += values.sum()
             result.append({k: float(v / denominator) if denominator else 0. for k, v in sums.items()})
         return result

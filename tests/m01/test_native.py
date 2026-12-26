@@ -44,6 +44,31 @@ assert (u == 77).all() and (f == 77).all()
 assert lib.murmur(None, 1, 42) == 0
 assert lib.murmur(b"", 0, 42) == 0x087FCD5C
 
+
+def undo_reference():
+    # One predictor spans both halves. Check every tail and both parities,
+    # with unaligned input/output, overflow, and guards around the destination.
+    rng = np.random.default_rng(854)
+    for n in (*range(161), 4095, 4096, 4097, 131071):
+        src = rng.integers(0, 256, n + 1, dtype=np.uint8)[1:]
+        dst = np.full(n + 11, 77, np.uint8)
+        for value in (None, 0, 128, 255):
+            if value is not None:
+                src.fill(value)
+            delta = src - np.uint8(128)
+            delta[:1] = src[:1]
+            decoded = np.cumsum(delta, dtype=np.uint8)
+            expected = np.full_like(dst, 77)
+            half = (n + 1) // 2
+            expected[3:3+n:2] = decoded[:half]
+            expected[4:3+n:2] = decoded[half:]
+            dst.fill(77)
+            lib.undo(ptr(src), ptr(dst) + 3, n)
+            np.testing.assert_array_equal(dst, expected)
+
+
+undo_reference()
+
 keys = np.array([3,5], np.uint32)
 ids = np.array([3,3,5,5], np.uint32)
 cov = np.ones(4, np.float32)

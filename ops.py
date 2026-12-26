@@ -1130,7 +1130,7 @@ def _decode_render(args, origin, with_lighting, passes, check=lambda: None, *, f
                 preview[name] = (feather, *factor)
             elif mask["mask"].nbytes <= remaining:
                 try:
-                    blurred = gradient_mask.factor(mask["mask"], mask["window"], combined[..., 3], feather)
+                    blurred = gradient_mask.blur_normalized(*factor, combined.shape[:2], feather)
                 except MemoryError:
                     remaining = -1
                     continue

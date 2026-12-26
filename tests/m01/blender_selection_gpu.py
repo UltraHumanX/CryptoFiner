@@ -68,6 +68,20 @@ def check():
             np.testing.assert_array_equal(pixels[..., 3], base[..., 3])
             np.testing.assert_allclose(pixels, expected, atol=2e-6, rtol=0.)
     assert preview.mix(state, cache, session, ()) is state["light_base_tex"]
+    # Alternate updates, removals and changed prefixes across both ping-pong
+    # targets. A cold draw must match every texel, including outside both masks.
+    second_bounds = slice(1, 5), slice(1, 5)
+    session.masks.append((weight[second_bounds], second_bounds))
+    a = (0, "emission", gain)
+    b = (1, "diffuse_direct", (-.5, .25, 3.))
+    c = (0, "selection", (dg, ig, (first,)))
+    d = (0, "glossy_indirect", (.25, 2., .1))
+    for edits in ((a,), (d,), (b,), (a, b), (a, c), (a, d), (b, d), (b, a), (b,),
+                  (b, a, c), (b, a, d), (b, c, d), (b, c, a), (d,), (c,)):
+        live = preview.mix(state, cache, session, edits)
+        cold = {k: state[k] for k in ("light_base_tex", "size", "offset")}
+        reference = preview.mix(cold, cache, session, edits)
+        assert memoryview(live.read()).tobytes() == memoryview(reference.read()).tobytes(), edits
     print("Selection GPU crop, alpha, illumination, ordered rules and cache passed", flush=True)
 
 

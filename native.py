@@ -72,8 +72,10 @@ def masks(ch,pairs,manifest,threshold,counted,check=lambda:None):
                 check()
                 yield y,array(ch[i][y:y+256]).view(np.uint32),array(ch[c][y:y+256])
     totals={}
+    occupied=[]
     for y,ids,cov in blocks():
         keys,counts=counted(ids[(cov>0)&np.isfinite(cov)])
+        occupied.append(bool(len(keys)))
         for k,n in zip(keys.tolist(),counts.tolist()):
             if k:totals[k]=totals.get(k,0)+n
     keys=np.array(sorted(k for k,n in totals.items() if n>=threshold),np.uint32)
@@ -82,7 +84,10 @@ def masks(ch,pairs,manifest,threshold,counted,check=lambda:None):
     boxes=np.tile(np.array([h,0,w,0],np.uintp),(k,1))
     ptrs=None
     for mode in range(2):
-        for y,ids,cov in blocks():
+        # Both ROI passes use the same coverage predicate as the count above.
+        # Still visit every block so cancellation remains responsive.
+        for active,(y,ids,cov) in zip(occupied,blocks()):
+            if not active:continue
             if lib:
                 if not lib.roi(ids.ctypes.data,cov.ctypes.data,ids.size,w,keys.ctypes.data,
                      ptrs,boxes.ctypes.data,k,y,mode):raise ValueError("Invalid mask bounds")

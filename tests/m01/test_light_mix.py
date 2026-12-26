@@ -139,6 +139,37 @@ class MixerTests(unittest.TestCase):
         edits = {0: {"emission": (1 + 2**30, 1, 1)}, 1: {"emission": (1 - 2**30, 1, 1)}}
         self.assertEqual(self.mixer.render_objects(edits, masks).tobytes(), self.original.tobytes())
 
+    def test_influence_matches_uncropped_strips(self):
+        rng = np.random.default_rng(854)
+        shape = (51, 173)
+        def planes(dtype):
+            return tuple((rng.normal(size=shape) * 32).astype(dtype) for _ in range(3))
+
+        source = SimpleNamespace(combined=(*planes(np.float32), np.ones(shape, np.float32)),
+                                 passes={k: planes(np.float16 if "Color" in k else np.float32)
+                                         for k in mix.REQUIRED})
+        mixer = mix.Mixer(source)
+        mixer._rows = 7
+        region = np.s_[3:49, 11:167]
+        weight = np.zeros((46, 156), np.float32)
+        weight[7:, 31:105:3] = 1.
+        weight[-1, -1] = 1.
+        selected = weight > 0
+        sums = dict.fromkeys(mix.KEYS, 0.)
+        denominator = 0.
+        for y in range(0, len(weight), mixer._rows):
+            rows = slice(y, y + mixer._rows)
+            mask = selected[rows]
+            denominator += np.abs(mixer.base[::-1][region][rows, :, :3][mask]).sum(dtype=np.float64)
+            for (key, channel), (light, tint) in mixer._planes.items():
+                values = light[::-1][region][rows][mask].astype(np.float64)
+                if tint is not None:
+                    values *= tint[::-1][region][rows][mask]
+                sums[key] += np.abs(values).sum()
+        reference = {key: value / denominator for key, value in sums.items()}
+        for strength in (1., .5):
+            self.assertEqual(mixer.influence([(weight * strength, region)]), [reference])
+
     def test_influence_interior_fallback_and_empty(self):
         self.mixer._rows = 1
         window = slice(0, 3), slice(0, 1)

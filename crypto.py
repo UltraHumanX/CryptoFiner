@@ -1,5 +1,6 @@
 """Cryptomatte decoding: split a render into per-name coverage masks."""
 
+from functools import lru_cache
 import json
 import math
 import re
@@ -294,8 +295,15 @@ def srgb_to_linear(c):
     return [x / 12.92 if x <= 0.04045 else ((x + 0.055) / 1.055) ** 2.4 for x in c]
 
 
+@lru_cache(maxsize=256, typed=True)
+def _display_lab(r, g, b):
+    # A rule is compared with many masks. Cache only the three scalar values,
+    # never Blender properties, and keep NumPy and Python scalar precision distinct.
+    return oklab(srgb_to_linear([min(max(x, 0.0), 1.0) for x in (r, g, b)]))
+
+
 def oklch(display_rgb):
-    L, a, b = oklab(srgb_to_linear([min(max(x, 0.0), 1.0) for x in display_rgb]))
+    L, a, b = _display_lab(*display_rgb)
     return L, (a * a + b * b) ** 0.5, math.atan2(b, a)
 
 
@@ -305,8 +313,8 @@ SATURATION_SPLIT = 0.15  # render colours: chroma relative to lightness, survive
 
 def oklab_distance(display_a, display_b):
     """Plain perceptual distance (ΔE in OKLab) between two display colours."""
-    a = oklab(srgb_to_linear([min(max(x, 0.0), 1.0) for x in display_a]))
-    b = oklab(srgb_to_linear([min(max(x, 0.0), 1.0) for x in display_b]))
+    a = _display_lab(*display_a)
+    b = _display_lab(*display_b)
     return sum((x - y) ** 2 for x, y in zip(a, b)) ** 0.5
 
 
