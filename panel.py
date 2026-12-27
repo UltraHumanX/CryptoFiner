@@ -3753,7 +3753,7 @@ def _storage_buttons(c,actions):
 def _storage_settings(c,settings):
     u=c.u
     root=ops.working_root(settings)
-    project=settings.out_dir==settings.bl_rna.properties["out_dir"].default
+    project=ops.working_path(settings)==settings.bl_rna.properties["out_dir"].default
     label=("Project Folder" if bpy.data.filepath else "Temporary") if project else "Custom"
     _setting_row(c,"Working Files",label,("storage_location",))
     _gap(c,design.GROUP_INSET)
@@ -8422,6 +8422,17 @@ def _save():
 
 
 def _photoshop():
+    if sys.platform=="darwin":
+        try:
+            if "FINISHED" in bpy.ops.crypto_color.send_graded():
+                _say("Sending to Photoshop…","Waiting for Photoshop to reply.")
+        except (RuntimeError,OSError) as exc:
+            message=str(exc).removeprefix("Error: ").strip()
+            if message in notices.MESSAGES:
+                _say(message,error=True)
+            else:
+                _say("Couldn’t Send to Photoshop",message,error=True)
+        return
     try:ok="FINISHED" in bpy.ops.crypto_color.send_graded()
     except (RuntimeError,OSError):ok=False
     _feedback("A07" if ok else "A08")
@@ -8471,7 +8482,7 @@ def _notice_action(context,key):
             from . import photoshop
             import subprocess
             if sys.platform=="darwin":
-                subprocess.Popen(["open","-a","Adobe Photoshop"])
+                subprocess.Popen(["/usr/bin/open","-b","com.adobe.Photoshop"])
                 return
             targets=photoshop.windows_targets() if os.name=="nt" else []
             path=ops.photoshop_path(bpy.context) or (targets[0][1] if targets else "")
@@ -8683,7 +8694,7 @@ def _act(context, key):
         default=settings.bl_rna.properties["out_dir"].default
         label="Project Folder" if bpy.data.filepath else "Temporary"
         _menu(key,"Working Files",[("project",label),("custom","Custom…")],
-              "project" if settings.out_dir==default else "custom")
+              "project" if ops.working_path(settings)==default else "custom")
         return
     if kind=="open_working":
         _later(bpy.ops.crypto_color.open_working_folder)
@@ -8962,7 +8973,7 @@ def _act(context, key):
         selected=settings.look if kind=="looks" else (item.recipe if item else "")
         _menu(key,"Look" if kind=="looks" else "Object preset",[(n,n) for n in names]+[(0,"Save as…"),(1,"Open folder")],selected)
     elif kind == "tophotoshop":
-        _later(_photoshop)
+        _later(_photoshop,wait_for_grade=True,action=kind)
     elif kind == "view":
         _menu(key,"View transform",[(e.identifier,e.name) for e in settings.bl_rna.properties["grade_view"].enum_items],settings.grade_view)
     elif kind == "compare":

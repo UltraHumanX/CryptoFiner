@@ -31,9 +31,17 @@ _current_renders = {}
 _unsaved_session = os.urandom(16).hex()
 
 
+def working_path(settings):
+    """Keep foreign drive paths in the scene, but never create them under / on macOS."""
+    path = settings.out_dir or "//CryptoFiner/"
+    if sys.platform == "darwin" and re.match(r"^(?:[A-Za-z]:[\\/]|\\\\)", path):
+        return "//CryptoFiner/"
+    return path
+
+
 def working_root(settings, project=None):
     project = bpy.data.filepath if project is None else project
-    path = settings.out_dir or "//CryptoFiner/"
+    path = working_path(settings)
     if path.startswith("//"):
         if not project:
             return os.path.join(tempfile.gettempdir(), "CryptoFiner", "Unsaved")
@@ -136,7 +144,7 @@ class _RenderFiles:
         self.published = True
         _current_renders[self.root, scene.session_uid] = str(self.folder)
         _temporary_render.clear()
-        if not bpy.data.filepath and scene.crypto_color.out_dir.startswith("//"):
+        if not bpy.data.filepath and working_path(scene.crypto_color).startswith("//"):
             _temporary_render.update(self.files)
         try:
             managed_files.publish_render(working_owner(scene.crypto_color), self.folder, self.files,
@@ -1121,7 +1129,7 @@ def _mask_jobs(scene, folder, masks, *, staged=False):
     current = managed_files.working_folder(working_root(scene.crypto_color), "Current")
     directory = managed_files.generation(current)
     scope = (managed_files.working_scope(project, scene.name) if project else
-             (None if scene.crypto_color.out_dir.startswith("//") else "", scene.session_uid))
+             (None if working_path(scene.crypto_color).startswith("//") else "", scene.session_uid))
     jobs = []
     for i, mask in enumerate(masks):
         safe = re.sub(r"[^\w.-]+", "_", mask["name"])[:60]
@@ -1729,15 +1737,15 @@ class CCB_OT_send_graded(bpy.types.Operator):
         scene = context.scene
         settings = scene.crypto_color
         result = graded_image()
-        if result is None or not settings.items:
+        if result is None or not settings.items or (sys.platform == "darwin" and no_render(scene)):
             self.report({"ERROR"}, "Render first (F12)")
             return {"CANCELLED"}
         folder = _photoshop_dir(settings)
         picture = os.path.join(folder, "graded.png")
         try:
             _save_render(result, scene, picture, "PNG16")
-        except RuntimeError:  # after opening the file the Render Result is empty
-            self.report({"ERROR"}, "Render first (F12)")
+        except RuntimeError as exc:
+            self.report({"ERROR"}, str(exc) if sys.platform == "darwin" else "Render first (F12)")
             return {"CANCELLED"}
         width, height = _png_size(picture)
         stem = _render_stem()
@@ -1754,9 +1762,15 @@ class CCB_OT_send_graded(bpy.types.Operator):
             "items": script_items(settings),
         }
         jsx = os.path.join(folder, "graded.jsx")
-        _photoshop_inputs(folder, data)
+        try:
+            _photoshop_inputs(folder, data)
+        except FileNotFoundError:
+            self.report({"ERROR"}, "Press F12 to refresh the masks.")
+            return {"CANCELLED"}
         photoshop.masks_script(jsx, data)
-        return _launch_script(self, context, jsx, "graded image", "Sent to Photoshop")
+        # On macOS, the job reports the actual result once Photoshop replies.
+        return _launch_script(self, context, jsx, "graded image",
+                              None if sys.platform == "darwin" else "Sent to Photoshop")
 
 
 def update_photoshop(scene, context, operator=None):
@@ -2340,7 +2354,7 @@ def _save_masks(filepath, *_):
                 current = managed_files.working_folder(root, "Current")
                 batch = managed_files.stage_masks(current, sources)
                 paths = [batch[0] / p.name for p in sources]
-            temp = not old and settings.out_dir.startswith("//")
+            temp = not old and working_path(settings).startswith("//")
             _pending_masks.append((scene, items, original, sources, batch, temp, promoted))
             for it, path in zip(items, paths):
                 it.mask_file = ("//" + path.relative_to(target.parent).as_posix()

@@ -4,6 +4,7 @@ from contextlib import redirect_stdout
 from io import StringIO
 import json
 import os
+import re
 from pathlib import Path
 import shutil
 import subprocess
@@ -37,7 +38,8 @@ class LiveSync(unittest.TestCase):
         cls.ops = load("ops.py", {"_launch_script", "_prepare_masks", "_render_stem",
                                   "update_photoshop", "CCB_OT_update", "CCB_OT_append",
                                   "CCB_OT_masks", "CCB_OT_send_graded", "CCB_OT_ps_tag", "CCB_OT_ps_export"},
-                       os=os, time=time, bpy=cls.bpy, photoshop=cls.photoshop, run_in_photoshop=cls.launch,
+                       os=os, time=time, sys=NS(platform="win32"), no_render=Mock(return_value=False),
+                       bpy=cls.bpy, photoshop=cls.photoshop, run_in_photoshop=cls.launch,
                        GROUP_NAME="Blender Colors", MASK_GROUP="Blender Masks", out_dir=lambda _: "shared",
                        _photoshop_dir=lambda _: "shared/Photoshop", _photoshop_inputs=Mock(),
                        script_items=lambda s:list(s.items), _call=lambda *_:{"FINISHED"},
@@ -148,6 +150,37 @@ class LiveSync(unittest.TestCase):
         self.b.crypto_color.psd_path = ""
         self.assertEqual(self.manual(self.ops.CCB_OT_update),{"CANCELLED"})
         self.report.assert_called_once_with({"WARNING"},"Send the render to Photoshop first")
+
+    def test_mac_graded_waits_for_photoshop_and_reports_missing_inputs(self):
+        op = self.ops.CCB_OT_send_graded
+        with patch.object(self.ops.sys, "platform", "darwin"):
+            with patch.dict(op.execute.__globals__, no_render=lambda _: True):
+                self.assertEqual(self.manual(op), {"CANCELLED"})
+                self.report.assert_called_once_with({"ERROR"}, "Render first (F12)")
+            with patch.dict(op.execute.__globals__, _photoshop_inputs=Mock(side_effect=FileNotFoundError())):
+                self.assertEqual(self.manual(op), {"CANCELLED"})
+                self.report.assert_called_once_with({"ERROR"}, "Press F12 to refresh the masks.")
+            self.launch.assert_not_called()
+            self.assertEqual(self.manual(op), {"FINISHED"})
+            self.launch.assert_called_once()
+            self.report.assert_not_called()
+
+    def test_mac_foreign_working_paths(self):
+        ops = load("ops.py", {"working_path"}, sys=NS(platform="darwin"), re=re)
+        for folder in (r"C:\Users\Artist", "D:/Render", r"\\Server\Render"):
+            settings = NS(out_dir=folder)
+            self.assertEqual(ops.working_path(settings), "//CryptoFiner/")
+            self.assertEqual(settings.out_dir, folder)
+        for folder in ("//custom", "/Volumes/Art/Render"):
+            self.assertEqual(ops.working_path(NS(out_dir=folder)), folder)
+
+    def test_mac_passes_path_as_data_and_executes_utf8_text(self):
+        filename = '/Users/test/слои "demo".jsx'
+        tool, flag, script, arg = photoshop._mac_command(filename, "")
+        self.assertEqual((tool, flag, arg), ("/usr/bin/osascript", "-e", filename))
+        self.assertNotIn(filename, script)
+        self.assertIn("read jsxFile as «class utf8»", script)
+        self.assertIn('tell application id "com.adobe.Photoshop" to do javascript jsxText', script)
 
     def test_six_manual_commands_keep_action_reports_and_errors(self):
         cases = (("append","new render","Sent the render and new masks to Photoshop"),

@@ -553,6 +553,22 @@ def _run_job(job, cmd, encoding):
         job.done = True
 
 
+def _mac_command(jsx_path, exe_path):
+    # Photoshop 2027 rejects both inline POSIX file references (-1728)
+    # and direct alias arguments (8800). Read the generated JSX as UTF-8.
+    target = 'application id "com.adobe.Photoshop"'
+    if exe_path:
+        target = 'application ' + json.dumps(exe_path, ensure_ascii=False)
+    script = f"""on run argv
+    set jsxFile to (POSIX file (item 1 of argv)) as alias
+    set jsxText to read jsxFile as «class utf8»
+    with timeout of 890 seconds
+        tell {target} to do javascript jsxText
+    end timeout
+end run"""
+    return ["/usr/bin/osascript", "-e", script, jsx_path]
+
+
 def run(jsx_path, exe_path=""):
     """Run the script in Photoshop without blocking Blender. Returns a Job."""
     jsx_path = os.path.abspath(jsx_path)
@@ -602,9 +618,7 @@ def run(jsx_path, exe_path=""):
                     "WScript.StdOut.Write result\r\n" % (ids, jsx_path.replace('"', '""')))
         cmd, encoding = ["cscript", "//nologo", "//U", vbs], "utf-16-le"  # //U: UTF-16 output
     elif sys.platform == "darwin":
-        app = 'application "%s"' % exe_path if exe_path else 'application id "com.adobe.Photoshop"'
-        script = 'tell %s to do javascript (POSIX file "%s")' % (app, jsx_path.replace('"', '\\"'))
-        cmd, encoding = ["osascript", "-e", script], "utf-8"
+        cmd, encoding = _mac_command(jsx_path, exe_path), "utf-8"
     else:
         raise RuntimeError("Photoshop runs only on Windows and macOS")
     threading.Thread(target=_run_job, args=(job, cmd, encoding), daemon=True).start()
