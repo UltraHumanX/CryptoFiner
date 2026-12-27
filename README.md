@@ -77,7 +77,7 @@ This checkout contains stable 0.8.5 source.
 
 ## Release highlights
 
-### [0.8.5](https://github.com/UltraHumanX/CryptoFiner/releases/tag/v0.8.5) · Relight Your Render, Object by Object
+### [0.8.5](https://github.com/UltraHumanX/CryptoFiner/releases/tag/v0.8.5) · Relight Your Render, After The Render
 
 **Render once. Relight each object.** Imagine a product shot where the label is too dark, the cap catches too much light, and the glass needs a cooler tint. In 0.8.5 you can make all three changes directly in Blender’s Image Editor, without rendering the scene again.
 
