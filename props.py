@@ -1,4 +1,5 @@
 from contextlib import contextmanager
+import sys
 
 import bpy
 from bpy.props import (BoolProperty, CollectionProperty, EnumProperty, FloatProperty,
@@ -85,6 +86,18 @@ def _vignette_enabled(self, value, is_set):
 def _configure_light_pass(self, context):
     if not muted:
         from . import ops
+        # AUTO on Metal rounds intermediate Selection Colors passes to half.
+        # Choose precision before rendering so the unedited plate, selection
+        # and reset all use the same precision. Respect an existing FULL.
+        render = self.id_data.render
+        if not self.light_pass and self.light_restore_auto:
+            if render.compositor_precision == "FULL":
+                render.compositor_precision = "AUTO"
+            self.light_restore_auto = False
+        elif (self.light_pass and sys.platform == "darwin" and render.engine == "CYCLES"
+              and render.compositor_precision == "AUTO"):
+            render.compositor_precision = "FULL"
+            self.light_restore_auto = True
         ops.configure_lighting(context)
         grade.request(self.id_data)
 
@@ -301,7 +314,9 @@ VIEWS = [(v, v, "") for v in ("AgX", "ACES 2.0", "ACES 1.3", "Filmic", "Khronos 
 
 
 class CCB_Settings(bpy.types.PropertyGroup):
-    light_pass: BoolProperty(name="Cycles Light Passes", default=False, update=_configure_light_pass)
+    light_restore_auto: BoolProperty(default=False, options={"HIDDEN"})
+    light_pass: BoolProperty(name="Cycles Light Passes", default=False, update=_configure_light_pass,
+        description="Enable light passes. On Mac this uses full compositor precision until disabled")
     # Persistent graph ownership survives disable/re-enable and file reloads.
     grade_initialized: BoolProperty(default=False, options={"HIDDEN"})
     grade_view: EnumProperty(name="View Transform", items=VIEWS, default="ACES 2.0", update=_grade_update,

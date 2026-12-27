@@ -8044,6 +8044,9 @@ def _expanded_panel(c,context,settings,right,top,fold,compact_h,phase):
     height_key=(ui.region,"height")
     c.y = 0.0
     _footer(c, settings)
+    # A nested reveal starts on the next frame. Its first measurement
+    # still has the old height even though the section itself is open.
+    pending_detail = any(key[-1] == "selection_detail" for key, _ in c.pending_reveals)
     c.finish_measure()
     foot = -c.y
     rendering=ops.rendering()
@@ -8099,7 +8102,9 @@ def _expanded_panel(c,context,settings,right,top,fold,compact_h,phase):
         end=next((z for z in c.sections.values() if z>start),full)
         target=max(0.,min(start,max(ui.scroll,end+inset+8*u-room)))
         ui.scroll=min(target,scroll_max)
-        if not c.in_motion and c.ranges[focus][0]>=1 and at_target:ui.reveal=None
+        if (not c.in_motion and c.ranges[focus][0]>=1 and at_target
+                and not (focus=="mask_selection" and pending_detail)):
+            ui.reveal=None
     px,top=_main_frame(c,right,top,height,phase)
     opacity=_body_visibility(fold)
     # The card and tray share one spring. Opacity must never change their travel.
