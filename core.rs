@@ -27,6 +27,67 @@ fn separate(reads: &[(usize, usize)], writes: &mut [(usize, usize)]) -> bool {
             .any(|&w| reads.iter().any(|&r| overlaps(r, w)))
 }
 use std::slice::{from_raw_parts as read, from_raw_parts_mut as write};
+
+// SSE2 is baseline on x86-64. The caller validates both disjoint n-byte spans.
+#[cfg(target_arch = "x86_64")]
+unsafe fn undo_zip_sse2(p: *const u8, q: *mut u8, n: usize) {
+    use std::arch::x86_64::*;
+    #[inline]
+    unsafe fn scan(p: *const u8, carry: &mut __m128i) -> __m128i {
+        let mut v = _mm_loadu_si128(p.cast());
+        v = _mm_add_epi8(v, _mm_slli_si128::<1>(v));
+        v = _mm_add_epi8(v, _mm_slli_si128::<2>(v));
+        v = _mm_add_epi8(v, _mm_slli_si128::<4>(v));
+        v = _mm_add_epi8(v, _mm_slli_si128::<8>(v));
+        // Subtracting 128 per delta affects only odd-length prefixes modulo 256.
+        v = _mm_xor_si128(v, _mm_set1_epi16(128));
+        v = _mm_add_epi8(v, *carry);
+        let last = _mm_shufflehi_epi16::<255>(_mm_unpackhi_epi8(v, v));
+        *carry = _mm_shuffle_epi32::<255>(last);
+        v
+    }
+
+    let pairs = n / 2;
+    let half = n - pairs;
+    // The odd stream continues the same predictor. Its initial value depends
+    // on the sum of all even-stream deltas, including a possible extra byte.
+    let mut sums = _mm_setzero_si128();
+    let mut i = 0;
+    while i + 16 <= half {
+        sums = _mm_add_epi8(sums, _mm_loadu_si128(p.add(i).cast()));
+        i += 16;
+    }
+    let sums = _mm_sad_epu8(sums, _mm_setzero_si128());
+    let mut seed = _mm_cvtsi128_si32(_mm_add_epi64(sums, _mm_srli_si128::<8>(sums))) as u8;
+    if half % 2 == 0 {
+        seed ^= 128;
+    }
+    for j in i..half {
+        seed = seed.wrapping_add(*p.add(j));
+    }
+    let mut even = _mm_set1_epi8(-128);
+    let mut odd = _mm_set1_epi8(seed as i8);
+    i = 0;
+    while i + 16 <= pairs {
+        let a = scan(p.add(i), &mut even);
+        let b = scan(p.add(half + i), &mut odd);
+        _mm_storeu_si128(q.add(2 * i).cast(), _mm_unpacklo_epi8(a, b));
+        _mm_storeu_si128(q.add(2 * i + 16).cast(), _mm_unpackhi_epi8(a, b));
+        i += 16;
+    }
+    let mut a = _mm_cvtsi128_si32(even) as u8;
+    let mut b = _mm_cvtsi128_si32(odd) as u8;
+    for j in i..pairs {
+        a = a.wrapping_add(*p.add(j)).wrapping_sub(128);
+        b = b.wrapping_add(*p.add(half + j)).wrapping_sub(128);
+        *q.add(2 * j) = a;
+        *q.add(2 * j + 1) = b;
+    }
+    if half != pairs {
+        *q.add(n - 1) = seed;
+    }
+}
+
 #[no_mangle]
 pub unsafe extern "C" fn undo(p: *const u8, q: *mut u8, n: usize) {
     std::panic::catch_unwind(move || {
@@ -34,6 +95,10 @@ pub unsafe extern "C" fn undo(p: *const u8, q: *mut u8, n: usize) {
             return ();
         }
 
+        #[cfg(target_arch = "x86_64")]
+        if n >= 32 {
+            return undo_zip_sse2(p, q, n);
+        }
         let mut sum = 128u8;
         for (i, &v) in read(p, n).iter().enumerate() {
             sum = sum.wrapping_add(v).wrapping_sub(128);
@@ -120,7 +185,7 @@ pub unsafe extern "C" fn owner(p: *const f32, b: *mut f32, q: *mut u8, n: usize,
     .unwrap_or(())
 }
 use std::collections::HashMap;
-// Each rank is traversed once. Keep the last lookup for long solid spans.
+// Group equal IDs within a row. Only covered pixels extend the half-open box.
 #[no_mangle]
 pub unsafe extern "C" fn scatter(
     ids: *const u32,
@@ -161,24 +226,42 @@ pub unsafe extern "C" fn scatter(
             .collect();
         let out = read(planes, k);
         let bounds = write(boxes, k);
-        let mut last = 0;
-        let mut slot = None;
-        for (p, (&id, &v)) in read(ids, n).iter().zip(read(cov, n)).enumerate() {
-            if v <= 0. || !v.is_finite() || id == 0 {
-                continue;
-            }
-            if id != last {
-                last = id;
-                slot = index.get(&id).copied()
-            }
-            if let Some(i) = slot {
-                *out[i].add(p) += v;
+        let rows = read(ids, n)
+            .chunks_exact(width)
+            .zip(read(cov, n).chunks_exact(width));
+        for (y, (row, coverage)) in rows.enumerate() {
+            let start = y * width;
+            let mut x = 0;
+            while x < width {
+                let v = coverage[x];
+                if v <= 0. || !v.is_finite() || row[x] == 0 {
+                    x += 1;
+                    continue;
+                }
+                let id = row[x];
+                let left = x;
+                x += 1;
+                while x < width && row[x] == id {
+                    x += 1;
+                }
+                let Some(&i) = index.get(&id) else {
+                    continue;
+                };
+                let dst = out[i].add(start);
+                *dst.add(left) += v;
+                let mut end = left + 1;
+                for (j, &v) in coverage[left + 1..x].iter().enumerate() {
+                    if v > 0. && v.is_finite() {
+                        let col = left + 1 + j;
+                        *dst.add(col) += v;
+                        end = col + 1;
+                    }
+                }
                 let b = &mut bounds[i];
-                let (y, x) = (p / width, p % width);
                 b[0] = b[0].min(y);
                 b[1] = b[1].max(y + 1);
-                b[2] = b[2].min(x);
-                b[3] = b[3].max(x + 1);
+                b[2] = b[2].min(left);
+                b[3] = b[3].max(end);
             }
         }
     })
@@ -335,7 +418,7 @@ pub extern "C" fn panel_motion(t: f64) -> f64 {
     1. - (1. - t).powi(4) * (1. + 4. * t)
 }
 
-// 1:1 pointer tracking with a soft detent, zero dead travel at either limit.
+// Distance in logical track pixels. Keep the release gradual outside the grip.
 #[no_mangle]
 pub extern "C" fn cf_drag(value: f64, lo: f64, hi: f64, width: f64, fine: u8) -> f64 {
     if ![value, lo, hi, width].iter().all(|v| v.is_finite()) || lo > hi || width < 0. {
@@ -346,7 +429,7 @@ pub extern "C" fn cf_drag(value: f64, lo: f64, hi: f64, width: f64, fine: u8) ->
         return x;
     }
     let d = x.abs() * width / (hi - lo);
-    let t = ((d - 2.5) / 3.).clamp(0., 1.);
+    let t = ((d - 4.) / 5.).clamp(0., 1.);
     x * t * t * (3. - 2. * t)
 }
 // Damped travel for the segmented control. Never used for color or opacity.

@@ -4,15 +4,17 @@ CryptoFiner supports Windows x64 and native Apple Silicon macOS. Use Blender 5.3
 
 ## Requirements
 
-Use Python 3.13, NumPy 2.3.5 and Rust 1.100.1. On Windows, use the `x86_64-pc-windows-gnu` Rust toolchain with `llvm-tools-preview`. On Apple Silicon, use the native `aarch64-apple-darwin` toolchain and Xcode command line tools. The Mac build also requires `codesign`, `lipo` and `nm`.
+Use Python 3.13, NumPy 2.3.5 and Rust 1.100.1. On Windows, use the `x86_64-pc-windows-msvc` Rust toolchain, Visual C++ x64 Build Tools and the Windows SDK. The DLL requires the x64 Visual C++ runtime (VCRUNTIME140.dll) and Universal CRT. On Apple Silicon, use the native `aarch64-apple-darwin` toolchain and Xcode command line tools. The Mac build also requires `codesign`, `lipo` and `nm`.
 
 ## Rebuild the Windows library
 
-When changing Rust code, use a separate worktree with the Windows GNU toolchain active. Build the development DLL from the repository root and include the matching DLL with the source change.
+When changing Rust code, use a separate worktree with the MSVC toolchain active. Build the development DLL from the repository root and include the matching DLL with the source change.
 
 ```powershell
-rustc --edition 2021 --crate-type cdylib -C linker=rust-lld -C link-self-contained=yes -O core.rs -o cf310.dll
+python -B tools/build_windows.py
 ```
+
+The builder uses fat LTO, one codegen unit and the MSVC linker’s `/Brepro` option. For a portable installation, pass `--rustc <path-to-rustc.exe> --msvc <root>` with a matching Rust target in `sysroot`, `bin/link.exe` and MSVC and Windows SDK libraries in `lib`. Use `--output <path>` to build a separate copy.
 
 ## Build a native candidate
 
@@ -22,7 +24,7 @@ From a clean checkout of the same Git commit on each platform, run
 python -B tools/build_candidate.py
 ```
 
-The Windows packager uses the matching Rust objcopy to strip a temporary copy of `cf310.dll`. The development DLL retains its symbols. The macOS packager builds `cf310.dylib` from Rust and `cf_scroll.dylib` from Objective-C, then checks architecture, exports and signatures. The candidate builder packages twice, checks reproducibility, runs native tests and writes a JSON receipt beside the ZIP in `dist`.
+The Windows packager validates the checked-in MSVC `cf310.dll` and includes it byte for byte. Historical GNU packages remain verifiable. The macOS packager builds `cf310.dylib` from Rust and `cf_scroll.dylib` from Objective-C, then checks architecture, exports and signatures. The candidate builder packages twice, checks reproducibility, runs native tests and writes a JSON receipt beside the ZIP in `dist`.
 
 The receipt records the commit, ZIP name, size and SHA-256. A direct run of `tools/package_release.py` or `tools/package_macos.py` produces a package without a candidate receipt.
 
@@ -58,3 +60,15 @@ $report = Join-Path $env:TEMP 'cryptofiner-startup.json'
 ```
 
 Use the test scripts' arguments and fixtures for additional checks. GPU preview behavior requires a Blender session with the relevant graphics backend. Record the Blender version, operating system, GPU and exact ZIP tested.
+
+## Automated Windows regression
+
+Run from the checkout with Blender 5.3's Python and NumPy, an interactive Windows desktop and OptiX on an RTX 5080. Supply a packed test scene with the existing Blender test layout, the robo-eyes material and its 6622 × 3157 texture. The runner creates disposable profiles and a scene copy beside the fixture. It needs a Rust compiler, plus a matching MSVC target sysroot, bin/link.exe and the MSVC and Windows SDK libraries in lib.
+
+```powershell
+& $python -B tools/run_regression.py --scene $scene --rust $rustToolchain --msvc $msvcRoot
+```
+
+The runner builds MSVC with fat LTO once. Eleven deterministic native buffer tests and the UI calculations use stored reference hashes. Image scenarios repeat the same DLL in fresh processes. Use `--cases drag pixels uv layers` for a subset. Native checks and Python suites still run. The console prints the report directory and verdict. Read `summary.txt` first, then the named errors. Run `tools/regression_summary.py` with the report directory to recompute the verdict offline.
+
+FAIL returns a nonzero exit code. REVIEW flags timing or telemetry concerns for inspection. Timing runs avoid GPU readback during movement. Separate pixel runs compare exact frame hashes and decoded PNG pixels. VRAM covers the entire GPU. Screenshots are local diagnostic evidence and may contain private content.

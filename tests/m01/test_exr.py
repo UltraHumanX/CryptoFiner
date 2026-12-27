@@ -2,8 +2,10 @@ import importlib.util
 import pathlib
 import struct
 import sys
+import tempfile
 import types
 import unittest
+from unittest.mock import patch
 import zlib
 
 root = pathlib.Path(__file__).resolve().parents[2]
@@ -90,6 +92,117 @@ class ExrTests(unittest.TestCase):
             raise InterruptedError()
         with self.assertRaises(InterruptedError):
             exr.read_channels(None, buf=sample(), check=stop)
+
+
+def pass_file(*, dx=0, display=7, dtype=1, extra=b'', value=0x80000000):
+    """Two scanline parts. HALF and FLOAT have deliberately distinct bit patterns."""
+    heads = []
+    chunks = []
+    for i, groups in enumerate((("Combined",), ("DiffDir", "MyDiffDir"))):
+        names = [f"Beauty.{group}.{c}" for group in groups
+                 for c in ("RGBA" if not i else "RGB")]
+        kind = dtype if i else 2
+        channels = b''.join(n.encode() + b'\0' + struct.pack('<iB3xii', kind, 0, 1, 1)
+                            for n in names)
+        heads.append(attr('channels', 'chlist', channels + b'\0')
+                     + attr('compression', 'compression', b'\0')
+                     + attr('type', 'string', b'scanlineimage')
+                     + attr('chunkCount', 'int', struct.pack('<i', 1))
+                     + attr('dataWindow', 'box2i', struct.pack('<iiii', 3+i*dx, -2, 4+i*dx, -2))
+                     + attr('displayWindow', 'box2i', struct.pack('<iiii', 0, 0, display if i else 7, 7))
+                     + extra + b'\0')
+        data = b''.join(struct.pack('<HH', 0xC001+j, 0x0001) if kind == 1
+                        else struct.pack('<II', value, 0x41800001+j) for j in range(len(names)))
+        chunks.append(struct.pack('<iii', i, -2, len(data)) + data)
+    head = struct.pack('<II', exr.MAGIC, 0x1002) + b''.join(heads) + b'\0'
+    start = len(head) + 16
+    return head + struct.pack('<QQ', start, start + len(chunks[0])) + b''.join(chunks)
+
+
+class PassTests(unittest.TestCase):
+    def setUp(self):
+        folder = tempfile.TemporaryDirectory()
+        self.addCleanup(folder.cleanup)
+        self.path = pathlib.Path(folder.name) / "passes.exr"
+        self.path.write_bytes(pass_file())
+        self.cache = exr.PassCache()
+
+    def test_exact_planes_and_one_batch(self):
+        names = ["MyDiffDir", "DiffDir"]
+        with patch.object(exr, 'read_file', wraps=exr.read_file) as read, \
+             patch.object(exr, 'read_header', wraps=exr.read_header) as parse, \
+             patch.object(exr, '_read_part', wraps=exr._read_part) as parts:
+            snap = self.cache.read(self.path, "Beauty", names)
+            self.assertIs(snap, self.cache.read(self.path, "Beauty", reversed(names)))
+            read.assert_called_once()
+            parse.assert_called_once()
+            self.assertEqual(parts.call_count, 2)
+        self.assertEqual(snap.data_window, (3, -2, 4, -2))
+        self.assertEqual(snap.display_window, (0, 0, 7, 7))
+        self.assertEqual(len(snap.combined), 4)
+        for i, plane in enumerate(snap.combined):
+            self.assertEqual(plane.tobytes(), struct.pack('<II', 0x80000000, 0x41800001+i))
+            self.assertFalse(plane.flags.writeable)
+        for i, plane in enumerate(snap.passes["DiffDir"] + snap.passes["MyDiffDir"]):
+            self.assertEqual(plane.tobytes(), struct.pack('<HH', 0xC001+i, 1))
+            with self.assertRaises(ValueError):
+                plane.setflags(write=True)
+        with self.assertRaises(TypeError):
+            snap.passes["new"] = ()
+
+    def test_exact_selection_and_rejections(self):
+        for layer, name in (("Beauty", "diffdir"), ("Beauty", "Dir"), ("Other", "DiffDir")):
+            with self.assertRaisesRegex(exr.ExrError, "Missing pass channel"):
+                self.cache.read(self.path, layer, [name])
+        for args in (dict(dx=1), dict(display=8), dict(dtype=0),
+                     dict(extra=attr("multiView", "stringvector", b"")),
+                     dict(value=0x7f800000)):
+            self.path.write_bytes(pass_file(**args))
+            with self.subTest(args=args), self.assertRaises(exr.ExrError):
+                self.cache.read(self.path, "Beauty", ["DiffDir"])
+        self.path.write_bytes(pass_file().replace(b"Beauty.DiffDir.B", b"Others.DiffDir.B"))
+        with self.assertRaisesRegex(exr.ExrError, "Beauty.DiffDir.B"):
+            self.cache.read(self.path, "Beauty", ["DiffDir"])
+
+    def test_limits_and_invalidation(self):
+        args = self.path, "Beauty", ["DiffDir"]
+        # 32 bytes Combined and 12 bytes selected RGB. Unrequested RGB stays unloaded.
+        with patch.object(exr, 'MAX_OUTPUT_BYTES', 43), patch.object(exr, '_read_part') as decode:
+            with self.assertRaises(exr.ExrError):
+                self.cache.read(*args)
+            decode.assert_not_called()
+        with patch.object(exr, 'MAX_OUTPUT_BYTES', 44):
+            cache = exr.PassCache(43)
+            self.assertIsNot(cache.read(*args), cache.read(*args))
+            cache = exr.PassCache(44)
+            snap = cache.read(*args)
+            self.assertIs(snap, cache.read(*args))
+            cache.clear()
+            self.assertIsNot(snap, cache.read(*args))
+        new = self.path.with_suffix(".new")
+        new.write_bytes(pass_file(value=0x40000000))
+        new.replace(self.path)
+        self.assertEqual(cache.read(*args).combined[0][0, 0], 2)
+        self.assertEqual(snap.combined[0][0, 0], 0)
+        self.assertEqual(set(cache.read(self.path, "Beauty", ["MyDiffDir"]).passes), {"MyDiffDir"})
+
+    def test_cancel_and_source_change(self):
+        args = self.path, "Beauty", ["DiffDir"]
+        with patch.object(exr, '_source_stamp', side_effect=[1, 2]):
+            with self.assertRaisesRegex(exr.ExrError, "changed"):
+                self.cache.read(*args)
+        def stop():
+            raise InterruptedError()
+        self.cache.read(*args)
+        with self.assertRaises(InterruptedError):
+            self.cache.read(*args, check=stop)
+        self.cache.clear()
+        with patch.object(exr, '_read_part', side_effect=InterruptedError):
+            with self.assertRaises(InterruptedError):
+                self.cache.read(*args)
+        with patch.object(exr, 'read_file', wraps=exr.read_file) as read:
+            self.cache.read(*args)
+            read.assert_called_once()
 
 
 def blender_multilayer():

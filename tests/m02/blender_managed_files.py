@@ -28,7 +28,7 @@ addon.grade.enter(scene)
 scene.render.compositor_device = "CPU"
 with tempfile.TemporaryDirectory() as folder:
     ops.managed_files._root = Path(folder) / "scratch"
-    settings.out_dir = str(Path(folder) / "exports")
+    settings.out_dir = str(Path(folder) / "custom working data")
     assert bpy.ops.wm.save_as_mainfile(filepath=str(Path(folder) / "scene.blend")) == {"FINISHED"}
     directory = Path(folder) / "masks"
     directory.mkdir()
@@ -42,6 +42,7 @@ with tempfile.TemporaryDirectory() as folder:
         item = settings.items["Cube"]
         path = Path(ops.script_items(settings)[0]["mask"])
         assert path == Path(item.mask_file) and path.is_file()
+        assert path.parent.parent == Path(settings.out_dir) / "Current" / "masks"
         assert foreign.read_bytes() == b"artist"
         if last:
             assert not last.exists() and not last.parent.exists()
@@ -68,6 +69,8 @@ with tempfile.TemporaryDirectory() as folder:
     scene.render.filepath = str(Path(folder) / "output")
     compression = scene.render.image_settings.compression
     assert bpy.ops.crypto_color.save_graded() == {"FINISHED"}
+    assert Path(ops.last_saved).parent == Path(folder) / "Exports"
+    assert Path(settings.export_dir) == Path(ops.last_saved).parent
     assert scene.render.image_settings.compression == compression
     normal = str(Path(folder) / "normal.png")
     ops._save_render(ops.graded_image(), scene, normal, "PNG16")
@@ -82,9 +85,11 @@ with tempfile.TemporaryDirectory() as folder:
         assert bpy.ops.crypto_color.send_graded() == {"FINISHED"}
     finally:
         ops.run_in_photoshop = launch
-    assert launched == [Path(settings.out_dir) / "graded.jsx"]
+    assert len(launched) == 1 and launched[0].name == "graded.jsx"
+    assert launched[0].parent.parent == Path(settings.out_dir) / "Photoshop"
     assert last.name in launched[0].read_text(encoding="utf-8-sig")
-    assert ops._png_size(str(Path(settings.out_dir) / "graded.png")) == (80, 80)
+    assert (launched[0].parent / ("000-" + last.name)).read_bytes() == last.read_bytes()
+    assert ops._png_size(str(launched[0].parent / "graded.png")) == (80, 80)
     assert addon.grade.is_on(scene)
     old = Path(folder) / "view_bake.png"
     old.write_bytes(b"untouched")
@@ -111,5 +116,6 @@ with tempfile.TemporaryDirectory() as folder:
     assert not settings.status and not last.exists()
     for lease in ops.managed_files._leases.values():
         lease.close()
+    ops.managed_files.release_renders()
 addon.unregister()
 print("PASS repeated Blender reads, mask identity, Copy, Photoshop paths, LUT")

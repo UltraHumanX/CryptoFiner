@@ -1,5 +1,6 @@
 """Viewport UV projection and direct manipulation without Blender or a GPU."""
 import ast
+from contextlib import nullcontext
 import math
 from pathlib import Path
 from types import SimpleNamespace as NS
@@ -35,16 +36,27 @@ class UVEditor(unittest.TestCase):
         self.ctx = NS(scene=NS(as_pointer=lambda: 3), view_layer=NS(use_pass_uv=True))
         self.path = ("mask", 0, "layer:0")
         self.ui = NS(inspector=self.path, image_move=self.path, overlay_scale=1.5,
-                     uv_layer=42, press_version=5, box=None, side_box=None, sheet_box=None,
+                     uv_layer=42, press_version=5, box=None, side_box=None, advanced_box=None, settings_box=None, sheet_box=None,
                      hits=[], size_hidden=False, sheet=None, line=None)
         self.screen = (-13., 27., 787., 507.)
-        env = dict(np=np, math=math, ops=self.ops, ui=self.ui, props=NS(muted=False),
+        env = dict(np=np, math=math, ops=self.ops, ui=self.ui, props=NS(muted=False, mute_updates=nullcontext),
                    drag_preview=NS(move=Mock(return_value=True)), HANDLES=("wipe",),
                    _set_fill_value=lambda settings, path, g, prop, value: setattr(g, prop, value),
                    _frame_on_screen=lambda ctx: self.screen, _line=lambda *args: None,
                    INK=(0, 0, 0), GUIDE=0, ACCENT_DOWN=0, TEXT=0)
         exec(CODE, env)
         self.p = NS(**env)
+
+    def test_retired_light_slider_does_not_capture_next_press(self):
+        self.ui.advanced = ("CryptoObject", "Other")
+        self.ui.advanced_box = (80, 90, 150, 100)
+        for key, expected in (
+                (("slider", "light", "CryptoObject", "Cube", "light_emission"), ("background",)),
+                (("number", "light", "CryptoObject", "Cube", "light_emission"), ("background",)),
+                (("section", "light"), ("section", "light")),
+                (("slider", "light", "CryptoObject", "Other", "light_emission"), None)):
+            self.ui.hits = [(key, 100, 110, 50, 25, None)]
+            self.assertEqual(self.p._find(120, 120)[0], expected or key)
 
     def frame(self):
         return self.p._uv_frame(self.ctx, self.settings, self.path)
@@ -154,33 +166,46 @@ class UVEditor(unittest.TestCase):
         self.ui.image_move = None
         self.assertIsNone(self.p._find(387, 507)[0])
 
-    def test_controls_remain_reachable_at_high_zoom_and_under_inspector(self):
-        canvas=NS(u=1.,width=800,height=550)
-        self.ui.presented=NS(box=(640,100,150,420),side_box=(510,100,120,420),sheet_box=None)
-        center=np.array((400.,250.))
-        for p in ((1050.,950.),(610.,370.),(-500.,-900.),(405.,1000.)):
-            corner=np.array(p)
-            grip=self.p._uv_grip(canvas,center,corner)
-            self.assertTrue(14<=grip[0]<=786 and 14<=grip[1]<=536,grip)
-            self.assertFalse(self.p._inside(self.ui.presented.side_box,*grip))
-            # The zoomed border is unchanged. The grip preserves its angle.
-            np.testing.assert_allclose((grip-center)/np.linalg.norm(grip-center),
-                                       (corner-center)/np.linalg.norm(corner-center))
+    def test_handles_follow_projected_geometry_even_offscreen(self):
+        canvas=NS(u=1.,width=800,height=550,hit=lambda *args: self.ui.hits.append(args),shape=Mock())
+        self.ui.presented=NS(box=(640,100,150,420),side_box=(510,100,120,420),advanced_box=None,sheet_box=None)
+        frame=self.frame()
+        for scale,angle in ((400.,0.),(320.,-27.),(1.,60.)):
+            self.g.image_scale,self.g.image_rotation=scale,angle
+            self.ui.hits.clear()
+            self.p._image_handles(canvas,self.ctx,self.settings)
+            (center,_),_,corners=self.p._uv_geometry(frame,self.screen,self.g)
+            mid=(corners[2]+corners[3])*.5
+            knob=mid+25*(mid-center)/np.linalg.norm(mid-center)
+            hits=[(x+w/2,y+h/2) for _,x,y,w,h,_ in self.ui.hits]
+            np.testing.assert_allclose(hits,np.vstack((center,knob,corners)),atol=1e-10)
 
-    def test_dpd_inspector_covers_pivot_after_drag_and_scale(self):
+    def test_windows_occlude_uv_grips_without_moving_them(self):
         # 1600 x 900 recording, with a second panel over the right half.
-        self.ui.box=(1220,140,365,735)
-        self.ui.side_box=(850,84,364,791)
-        self.ui.presented=NS(box=self.ui.box,side_box=self.ui.side_box,sheet_box=None)
         canvas=NS(u=1.,width=1600,height=900,hit=lambda *args: self.ui.hits.append(args),shape=Mock())
         self.screen=(0.,0.,1600.,900.)
         self.g.image_scale=73.45
         self.ui.uv_frame=(None,(np.diag([.43,.57]),np.array([.56,.52])))
-        self.p._image_handles(canvas,self.ctx,self.settings)
-        for kind in ("uvdrag","uvrotate"):
-            key,x,y,w,h,data=next(hit for hit in self.ui.hits if hit[0][0]==kind)
-            self.assertEqual(self.p._find(round(x+w/2),round(y+h/2))[0],key)
-            np.testing.assert_allclose(data[0],(896.,468.))
+        def draw():
+            self.ui.hits.clear()
+            self.p._image_handles(canvas,self.ctx,self.settings)
+            return [(k,x+w/2,y+h/2) for k,x,y,w,h,_ in self.ui.hits]
+        initial = draw()
+        self.assertEqual(len(initial),6)
+        np.testing.assert_allclose(initial[0][1:],(896.,468.))
+        for field in ("box","side_box","advanced_box","settings_box","sheet_box"):
+            for key,x,y in initial:
+                # Move a window over each grip, then reveal it again.
+                setattr(self.ui,field,(x-60,y-40,120,80))
+                self.ui.presented = NS(**{k:getattr(self.ui,k) for k in
+                                          ("box","side_box","advanced_box","settings_box","sheet_box")})
+                self.assertEqual(draw(),initial)
+                self.assertIsNone(self.p._find(x,y)[0])
+                self.ui.hits.append((("slider","window"),x-20,y-12,40,24,None))
+                self.assertEqual(self.p._find(x,y)[0],("slider","window"))
+                setattr(self.ui,field,None)
+                self.assertEqual(draw(),initial)
+                self.assertEqual(self.p._find(x,y)[0],key)
 
     def test_closed_disabled_stale_or_invalid_pass(self):
         self.assertIsNotNone(self.frame())

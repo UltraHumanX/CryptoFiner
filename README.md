@@ -8,14 +8,14 @@
 
 </div>
 
-Adjust the color of a single object, replace a label using its UVs, or grade the entire render directly in Blender’s Image Editor. Use **Compare** to check your edits against the original before saving.
+Relight a single object, change a material color, replace a label using its UVs, or grade the entire render directly in Blender’s Image Editor. Use **Compare** to check your edits against the original before saving.
 
 ## Download
 
-| Platform | Stable 0.8.4 | Pre-release 0.8.2 |
+| Platform | Stable 0.8.5 | Pre-release 0.8.2 |
 | --- | --- | --- |
-| Windows x64 | [Download ZIP](https://github.com/UltraHumanX/CryptoFiner/releases/download/v0.8.4/CryptoFiner-0.8.4-Windows-x64.zip) | [Download ZIP](https://github.com/UltraHumanX/CryptoFiner/releases/download/v0.8.2/CryptoFiner-0.8.2-Windows-x64.zip) |
-| macOS Apple Silicon | [Download ZIP](https://github.com/UltraHumanX/CryptoFiner/releases/download/v0.8.4/CryptoFiner-0.8.4-macOS-arm64.zip) | [Download ZIP](https://github.com/UltraHumanX/CryptoFiner/releases/download/v0.8.2/CryptoFiner-0.8.2-macOS-arm64.zip) |
+| Windows x64 | [Download ZIP](https://github.com/UltraHumanX/CryptoFiner/releases/download/v0.8.5/CryptoFiner-0.8.5-Windows-x64.zip) | [Download ZIP](https://github.com/UltraHumanX/CryptoFiner/releases/download/v0.8.2/CryptoFiner-0.8.2-Windows-x64.zip) |
+| macOS Apple Silicon | [Download ZIP](https://github.com/UltraHumanX/CryptoFiner/releases/download/v0.8.5/CryptoFiner-0.8.5-macOS-arm64.zip) | [Download ZIP](https://github.com/UltraHumanX/CryptoFiner/releases/download/v0.8.2/CryptoFiner-0.8.2-macOS-arm64.zip) |
 
 Blender 5.3 or newer is required. Intel Macs are unsupported. Photoshop integration on macOS remains untested.
 
@@ -26,6 +26,8 @@ Blender 5.3 or newer is required. Intel Macs are unsupported. Photoshop integrat
 
 | Release | Asset | SHA-256 |
 | --- | --- | --- |
+| v0.8.5 | CryptoFiner-0.8.5-Windows-x64.zip | `68697ca6c1ab25ea4128cd9b47df522318cf47ae4f6b2b0751a247999f0ddab3` |
+| v0.8.5 | CryptoFiner-0.8.5-macOS-arm64.zip | `4decf2263f5d74610c128526dfaf68054613e55b13fe8b5e56a5c6b0e6f81dbc` |
 | v0.8.4 | CryptoFiner-0.8.4-Windows-x64.zip | `a005747d1f4a7923c52b41241bf0021ce785125d7e2582a3225e692466ee4c6b` |
 | v0.8.4 | CryptoFiner-0.8.4-macOS-arm64.zip | `2e499cdd2d240db2e8f6830f82631e27825c7af5c77d4cb620b31721c8e6ca46` |
 | v0.8.3 | CryptoFiner-0.8.3-macOS-arm64.zip | `26fa06d90ed5fdfe415d0c57021ed8d97ce82c0b852bae1751da9b1241f665cc` |
@@ -57,7 +59,7 @@ Blender 5.3 or newer is required. Intel Macs are unsupported. Photoshop integrat
 
 </details>
 
-This checkout contains stable 0.8.4 source.
+This checkout contains stable 0.8.5 source.
 
 ## Quick start
 
@@ -74,6 +76,48 @@ This checkout contains stable 0.8.4 source.
 **Tip** Use <kbd>←</kbd> and <kbd>→</kbd> on a focused slider. Hold <kbd>Shift</kbd> for smaller steps.
 
 ## Release highlights
+
+### [0.8.5](https://github.com/UltraHumanX/CryptoFiner/releases/tag/v0.8.5) · Relight Your Render, Object by Object
+
+**Render once. Relight each object.** Imagine a product shot where the label is too dark, the cap catches too much light, and the glass needs a cooler tint. In 0.8.5 you can make all three changes directly in Blender’s Image Editor, without rendering the scene again.
+
+#### Edit lighting object by object
+
+Pick an object and open **Edit Lighting**. Adjust the strength and color of up to seven contributions independently.
+
+- **Highlights & Reflections** — soften a hot spot or bring back detail in a polished surface.
+- **Direct Light & Bounce** — brighten a face or cool the light spilling into the shadows.
+- **Glass Direct & Glass Indirect** — balance the light passing through glass while keeping the surrounding objects intact.
+- **Emission** — dial in a glowing screen or an illuminated logo.
+
+The panel starts with the passes that matter most for the selected object. **Show All Passes** reveals subtler contributions. Click the button on the right to mute a pass, or hold it and drag across the rows to see what each one adds. Bypass the whole lighting edit to compare with the original.
+
+#### Change a color and keep the light
+
+**Selection Colors** builds a palette from the selected object. Pick a swatch or use the eyedropper, hold **Show Mask** to check the edges, then adjust hue, saturation and lightness. Tolerance and feather let you refine the selection while the original texture and shading come through.
+
+#### Keep the shadow when you swap the background
+
+**BG Override** can now use the Cycles **Shadow Catcher** pass. Place a product on a new background and adjust the shadow strength to keep it grounded.
+
+#### A smoother editing workflow
+
+- Preview lighting edits alongside curves, layered corrections, Bloom and Show Clipping on Windows and Apple Silicon.
+- Move the lighting panel and color picker independently. Keep the picker open as you switch between passes.
+- Set **Interface Scale** to fit your display and choose one of six animation speeds from 0.5× to 2×.
+- Fine-tune **Curves & Levels** on a single object. Type exact In and Out values or right-click a point to remove it. Hold Shift while dragging sliders for precise changes.
+
+#### Spend less time waiting for previews
+
+CryptoFiner decodes uncached object picks in the background and prepares UV data separately. When you switch from lighting to curves, the GPU preview can reuse the object crop and lighting data it already has.
+
+#### Choose how you deliver the image
+
+**Save** opens Blender’s file browser with format options for PNG, JPEG, WebP, TIFF, OpenEXR, Radiance HDR, Targa and BMP. PNG defaults to 16-bit RGBA. CryptoFiner remembers your export folder and keeps working render data separate from finished images.
+
+**To get started**, choose Cycles, turn on **Settings → Render & Passes → Light Passes**, and render once. Open **Objects**, pick your subject and choose **Edit Lighting**. Light passes increase EXR size. For background shadows, enable **Shadow Catcher** and set up a catcher object before rendering.
+
+Requires Blender 5.3 or later. Download the ZIP for your platform and choose **Install from Disk** in Blender Preferences.
 
 ### [0.8.4](https://github.com/UltraHumanX/CryptoFiner/releases/tag/v0.8.4) · Adaptive Preview Resolution & Background Export
 

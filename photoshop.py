@@ -168,13 +168,28 @@ function addFill(doc, group, it, opacity) {
 function px(v) { return Math.round(v.as("px")); }
 """
 
-JSX_BUILD = r"""
+
+def _pixel_script(body, *, temporary_source=False):
+    """Run a pixel-based command, preserving ExtendScript's error line numbers."""
+    declare = "    var src = null;\n" if temporary_source else ""
+    close = "        if (src) src.close(SaveOptions.DONOTSAVECHANGES);\n" if temporary_source else ""
+    return r"""
 (function () {
     var oldDialogs = app.displayDialogs;
     var oldUnits = app.preferences.rulerUnits;
     app.displayDialogs = DialogModes.NO;
     app.preferences.rulerUnits = Units.PIXELS;
-    try {
+""" + declare + "    try {" + body + r"""    } catch (e) {
+        return fail(e + (e.line ? " (line " + e.line + ")" : ""));
+    } finally {
+""" + close + r"""        app.displayDialogs = oldDialogs;
+        app.preferences.rulerUnits = oldUnits;
+    }
+})();
+"""
+
+
+JSX_BUILD = _pixel_script(r"""
         var psdPath = DATA.psd;
         var existing = findOpenDoc(psdPath);
         if (existing) {
@@ -212,14 +227,7 @@ JSX_BUILD = r"""
             finally { receipt.close(); }
         }
         return WARNINGS.length ? "Warning: " + WARNINGS.join("\n") : "";
-    } catch (e) {
-        return fail(e + (e.line ? " (line " + e.line + ")" : ""));
-    } finally {
-        app.displayDialogs = oldDialogs;
-        app.preferences.rulerUnits = oldUnits;
-    }
-})();
-"""
+""")
 
 JSX_UPDATE = r"""
 (function () {
@@ -268,14 +276,7 @@ function topLayers(doc, test) {
         if (test(doc.artLayers[i].name)) out.push(doc.artLayers[i]);
     return out; // top to bottom
 }
-
-(function () {
-    var oldDialogs = app.displayDialogs;
-    var oldUnits = app.preferences.rulerUnits;
-    app.displayDialogs = DialogModes.NO;
-    app.preferences.rulerUnits = Units.PIXELS;
-    var src = null;
-    try {
+""" + _pixel_script(r"""
         var doc = findOpenDoc(DATA.psd);
         if (!doc) {
             var f = new File(DATA.psd);
@@ -329,28 +330,14 @@ function topLayers(doc, test) {
         if (kept) lines.push("Preserved fills: " + kept);
         lines.push("Review the document and save it manually");
         return lines.concat(WARNINGS).join("\n");
-    } catch (e) {
-        return fail(e + (e.line ? " (line " + e.line + ")" : ""));
-    } finally {
-        if (src) src.close(SaveOptions.DONOTSAVECHANGES);
-        app.displayDialogs = oldDialogs;
-        app.preferences.rulerUnits = oldUnits;
-    }
-})();
-"""
+""", temporary_source=True)
 
 
 JSX_MASKS = r"""
 // Every mask as its own opaque layer, the object white on black, in a hidden
 // group: ready to copy into a layer mask.
 // Goes into the document on screen when it is the render's size (the built PSD
-// or the user's own), else into a new document opened from the render.
-(function () {
-    var oldDialogs = app.displayDialogs;
-    var oldUnits = app.preferences.rulerUnits;
-    app.displayDialogs = DialogModes.NO;
-    app.preferences.rulerUnits = Units.PIXELS;
-    try {
+// or the user's own), else into a new document opened from the render.""" + _pixel_script(r"""
         function fits(d) { return px(d.width) == DATA.width && px(d.height) == DATA.height; }
         var doc = null;
         if (!DATA.fresh && app.documents.length && fits(app.activeDocument)) doc = app.activeDocument;
@@ -404,14 +391,7 @@ JSX_MASKS = r"""
         lines.push("Copy the grayscale mask layer and paste it into a layer mask");
         lines.push("Document has not been saved");
         return lines.join("\n");
-    } catch (e) {
-        return fail(e + (e.line ? " (line " + e.line + ")" : ""));
-    } finally {
-        app.displayDialogs = oldDialogs;
-        app.preferences.rulerUnits = oldUnits;
-    }
-})();
-"""
+""")
 
 
 JSX_TAG = r"""

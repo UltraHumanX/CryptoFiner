@@ -31,7 +31,7 @@ for masks, alpha in (([], 255), ([(np.array([[.25]]), (slice(0,1), slice(0,1)))]
 
 module = ast.parse((root/"panel.py").read_text(encoding="utf-8"))
 fn = next(node for node in module.body if isinstance(node, ast.FunctionDef) and node.name=="_copy_shimmer")
-ui = SimpleNamespace(copy_start=1.,copy_end=None)
+ui = SimpleNamespace(copy_start=1.,copy_end=None,anim=SimpleNamespace(now=lambda:1.))
 env = {"motion":motion,"ui":ui,"_wake_region":lambda end:None}
 exec(compile(ast.Module(body=[fn],type_ignores=[]),"shimmer","exec"),env)
 sample = env["_copy_shimmer"]

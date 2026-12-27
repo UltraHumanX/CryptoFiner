@@ -31,9 +31,7 @@ def main():
     commit = subprocess.check_output(["git", "rev-parse", "HEAD"], cwd=ROOT, text=True).strip()
     path = ROOT / "dist" / asset_name(version, target)
     if target == "windows-x64":
-        sysroot = subprocess.check_output(["rustc", "--print", "sysroot"], text=True).strip()
-        objcopy = Path(sysroot) / "lib/rustlib/x86_64-pc-windows-gnu/bin/rust-objcopy.exe"
-        build = ["tools/package_release.py", "--objcopy", objcopy]
+        build = ["tools/package_release.py"]
         lib = "cf310.dll"
     else:
         build = ["tools/package_macos.py"]

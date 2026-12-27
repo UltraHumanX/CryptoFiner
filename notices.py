@@ -26,7 +26,7 @@ ACTIONS = {
     "duplicate":"Duplicate", "review":"Review", "match":"Retry", "settings":"Settings",
     "refresh":"Manage", "pick":"Pick", "retry":"Retry", "read_masks":"Retry",
 }
-RENDER = ("Color Changes While Rendering", "They’ll look right again when it’s done.")
+RENDER = ("Color Changes While Rendering", "They’ll look right again when it’s done")
 MESSAGES = {
     "Press F12 to render": ("Render First (F12)", "There’s no image to edit yet.", "render", "render_now"),
     "Render first (F12)": ("Render First (F12)", "There’s no image to edit yet.", "render", "render_now"),

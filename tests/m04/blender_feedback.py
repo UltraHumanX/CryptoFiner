@@ -7,6 +7,78 @@ sys.path.insert(0, str(Path(__file__).resolve().parents[1] / "m02"))
 import blender_rapid_tabs as f
 
 
+def disclosure_frames():
+    """Measure painted frames, including the final part of each closing spring."""
+    p, ui = f.p, f.p.ui
+    ui.open.update(light=False, levels=False, gradients=False, effects=False, background=False,
+                   preferences=False, render_passes=False, color_management=False, storage=False)
+    f.area.tag_redraw()
+    yield .55
+    frames = []
+    shape, main, settings = p.Canvas.shape, p._expanded_panel, p._draw_settings
+
+    def paint(c, *args, **kwargs):
+        if not c.dry and kwargs.get("dash") == -3 and frames:
+            frames[-1]["fade"] = round(c.alpha, 4)
+        return shape(c, *args, **kwargs)
+
+    def panel(c, *args):
+        frames.append(dict(fade=0.))
+        main(c, *args)
+        frames[-1]["scroll"] = round(ui.scroll_max/c.u, 2)
+
+    def window(c, *args):
+        settings(c, *args)
+        if ui.settings_box and frames:
+            frames[-1]["lag"] = round(abs((ui.settings_box[3]-ui.settings_room)/c.u
+                                           - p.design.TOOL_HEADER_HEIGHT), 2)
+
+    report = f.result["disclosures"] = {}
+    try:
+        p.Canvas.shape, p._expanded_panel, p._draw_settings = paint, panel, window
+        for key in ("effects", "light", "preferences"):
+            if key == "preferences":
+                p._act(f.ctx, ("open_settings",))
+                f.area.tag_redraw()
+                yield .65
+                report["height"] = round(ui.settings_box[3]/ui.overlay_scale, 2)
+            for opened in (True, False):
+                frames.clear()
+                p._set_section_open(key, opened)
+                f.area.tag_redraw()
+                yield .5
+                assert frames, key
+                if key=="effects" and opened:
+                    fits = frames[-1]["scroll"] == 0.
+                report[key + ("_open" if opened else "_close")] = dict(
+                    frames=len(frames), fade=max(row["fade"] for row in frames),
+                    scroll=max(row["scroll"] for row in frames),
+                    lag=max(row.get("lag", 0.) for row in frames))
+        p._set_section_open("preferences", True)
+        f.area.tag_redraw()
+        yield .5
+        speeds = report["speeds"] = []
+        for value in ("2", "1.5", "1.25", "0.75", "0.5", "1"):
+            f.click(("animation_speed",))
+            yield .35 / ui.anim.speed
+            assert tuple(ui.sheet[2]) == p.SPEED_OPTIONS
+            f.click(("option", next(i for i, (v, _) in enumerate(p.SPEED_OPTIONS) if v == value)))
+            yield .35 / float(value)
+            assert not ui.sheet and ui.anim.speed == float(value)
+            speeds.append(ui.anim.speed)
+        p._act(f.ctx, ("close_settings",))
+        f.area.tag_redraw()
+        yield .45
+    finally:
+        p.Canvas.shape, p._expanded_panel, p._draw_settings = shape, main, settings
+    for direction in ("open", "close"):
+        assert report["preferences_" + direction]["lag"] < .5, report
+        if fits:
+            assert report["effects_" + direction]["fade"] == 0., report
+    assert abs(report["height"]-282.) < .5, report
+    assert report["light_open"]["scroll"] > 0., report
+
+
 def exercise():
     p, bpy, ops, st = f.p, f.bpy, f.ops, f.settings
     ui, ctx = p.ui, f.ctx
@@ -54,6 +126,7 @@ def exercise():
     assert not any(m[0] == ops.NO_RENDER for m in p._notices(ctx))
     st.status = ""
     f.result["live_viewer"] = True
+    yield from disclosure_frames()
 
     # Actual press/release pairs. A second press on a stopped thumb must
     # not reset the value and successive clicks must remain responsive.
@@ -78,7 +151,7 @@ def exercise():
     item.layers.add()
     expected = (st.layer, st.min_pixels, st.index, st.out_dir, ops.read_count,
                 ops.mask_map_version, [i.mask_file for i in st.items])
-    for key in (("reset","settings"), ("resetall",)):
+    for key in (("reset","color_management"), ("resetall",)):
         p._act(ctx, key)
         yield .55
         assert expected == (st.layer, st.min_pixels, st.index, st.out_dir, ops.read_count,
@@ -119,14 +192,19 @@ def exercise():
     p._inspect(st,path)
     f.area.tag_redraw()
     yield .65
+    deadline=time.monotonic()+2.
+    while ui.anim.moving("inspector") or ui.anim.moving("side_fold"):
+        assert time.monotonic()<deadline, "Image Fill failed to finish opening"
+        yield .02
     assert f.hit(("enableuv",)) and f.hit(("image",)+path)
     def check_insets(key):
         _,x,y,w,h,_=next(hit for hit in ui.hits if hit[0]==key)
         left,bottom,width,_=ui.side_box
         u=width/p.WIDTH
         edge=x-left
-        assert abs(edge-(left+width-x-w))<1
-        assert abs(edge+h/2-p.design.PANEL_RADIUS*u)<1
+        f.result.setdefault("image_insets",[]).append((edge,left+width-x-w,y-bottom,h,width))
+        assert abs(edge-(left+width-x-w))<1, (key,edge,left+width-x-w,ui.side_box)
+        assert abs(edge+h/2-p.design.PANEL_RADIUS*u)<1, (key,edge,h,u)
         if not g.image:assert abs(y-bottom-edge)<1, (key,edge,y-bottom)
     check_insets(("image",)+path)
     g.image = bpy.data.images.new("Test map",width=32,height=32)
@@ -185,7 +263,19 @@ def exercise():
         assert len(browsers)==1 and set(folder.glob("*.png"))==before, (browsers,ui.feedback)
         win, area = browsers[0]
         with ctx.temp_override(window=win,area=area,region=next(r for r in area.regions if r.type=="WINDOW")):
-            assert area.spaces.active.params.filename.endswith(".png")
+            browser=area.spaces.active
+            assert browser.params.filename.endswith(".png")
+            operator=browser.active_operator
+            assert operator.file_format=="PNG" and operator.color_depth=="16"
+            assert operator.color_mode=="RGBA"
+            formats=bpy.ops.crypto_color.save_as.get_rna_type().properties["file_format"]
+            f.result["save_formats"]=[v.identifier for v in formats.enum_items]
+            assert {"OPEN_EXR","JPEG","PNG","TIFF"} <= set(f.result["save_formats"])
+            bpy.ops.screen.screenshot(filepath=str(f.output.with_suffix(".save.png")))
+            operator.file_format="JPEG"
+            assert operator.color_mode=="RGB" and operator.color_depth=="8"
+            operator.file_format="OPEN_EXR"
+            assert operator.color_depth=="32"
             bpy.ops.file.cancel()
         yield .45
         assert set(folder.glob("*.png"))==before

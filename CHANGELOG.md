@@ -1,5 +1,51 @@
 # CryptoFiner Changes
 
+## 0.8.5 - Windows x64 and macOS on Apple Silicon (stable)
+
+[Release](https://github.com/UltraHumanX/CryptoFiner/releases/tag/v0.8.5) · [Windows x64](https://github.com/UltraHumanX/CryptoFiner/releases/download/v0.8.5/CryptoFiner-0.8.5-Windows-x64.zip) · [macOS Apple Silicon](https://github.com/UltraHumanX/CryptoFiner/releases/download/v0.8.5/CryptoFiner-0.8.5-macOS-arm64.zip) · [Source](https://github.com/UltraHumanX/CryptoFiner/tree/93eeb0292de9c8b039d834f50e130e06e87f3172)
+
+### Relight Your Render, Object by Object
+
+**Render once. Relight each object.** Imagine a product shot where the label is too dark, the cap catches too much light, and the glass needs a cooler tint. In 0.8.5 you can make all three changes directly in Blender’s Image Editor, without rendering the scene again.
+
+### Edit lighting object by object
+
+Pick an object and open **Edit Lighting**. Adjust the strength and color of up to seven contributions independently.
+
+- **Highlights & Reflections** — soften a hot spot or bring back detail in a polished surface.
+- **Direct Light & Bounce** — brighten a face or cool the light spilling into the shadows.
+- **Glass Direct & Glass Indirect** — balance the light passing through glass while keeping the surrounding objects intact.
+- **Emission** — dial in a glowing screen or an illuminated logo.
+
+The panel starts with the passes that matter most for the selected object. **Show All Passes** reveals subtler contributions. Click the button on the right to mute a pass, or hold it and drag across the rows to see what each one adds. Bypass the whole lighting edit to compare with the original.
+
+### Change a color and keep the light
+
+**Selection Colors** builds a palette from the selected object. Pick a swatch or use the eyedropper, hold **Show Mask** to check the edges, then adjust hue, saturation and lightness. Tolerance and feather let you refine the selection while the original texture and shading come through.
+
+### Keep the shadow when you swap the background
+
+**BG Override** can now use the Cycles **Shadow Catcher** pass. Place a product on a new background and adjust the shadow strength to keep it grounded.
+
+### A smoother editing workflow
+
+- Preview lighting edits alongside curves, layered corrections, Bloom and Show Clipping on Windows and Apple Silicon.
+- Move the lighting panel and color picker independently. Keep the picker open as you switch between passes.
+- Set **Interface Scale** to fit your display and choose one of six animation speeds from 0.5× to 2×.
+- Fine-tune **Curves & Levels** on a single object. Type exact In and Out values or right-click a point to remove it. Hold Shift while dragging sliders for precise changes.
+
+### Spend less time waiting for previews
+
+CryptoFiner decodes uncached object picks in the background and prepares UV data separately. When you switch from lighting to curves, the GPU preview can reuse the object crop and lighting data it already has.
+
+### Choose how you deliver the image
+
+**Save** opens Blender’s file browser with format options for PNG, JPEG, WebP, TIFF, OpenEXR, Radiance HDR, Targa and BMP. PNG defaults to 16-bit RGBA. CryptoFiner remembers your export folder and keeps working render data separate from finished images.
+
+**To get started**, choose Cycles, turn on **Settings → Render & Passes → Light Passes**, and render once. Open **Objects**, pick your subject and choose **Edit Lighting**. Light passes increase EXR size. For background shadows, enable **Shadow Catcher** and set up a catcher object before rendering.
+
+Requires Blender 5.3 or later. Download the ZIP for your platform and choose **Install from Disk** in Blender Preferences.
+
 ## 0.8.4 - Windows x64 and macOS on Apple Silicon (stable)
 
 [Release](https://github.com/UltraHumanX/CryptoFiner/releases/tag/v0.8.4) · [Windows x64](https://github.com/UltraHumanX/CryptoFiner/releases/download/v0.8.4/CryptoFiner-0.8.4-Windows-x64.zip) · [macOS Apple Silicon](https://github.com/UltraHumanX/CryptoFiner/releases/download/v0.8.4/CryptoFiner-0.8.4-macOS-arm64.zip) · [Source](https://github.com/UltraHumanX/CryptoFiner/tree/7beaed2ddd1da83d38d2612c99a42c36834b5044)

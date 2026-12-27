@@ -9,7 +9,7 @@ see-through glass stays see-through and soft edges stay clean. The chain:
 
 render > glow > straight > white balance, exposure > masks' exposure and Raw colour >
 hue/saturation > vignette >
-log: lights and shadows, brightness, levels, curve, contrast, gamma, offset, masks' lights >
+log: lights and shadows, brightness, masks' levels and curves, levels, curve, contrast, gamma, offset, masks' lights >
 view > picture's gradients > masks' Color and gradients > alpha
 
 Tones work in log, as a colourist's tools do: a stop is the same step anywhere.
@@ -23,6 +23,7 @@ view can't, like a saturated red, but keeps the render's lightness.
 The Cryptomatte node can't live in a node group, so each mask has its own at
 the top level. Our nodes all start with PREFIX and sit in one frame."""
 
+from functools import lru_cache
 import json
 import math
 import sys
@@ -59,7 +60,7 @@ EFFECT_NAME = "Crypto Color"
 EFFECT_KEY = "ccb_effect"  # Blender 5.3+: the node tree is our own effect in the scene's stack
 GROUP_KEY = "ccb_generated_group"
 SLOT_KEY = "ccb_effect_slot"
-GRAPH_REVISION = 15
+GRAPH_REVISION = 17  # Rebuild saved graphs without the old Original preview branch.
 # Blender 5.3 composites with a stack of effects, each a node tree fed by the one
 # before it (the first by the render); 5.2 has one node tree per scene.
 EFFECTS = "compositor_effects" in bpy.types.Scene.bl_rna.properties
@@ -113,6 +114,11 @@ def compositor_trees(scene):
     return [tree] if tree is not None else []
 
 
+def file_output_nodes(scene):
+    return [node for tree in compositor_trees(scene) for node in tree.nodes
+            if node.bl_idname == "CompositorNodeOutputFile"]
+
+
 def is_on(scene):
     return scene.crypto_color.grade_initialized
 
@@ -164,16 +170,23 @@ def _mix(tree, kind="MIX"):
     """(node, A, B, result) of a colour Mix; the compositor has only the shared node."""
     n = tree.nodes.new("ShaderNodeMix")
     n.data_type = "RGBA"
-    n.blend_type = kind
+    if n.blend_type != kind:
+        n.blend_type = kind
+    return n, *_mix_sockets(n)
+
+
+def _mix_sockets(n):
     a = next(s for s in n.inputs if s.name == "A" and s.type == "RGBA")
     b = next(s for s in n.inputs if s.name == "B" and s.type == "RGBA")
-    return n, a, b, next(s for s in n.outputs if s.type == "RGBA")
+    return a, b, next(s for s in n.outputs if s.type == "RGBA")
 
 
 def _math(tree, op, *values, clamp=False):
     n = tree.nodes.new("ShaderNodeMath")
-    n.operation = op
-    n.use_clamp = clamp
+    if n.operation != op:
+        n.operation = op
+    if n.use_clamp != clamp:
+        n.use_clamp = clamp
     for sock, v in zip(n.inputs, values):
         if isinstance(v, (int, float)):
             sock.default_value = v
@@ -189,12 +202,13 @@ def _luma(tree, color):
                  _math(tree, "MULTIPLY_ADD", g, LUMA[1], _math(tree, "MULTIPLY", r, LUMA[0])))
 
 
-def _group(name, sockets):
+def _group(name, sockets, *, outputs=(("Image", "Color"),)):
     tree = bpy.data.node_groups.new(name, "CompositorNodeTree")
     tree[GROUP_KEY] = tree.name
     for label, kind in sockets:
         tree.interface.new_socket(label, in_out="INPUT", socket_type="NodeSocket" + kind)
-    tree.interface.new_socket("Image", in_out="OUTPUT", socket_type="NodeSocketColor")
+    for label, kind in outputs:
+        tree.interface.new_socket(label, in_out="OUTPUT", socket_type="NodeSocket" + kind)
     return tree, tree.nodes.new("NodeGroupInput"), tree.nodes.new("NodeGroupOutput")
 
 
@@ -603,8 +617,13 @@ def _swap_group(node, group):
     """Blender keeps links over a change of group by the sockets' inner ids, and those
     differ between groups with another number of sockets, or from an older add-on."""
     tree = node.id_data
-    feeding = [(link.from_socket, link.to_socket.name) for socket in node.inputs for link in socket.links]
-    fed = [link.to_socket for link in node.outputs[0].links]
+    feeding, fed = [], []
+    output = node.outputs[0]
+    for link in tree.links:
+        if link.to_node == node:
+            feeding.append((link.from_socket, link.to_socket.name))
+        if link.from_socket == output:
+            fed.append(link.to_socket)
     node.node_tree = group
     for source, name in feeding:
         tree.links.new(source, node.inputs[name])
@@ -712,6 +731,337 @@ def _source(tree, render):
     return node.outputs[out_name] if node and out_name in node.outputs else render.outputs["Image"]
 
 
+# Only the delta from the original contribution belongs on top of Combined.
+# Match Cycles sockets by exact name. Alpha stays on the original image branch.
+LIGHT_PASSES = {
+    "diffuse_direct": ("Diffuse Direct", "Diffuse Color"),
+    "diffuse_indirect": ("Diffuse Indirect", "Diffuse Color"),
+    "glossy_direct": ("Glossy Direct", "Glossy Color"),
+    "glossy_indirect": ("Glossy Indirect", "Glossy Color"),
+    "transmission_direct": ("Transmission Direct", "Transmission Color"),
+    "transmission_indirect": ("Transmission Indirect", "Transmission Color"),
+    "emission": ("Emission", None),
+}
+LIGHT_FIELDS = ("light_enabled", *(prefix + key for prefix in ("light_", "light_color_", "light_muted_")
+                                   for key in LIGHT_PASSES))
+_LIGHT = PREFIX + "Light Pass "
+
+
+def light_gain(item, key):
+    """Effective pass percentage. Keep the artist's gain and tint intact while muted."""
+    return 0. if getattr(item, "light_muted_" + key, False) else getattr(item, "light_" + key)
+
+
+def light_edits(settings):
+    if not getattr(settings, "light_pass", False):
+        return ()
+    from . import selection_colors
+    edits = []
+    transmission = None
+    for i, item in enumerate(settings.items):
+        if not item.enabled:
+            continue
+        for key in LIGHT_PASSES if item.light_enabled else ():
+            gain = light_gain(item, key) / 100.
+            tint = tuple(getattr(item, "light_color_" + key))
+            if gain != 1. or tint != (1., 1., 1.):
+                if key.startswith("transmission_"):
+                    if transmission is None:
+                        from . import ops
+                        session = ops.lighting_for(settings.id_data)
+                        transmission = session is not None and session.transmission
+                    if not transmission:
+                        continue
+                edits.append((i, key, tuple(gain * _linear(v) - 1. for v in tint)))
+        payload = selection_colors.edit(item)
+        if payload:
+            edits.append((i, "selection", payload))
+    return tuple(edits)
+
+
+_SELECTION_SCHEMA = "straight-groups-1"
+
+
+def _selection_group(name, inputs, outputs, build):
+    """Reuse only a completed local helper with the expected socket types."""
+    groups = bpy.data.node_groups
+    schema = [(direction, label, "NodeSocket" + kind)
+              for direction, sockets in (("OUTPUT", outputs), ("INPUT", inputs))
+              for label, kind in sockets]
+    for group in groups:
+        if (group.bl_idname == "CompositorNodeTree" and not group.library and not group.override_library
+                and group.get(GROUP_KEY) == group.name and group.get("cf_selection_schema") == name
+                and [(s.in_out, s.name, s.socket_type) for s in group.interface.items_tree
+                     if s.item_type == "SOCKET"] == schema):
+            return group
+    tree, gin, gout = _group(name, inputs, outputs=outputs)
+    build(tree, gin.outputs, gout.inputs)
+    tree["cf_selection_schema"] = name
+    return tree
+
+
+def _selection_vector(tree, operation, *values):
+    node = tree.nodes.new("ShaderNodeVectorMath")
+    node.operation = operation
+    for socket, value in zip(node.inputs, values):
+        if isinstance(value, tuple):
+            socket.default_value = value
+        else:
+            tree.links.new(value, socket)
+    return node
+
+
+def _selection_root(tree, inputs, outputs):
+    from .selection_colors import MIN_ALPHA
+    # Distance uses straight albedo. Peak and lower bound stay in film space.
+    alpha = inputs["Alpha"]
+    valid = _math(tree, "GREATER_THAN", alpha, MIN_ALPHA)
+    visible = _selection_vector(tree, "SCALE", inputs["Albedo"])
+    tree.links.new(valid, visible.inputs["Scale"])
+    color = visible.outputs[0]
+    positive = _selection_vector(tree, "MAXIMUM", color, (0.,) * 3).outputs[0]
+    straight = _selection_vector(tree, "DIVIDE", positive, alpha).outputs[0]
+    root = _selection_vector(tree, "POWER", straight, (.5,) * 3).outputs[0]
+    negative = _selection_vector(tree, "MULTIPLY", color, (-1.,) * 3).outputs[0]
+    split = tree.nodes.new("ShaderNodeSeparateXYZ")
+    tree.links.new(positive, split.inputs[0])
+    x, y, z = split.outputs
+    peak = _math(tree, "MAXIMUM", _math(tree, "MAXIMUM", x, y), z)
+    for value, socket in zip((root, negative, peak), outputs):
+        tree.links.new(value, socket)
+
+
+def _selection_rule(tree, inputs, outputs):
+    distance = _selection_vector(tree, "DISTANCE", inputs["Root"], inputs["Source"]).outputs["Value"]
+    span = _math(tree, "SUBTRACT", inputs["Range"], distance)
+    falloff = _math(tree, "DIVIDE", span, inputs["Softness"], clamp=True)
+    amount = _math(tree, "MULTIPLY", falloff, inputs["Amount"])
+    delta = _selection_vector(tree, "SCALE", inputs["Delta"])
+    tree.links.new(inputs["Peak"], delta.inputs["Scale"])
+    bounded = _selection_vector(tree, "MAXIMUM", inputs["Negative"], delta.outputs[0])
+    mix = tree.nodes.new("ShaderNodeMix")
+    mix.data_type = "VECTOR"
+    tree.links.new(amount, mix.inputs[0])
+    tree.links.new(inputs["Previous"], mix.inputs[4])
+    tree.links.new(bounded.outputs[0], mix.inputs[5])
+    tree.links.new(mix.outputs[1], outputs["Result"])
+
+
+def _selection_groups():
+    shared = (("Root", "Vector"), ("Negative", "Vector"), ("Peak", "Float"))
+    rule = shared + (("Previous", "Vector"), ("Source", "Vector"), ("Range", "Float"),
+                     ("Softness", "Float"), ("Amount", "Float"), ("Delta", "Vector"))
+    return (_selection_group("CF Selection Root " + _SELECTION_SCHEMA,
+                             (("Albedo", "Color"), ("Alpha", "Float")), shared, _selection_root),
+            _selection_group("CF Selection Rule " + _SELECTION_SCHEMA, rule,
+                             (("Result", "Vector"),), _selection_rule))
+
+
+def _selection_inputs(nodes, label, payload):
+    direct, indirect, rules = payload
+    _put(nodes[label + "direct"].inputs[1], direct)
+    _put(nodes[label + "indirect"].inputs[1], indirect)
+    for j, (source, target, tolerance, soft, amount) in enumerate(rules):
+        inputs = nodes[label + str(j) + " mix"].inputs
+        _put(inputs["Source"], tuple(math.sqrt(c) for c in source))
+        _put(inputs["Range"], tolerance + soft)
+        _put(inputs["Softness"], soft)
+        _put(inputs["Amount"], amount)
+        peak = max(.001, *source)
+        _put(inputs["Delta"], tuple((b - a) / peak for a, b in zip(source, target)))
+
+
+def _selection_term(render, terms, label, count, make, connect):
+    """Share the albedo calculation. Only the replacement delta accumulates."""
+    if "selection" not in terms:
+        root_group, rule_group = _selection_groups()
+        root = make(_LIGHT + "selection root", "CompositorNodeGroup")
+        if root.node_tree != root_group:
+            root.node_tree = root_group
+        connect(render.outputs[LIGHT_PASSES["diffuse_direct"][1]], root.inputs["Albedo"])
+        connect(render.outputs["Alpha"], root.inputs["Alpha"])
+        terms["selection"] = root, rule_group
+    root, rule_group = terms["selection"]
+    previous = None
+    for j in range(count):
+        mix = make(label + str(j) + " mix", "CompositorNodeGroup")
+        if mix.node_tree != rule_group:
+            mix.node_tree = rule_group
+        for output in root.outputs:
+            connect(output, mix.inputs[output.name])
+        if previous is not None:
+            connect(previous, mix.inputs["Previous"])
+        else:
+            _put(mix.inputs["Previous"], (0.,) * 3)
+        previous = mix.outputs[0]
+
+    def op(name, operation, *inputs):
+        node = make(label + name, "ShaderNodeVectorMath", operation)
+        for socket, value in zip(node.inputs, inputs):
+            connect(value, socket)
+        return node.outputs[0]
+
+    light = [op(kind, "MULTIPLY", render.outputs[LIGHT_PASSES["diffuse_" + kind][0]])
+             for kind in ("direct", "indirect")]
+    return op("weight", "MULTIPLY", previous, op("sum", "ADD", *light))
+
+
+def _set_light_weight(socket, delta):
+    """Compare at RNA's float32 precision before tagging the compositor."""
+    from array import array
+    global _writes
+    if tuple(socket.default_value) != tuple(array("f", delta)):
+        socket.default_value = delta
+        _writes += 1
+
+
+def _bypassed_light_stack(settings, render, old):
+    """Keep only an exact single-object chain disabled by its Light toggle."""
+    if not settings.light_pass:
+        return ""
+    terms = [(i, key) for i, item in enumerate(settings.items) if item.enabled and not item.light_enabled
+             for key in LIGHT_PASSES if getattr(item, "light_muted_" + key, False)
+             or getattr(item, "light_" + key) != 100.
+             or tuple(getattr(item, "light_color_" + key)) != (1., 1., 1.)]
+    if not terms or terms[0][0] != terms[-1][0]:
+        return ""
+    active = repr(terms)
+    bypass = "bypass:" + active
+    if old not in (active, bypass):
+        return ""
+    from . import ops
+    session = ops.lighting_for(settings.id_data)
+    if session is None or any(key.startswith("transmission_") and not session.transmission
+                              for _, key in terms):
+        return ""
+    if any(name and (name not in render.outputs or not render.outputs[name].enabled)
+           for _, key in terms for name in LIGHT_PASSES[key]):
+        return ""
+    return bypass
+
+
+def _sync_lighting(tree, nodes, render, settings):
+    """Reuse the live render sockets. A drag changes an RGB multiplier, never an image."""
+    global _writes
+    edits = light_edits(settings)
+    old = tree.get("cf_light_stack", "")
+    if not edits and not old:
+        # A saved graph can lose its topology marker. Neutral reset still
+        # retires owned blocks, without touching unrelated artist nodes.
+        if not any(name.startswith(_LIGHT) and node.parent == nodes[FRAME]
+                   for name, node in nodes.items()):
+            return
+        old = "untracked"
+    # Decide before pass validation. A missing render must never masquerade
+    # as a user bypass. The distinct marker forces normal rewiring on return.
+    bypass = _bypassed_light_stack(settings, render, old) if not edits else ""
+    scene = settings.id_data
+    if edits:
+        from . import ops
+        if ops.lighting_for(scene) is None or any(
+                name and (name not in render.outputs or not render.outputs[name].enabled)
+                for _, key, _ in edits
+                for part in (("diffuse_direct", "diffuse_indirect") if key == "selection" else (key,))
+                for name in LIGHT_PASSES[part]):
+            edits = ()
+    # Saved inline graphs have different socket layouts, even at equal rule counts.
+    topology = repr([(i, key, len(delta[2]), _SELECTION_SCHEMA) if key == "selection" else (i, key)
+                     for i, key, delta in edits]) if edits else bypass
+    if old == topology:
+        for i, key, delta in edits:
+            if key == "selection":
+                _selection_inputs(nodes, _LIGHT + f"{i} {key} ", delta)
+            else:
+                _set_light_weight(nodes[_LIGHT + f"{i} {key} weight"].inputs[1], delta)
+        return
+    frame = nodes[FRAME]
+    # Keep unaffected per-mask blocks when a pass enters or leaves the sum.
+    # The first mask using a pass owns its colour product, so its removal can
+    # also change the weight input of a surviving block. Resolve all references
+    # from this sync's index, never across undo or a graph rebuild.
+    spare = {name: node for name, node in nodes.items()
+             if name.startswith(_LIGHT) and node.parent == frame}
+    # Only the shared root and per-rule mix names changed node type. Retire
+    # those owned instances before snapshotting links, never their datablocks.
+    for name, node in tuple(spare.items()):
+        if (name == _LIGHT + "selection root" or " selection " in name and name.endswith(" mix")):
+            if node.bl_idname != "CompositorNodeGroup":
+                tree.nodes.remove(spare.pop(name))
+                del nodes[name]
+
+    def make(name, kind, operation=None):
+        node = spare.pop(name, None)
+        if node is None:
+            node = tree.nodes.new(kind)
+            node.name = name
+            node.parent = frame
+            if operation:
+                node.operation = operation
+            nodes[name] = node
+        return node
+
+    def vector(name, operation):
+        return make(name, "ShaderNodeVectorMath", operation)
+
+    # Socket.links walks the entire compositor. Each destination is visited
+    # once, so a single snapshot suffices even as new sockets are added.
+    feeding = {link.to_socket: link.from_socket for link in tree.links} if spare else {}
+
+    def connect(output, socket):
+        if feeding.get(socket) != output:
+            tree.links.new(output, socket)
+
+    source = _source(tree, render)
+    terms = {}
+    for i, key, delta in edits:
+        label = _LIGHT + f"{i} {key} "
+        if key == "selection":
+            weighted = _selection_term(render, terms, label, len(delta[2]), make, connect)
+            _selection_inputs(nodes, label, delta)
+        elif key not in terms:
+            name, tint = LIGHT_PASSES[key]
+            term = render.outputs[name]
+            if tint:
+                product = vector(label + "color", "MULTIPLY")
+                connect(term, product.inputs[0])
+                connect(render.outputs[tint], product.inputs[1])
+                term = product.outputs[0]
+            terms[key] = term
+        if key != "selection":
+            weight = vector(label + "weight", "MULTIPLY")
+            connect(terms[key], weight.inputs[0])
+            _set_light_weight(weight.inputs[1], delta)
+            weighted = weight.outputs[0]
+        # The Cryptomatte coverage is already divided by Combined alpha.
+        scaled = vector(label + "scale", "SCALE")
+        connect(weighted, scaled.inputs[0])
+        connect(nodes[PREFIX + f"Factor {i}"].outputs[0], scaled.inputs["Scale"])
+        add = spare.pop(label + "add", None)
+        if add is None:
+            add, a, b, out = _mix(tree, "ADD")
+            add.name = label + "add"
+            add.parent = frame
+            add.inputs[0].default_value = 1.
+        else:
+            a, b, out = _mix_sockets(add)
+        connect(source, a)
+        connect(scaled.outputs[0], b)
+        source = out
+    glare = nodes[PREFIX + "Glare"]
+    add = nodes[PREFIX + "Glare Add"]
+    connect(source, glare.inputs["Image"])
+    connect(source, next(s for s in add.inputs if s.name == "A" and s.type == "RGBA"))
+    if not settings.glare:
+        connect(source, nodes[PREFIX + "Straight"].inputs[0])
+    # While bypassed the original source feeds Glare and Straight directly.
+    # A reset, changed pass set or invalid session retires the disconnected nodes.
+    if not bypass:
+        for node in spare.values():
+            tree.nodes.remove(node)
+    tree["cf_light_stack"] = topology
+    _writes += 1
+
+
 def _alpha_convert(tree, name, kind, src):
     n = tree.nodes.new("CompositorNodePremulKey")
     n.name = PREFIX + name
@@ -761,9 +1111,10 @@ def same_masks(scene):
     return True
 
 
-def curve_node(scene):
+def curve_node(scene, index=None):
     tree = tree_of(scene)
-    return tree.nodes.get(PREFIX + "Curves") if tree is not None else None
+    name = "Curves" if index is None else f"Curves {index}"
+    return tree.nodes.get(PREFIX + name) if tree is not None else None
 
 
 def _curve_points(node):
@@ -796,20 +1147,21 @@ def put_curve(node, stored):
     node.mapping.update()
 
 
-def set_curve(scene, stored, *, refresh=True):
+def set_curve(scene, stored, *, refresh=True, index=None):
     """Apply a curve. Preset transactions refresh once after all fields are set."""
     settings = scene.crypto_color
-    settings.curves = stored
-    node = curve_node(scene)
+    owner = settings if index is None else settings.items[index]
+    owner.curves = stored
+    node = curve_node(scene, index)
     if node is not None:
         put_curve(node, stored)
+        if index is not None:
+            node["cf_curve"] = stored
         node.inputs["Factor"].default_value = 1.0  # setting a socket is what updates the tree
     if refresh:
-        request(scene)
-
-
-def _glowing(settings):
-    return settings.glare and not settings.compare  # Before shows the render as it was
+        # A global curve can finish Reset All. Only a single object's
+        # curve is independent of the other grading and lighting controls.
+        request(scene, ("curve", index) if index is not None else None)
 
 
 def _add_glare(tree, source, render):
@@ -843,15 +1195,15 @@ def _add_glare(tree, source, render):
     return picture.outputs[0], alpha
 
 
-def _stack_key(settings, render, omit_tail=None, previous_layer=None, removed=(), moved=None):
+def _stack_key(settings, render, truncate=None, previous_layer=None, removed=(), moved=None):
     stacks = []
     for owner in (settings, *settings.items):
         layers = [(g.paint, g.image.name if g.image else "") for g in owner.layers]
         if previous_layer is not None and owner == previous_layer[0]:
             index, paint, name = previous_layer[1:]
             layers[index] = (paint, name)
-        if owner == omit_tail:
-            layers.pop()
+        if truncate is not None and owner == truncate[0]:
+            del layers[truncate[1]:]
         stacks.append((owner.stack_mode, layers))
     if moved:
         index,source,target=moved
@@ -982,16 +1334,21 @@ def _remove_fills(tree, render, settings, nodes, removed):
 
 
 def _append_fill(tree, render, settings, nodes):
-    """Splice one ordinary fill into the chain, preserving downstream links."""
+    """Splice an appended run of pass-through fills without rebuilding other stacks."""
     for i, owner in enumerate((settings, *settings.items), -1):
         n = len(owner.layers)
         key = "Global" if i < 0 else str(i)
         if not n or PREFIX + f"Layer {key} {n-1}" in nodes:
             continue
+        # Only a contiguous new suffix is safe. Validate the entire previous
+        # topology, including other owners, UV availability and image names.
+        first = next(j for j in range(n) if PREFIX + f"Layer {key} {j}" not in nodes)
         if (owner.stack_mode != "PASS"
-                or tree.get("cf_stack") != _stack_key(settings, render, owner)):
+                or any(PREFIX + f"Layer {key} {j}" in nodes for j in range(first+1, n))
+                or (PREFIX + "Stack " + key in nodes) != bool(first)
+                or tree.get("cf_stack") != _stack_key(settings, render, (owner, first))):
             return False
-        previous = (f"Layer {key} {n-2}" if n > 1 else
+        previous = (f"Layer {key} {first-1}" if first else
                     "Picture grad2" if i < 0 else f"grad2 {i}")
         anchor = nodes.get(PREFIX + previous)
         if anchor is None or (i >= 0 and PREFIX + f"Feather {i}" not in nodes):
@@ -1001,15 +1358,18 @@ def _append_fill(tree, render, settings, nodes):
         if not targets or any(not s.node.name.startswith(PREFIX) for s in targets):
             return False
         factor = None if i < 0 else nodes[PREFIX + f"Feather {i}"].outputs["Image"]
-        if n == 1:
+        if first == 0:
             out = _stack(tree, render, owner, key, src, factor)
         else:
-            out = _stack_layer(tree, render, owner.layers[-1], f"Layer {key} {n-1}", src, factor)
+            out = src
+            for j in range(first, n):
+                out = _stack_layer(tree, render, owner.layers[j], f"Layer {key} {j}", out, factor)
         for target in targets:
             tree.links.new(out, target)
         for j, node in enumerate(node for node in tree.nodes if node.name not in nodes):
             node.parent = anchor.parent
             node.location = (anchor.location.x + 220*j, anchor.location.y - 340)
+            nodes[node.name] = node
         return True
     return False
 
@@ -1034,7 +1394,8 @@ def _layer_texture(tree, render, g, name, node):
         dot.operation="DOT_PRODUCT"
         tree.links.new(source,dot.inputs[0])
         shift=make("ShaderNodeMath","UV add"+str(axis))
-        shift.operation="ADD"
+        if shift.operation!="ADD":
+            shift.operation="ADD"
         tree.links.new(dot.outputs["Value"],shift.inputs[0])
         tree.links.new(shift.outputs[0],coords.inputs[axis])
     tree.links.new(split.outputs[2],coords.inputs[2])
@@ -1142,13 +1503,6 @@ def _stack(tree,render,owner,key,src,factor=None):
     return out
 
 
-def _material_tint(owner):
-    if not owner.layers or owner.stack_mode!="PASS" or not hasattr(owner,"mix_mode"):
-        return None
-    g=owner.layers[0]
-    return g if g.tint_source and g.paint=="SOLID" and g.mode==("NORMAL" if owner.mix_mode=="RAW" else "COLOR") else None
-
-
 def _sync_stack(nodes,owner,key,box,size,active=True):
     if not owner.layers:
         return
@@ -1167,6 +1521,7 @@ def _sync_layers(nodes,owner,key,box,size,active):
     global _writes
     any_on=False
     uv_sources = {}
+    uv_links = None
     for i,g in enumerate(owner.layers):
         node=nodes[PREFIX+"Layer %s %d"%(key,i)]
         usable=g.paint!="IMAGE" or (g.image is not None and node.inputs["Texture"].is_linked)
@@ -1190,10 +1545,15 @@ def _sync_layers(nodes,owner,key,box,size,active):
             if active and g.enabled and g.opacity:
                 coords = uv_sources.setdefault(transform, coords)
             socket = mapping.inputs["UV"]
-            if not socket.is_linked or socket.links[0].from_node != coords:
+            if uv_links is None:
+                # Socket.links scans every link for every texture. Each map
+                # has a distinct destination and is updated once per stack.
+                uv_links = {link.to_socket: link.from_node for link in mapping.id_data.links
+                            if link.to_socket.name == "UV"}
+            if uv_links.get(socket) != coords:
                 mapping.id_data.links.new(coords.outputs[0], socket)
                 _writes += 1
-        _sync_gradient(node,g,box,size,active and usable and not (i==0 and _material_tint(owner)),isolated=owner.stack_mode!="PASS")
+        _sync_gradient(node,g,box,size,active and usable,isolated=owner.stack_mode!="PASS")
         any_on |= not node.mute
     mix=nodes[PREFIX+"Stack "+key]
     weight=nodes.get(PREFIX+"Weight "+key)
@@ -1209,12 +1569,28 @@ def _masked_adjust(tree,i,source,adjusted,factor,label):
     return result
 
 
+def _levels_nodes(tree, source, owner, suffix=""):
+    levels = _affine_node(tree, "Levels" + suffix, source)
+    middle = tree.nodes.new("ShaderNodeGamma")
+    middle.name = PREFIX + "Levels Middle" + suffix
+    tree.links.new(levels.outputs[0], middle.inputs[0])
+    curves = tree.nodes.new("CompositorNodeCurveRGB")
+    curves.name = PREFIX + "Curves" + suffix
+    put_curve(curves, owner.curves)
+    if suffix and owner.curves:
+        curves["cf_curve"] = owner.curves
+    tree.links.new(middle.outputs[0], curves.inputs["Image"])
+    return curves.outputs[0]
+
+
 def rebuild(scene):
     """Build our nodes anew: the mask list decides how many there are."""
     if not is_on(scene):
         return
     tree = _prepare(scene)
     settings = scene.crypto_color
+    if settings.light_pass:
+        _selection_groups()
     keep_curve(scene)
     for node in _own(tree):
         tree.nodes.remove(node)
@@ -1229,8 +1605,9 @@ def rebuild(scene):
     # Keep the branch ready but disconnected while off. Toggling two links
     # must not rebuild masks, curves and all object effects.
     glow, glow_alpha = _add_glare(tree, source, render)
-    tree["cf_bloom_connected"] = _glowing(settings)
-    if _glowing(settings):
+    tree.pop("cf_light_stack", None)
+    tree["cf_bloom_connected"] = settings.glare
+    if settings.glare:
         source, picture_alpha = glow, glow_alpha
     straight = _alpha_convert(tree, "Straight", "To Straight", source)
     # Alpha 1 all the way to «Alpha», which puts the render's back. In Blender 5.3 a soft
@@ -1313,15 +1690,12 @@ def rebuild(scene):
     last = _affine_node(tree, "Log Scale", last).outputs[0]
     tones = _tones_node(tree, "Tones", last)
     tones.inputs["Factor"].default_value = 1.0
-    levels = _affine_node(tree, "Levels", tones.outputs[0])
-    middle = tree.nodes.new("ShaderNodeGamma")
-    middle.name = PREFIX + "Levels Middle"
-    tree.links.new(levels.outputs[0], middle.inputs[0])
-    curves = tree.nodes.new("CompositorNodeCurveRGB")
-    curves.name = PREFIX + "Curves"
-    put_curve(curves, settings.curves)
-    tree.links.new(middle.outputs[0], curves.inputs["Image"])
-    contrast = _affine_node(tree, "Contrast", curves.outputs[0])
+    last = tones.outputs[0]
+    for i, item in enumerate(settings.items):
+        adjusted = _levels_nodes(tree, last, item, f" {i}")
+        last = _masked_adjust(tree, i, last, adjusted, factors[i], "Levels")
+    last = _levels_nodes(tree, last, settings)
+    contrast = _affine_node(tree, "Contrast", last)
     gamma = tree.nodes.new("ShaderNodeGamma")
     gamma.name = PREFIX + "Gamma"
     tree.links.new(contrast.outputs[0], gamma.inputs[0])
@@ -1365,14 +1739,9 @@ def rebuild(scene):
     last=grain_out
     tree["cf_stack"]=_stack_key(settings,render)
     tree["cf_graph_revision"] = GRAPH_REVISION
-    clean = _view_node(tree, "Before", settings, scene_exposure.outputs[0])
-    compare, a, b, out = _mix(tree)
-    compare.name = PREFIX + "Compare"
-    tree.links.new(last, a)
-    tree.links.new(clean.outputs[0], b)
     scene_gamma = tree.nodes.new("ShaderNodeGamma")
     scene_gamma.name = PREFIX + "Scene Gamma"
-    tree.links.new(out, scene_gamma.inputs[0])
+    tree.links.new(last, scene_gamma.inputs[0])
     alpha = tree.nodes.new("CompositorNodeSetAlpha")
     alpha.name = PREFIX + "Alpha"
     alpha.inputs["Type"].default_value = "Replace Alpha"
@@ -1428,16 +1797,36 @@ def _set_space(node, source, target):
         _writes += 1
 
 
-def _tones_in_use(settings):
+@lru_cache(maxsize=128)
+def _curve_active(stored):
+    """Match curve_is_flat without walking the compositor for each mask."""
+    return bool(stored) and any(
+        len(points) != 2 or any((round(x, 5), round(y, 5)) != (i, i)
+                                for i, (x, y, _) in enumerate(points))
+        for points in json.loads(stored))
+
+
+def _tones_in_use(settings, *, curve_override=None, index=None):
     """Anything that works in log: without it the picture skips the trip there and back."""
     if (settings.g_highlights or settings.g_shadows or settings.g_whites or settings.g_blacks or settings.g_brightness
             or settings.g_contrast or settings.g_gamma != 1 or settings.g_offset or settings.level_black
             or settings.level_white != 100 or settings.level_middle != 1):
         return True
-    node = curve_node(settings.id_data)
-    if node is not None and not curve_is_flat(node):
-        return True
-    return any(item.enabled and (item.highlights or item.shadows or item.contrast) for item in settings.items)
+    if index is None and curve_override is not None:
+        if _curve_active(curve_override):
+            return True
+    else:
+        node = curve_node(settings.id_data)
+        if node is not None and not curve_is_flat(node):
+            return True
+    for i, item in enumerate(settings.items):
+        if not item.enabled:
+            continue
+        if (item.highlights or item.shadows or item.contrast or item.level_black
+                or item.level_white != 100 or item.level_middle != 1
+                or _curve_active(curve_override if i == index and curve_override is not None else item.curves)):
+            return True
+    return False
 
 
 def _sync_log(nodes, settings):
@@ -1468,7 +1857,7 @@ def _sync_tones(node, highlights, shadows, whites=0.0, blacks=0.0, middle=0.0, a
 
 
 def _sync_vignette(node, settings):
-    _mute(node, settings.vignette == 0)
+    _mute(node, not settings.vignette_enabled or settings.vignette == 0)
     if not node.mute:
         amount = 1.0 + settings.vignette / 100.0
         _put(node.inputs["Tint"], (amount, amount, amount, 1.0))
@@ -1476,16 +1865,32 @@ def _sync_vignette(node, settings):
         _put(node.inputs["Reach"], 100.0 / settings.vignette_soft)
 
 
-def _sync_levels(nodes, settings):
+def _sync_levels(nodes, settings, index=None):
     """The black and white points are places in n, between AgX's black and white."""
     black, white = settings.level_black / 100.0, settings.level_white / 100.0
     scale = 1.0 / max(white - black, 0.01)
-    _put_affine(nodes[PREFIX + "Levels"], scale, -black * scale)
-    middle = nodes[PREFIX + "Levels Middle"]
-    _mute(middle, settings.level_middle == 1)
+    suffix = "" if index is None else f" {index}"
+    active = index is None or settings.enabled
+    levels = nodes[PREFIX + "Levels" + suffix]
+    _put_affine(levels, scale, -black * scale, active)
+    middle = nodes[PREFIX + "Levels Middle" + suffix]
+    _mute(middle, not active or settings.level_middle == 1)
     _put(middle.inputs["Gamma"], 1.0 / settings.level_middle)
-    curves = nodes[PREFIX + "Curves"]
-    _mute(curves, curve_is_flat(curves))
+    curves = nodes[PREFIX + "Curves" + suffix]
+    if index is None:
+        _mute(curves, curve_is_flat(curves))
+        return
+    # Mask settings can be replaced in bulk (recipe, rollback or reset).
+    # Never copy a previous occupant's node back onto the new mask.
+    stored = settings.curves
+    if curves.get("cf_curve", "") != stored:
+        global _writes
+        put_curve(curves, stored)
+        curves["cf_curve"] = stored
+        curves.inputs["Factor"].default_value = 1.0
+        _writes += 1
+    _mute(curves, not active or not _curve_active(stored))
+    _mute(nodes[PREFIX + "Levels Mix" + suffix], levels.mute and middle.mute and curves.mute)
 
 
 def _linear(value):
@@ -1497,14 +1902,15 @@ def _sync_glare(nodes, settings):
     global _writes
     glare = nodes[PREFIX + "Glare"]
     tree = glare.id_data
-    enabled = _glowing(settings)
+    enabled = settings.glare
     if tree.get("cf_bloom_connected") != enabled:
         if enabled:
             source = nodes[PREFIX + "Glare Picture"].outputs[0]
             alpha = nodes[PREFIX + "Glare Alpha"].outputs[0]
         else:
             render = _base_nodes(tree)[0]
-            source, alpha = _source(tree, render), render.outputs["Alpha"]
+            source = glare.inputs["Image"].links[0].from_socket
+            alpha = render.outputs["Alpha"]
         tree.links.new(source, nodes[PREFIX + "Straight"].inputs[0])
         tree.links.new(alpha, nodes[PREFIX + "Alpha"].inputs["Alpha"])
         tree["cf_bloom_connected"] = enabled
@@ -1551,27 +1957,33 @@ def sync(scene, removed=(), *, moved=None):
     wanted = ["grad2 %d" % i for i in range(len(settings.items))] + ["Tone %d" % i for i in range(len(settings.items))]
     wanted += ["Balance %d"%i for i in range(len(settings.items))]
     wanted += ["Fill %d" % i for i in range(len(settings.items))]
-    wanted += ["Grain","Exposure", "Compare", "Picture grad2", "Tones", "Curves", "Vignette", "Log Out"]
-    if _legacy_vibrance(nodes) or any(PREFIX + name not in nodes for name in wanted) or any(PREFIX + name not in nodes for name in ("Glare", "Glare Picture", "Glare Alpha", "Straight", "Alpha")):
+    wanted += [f"{name} {i}" for i in range(len(settings.items))
+               for name in ("Levels", "Levels Middle", "Curves", "Levels Mix")]
+    wanted += ["Grain","Exposure", "Scene Gamma", "Picture grad2", "Tones", "Curves", "Vignette", "Log Out"]
+    if (tree.get("cf_graph_revision") != GRAPH_REVISION or _legacy_vibrance(nodes)
+            or any(PREFIX + name not in nodes for name in wanted)
+            or any(PREFIX + name not in nodes for name in ("Glare", "Glare Picture", "Glare Alpha", "Straight", "Alpha"))):
         rebuild(scene)
         return
 
     render = _base_nodes(tree)[0]
     signature = _stack_key(settings, render)
     if tree.get("cf_stack") != signature:
+        appended = False
         if moved:
             changed=_move_fill(tree,render,settings,nodes,moved)
         elif removed:
             changed=_remove_fills(tree,render,settings,nodes,removed)
         else:
-            changed=(_append_fill(tree,render,settings,nodes) or
-                     _replace_fill(tree,render,settings,nodes))
+            appended = _append_fill(tree,render,settings,nodes)
+            changed = appended or _replace_fill(tree,render,settings,nodes)
         if not changed:
             rebuild(scene)
             return
         _writes += 1
         tree["cf_stack"] = signature
-        nodes = {n.name: n for n in tree.nodes}
+        if not appended:
+            nodes = {n.name: n for n in tree.nodes}
 
     scene_exposure = nodes[PREFIX + "Scene Exposure"]
     _put(scene_exposure.inputs["Exposure"], settings.scene_exposure)
@@ -1588,8 +2000,7 @@ def sync(scene, removed=(), *, moved=None):
     _mute(balance, settings.g_temperature == 0 and settings.g_tint == 0)
     _put(nodes[PREFIX + "Exposure"].inputs["Exposure"], settings.g_exposure)
 
-    for name in ("View", "Before"):
-        _set_view(nodes[PREFIX + name], settings)
+    _set_view(nodes[PREFIX + "View"], settings)
     for node in _raw_group().nodes:
         if node.bl_idname == "CompositorNodeConvertToDisplay":
             _set_view(node, settings)
@@ -1599,6 +2010,7 @@ def sync(scene, removed=(), *, moved=None):
     _sync_log(nodes, settings)
     _sync_vignette(nodes[PREFIX + "Vignette"], settings)
     _sync_glare(nodes, settings)
+    _sync_lighting(tree, nodes, render, settings)
     hue = nodes[PREFIX + "Hue"]
     _put(hue.inputs["Hue"], 0.5 + settings.g_hue)
     _put(hue.inputs["Saturation"], settings.g_saturation)
@@ -1609,6 +2021,7 @@ def sync(scene, removed=(), *, moved=None):
 
     _sync_stack(nodes,settings,"Global",(0,0,1,1),size)
     for i, item in enumerate(settings.items):
+        _sync_levels(nodes, item, i)
         wb=nodes[PREFIX+"Balance %d"%i]
         temperature,tint=_temperature_inputs(wb)
         _put(temperature,6500.+item.temperature*30.)
@@ -1630,9 +2043,7 @@ def sync(scene, removed=(), *, moved=None):
         ramp = item.fill_type == "GRADIENT"
         _sync_gradient(nodes[PREFIX + "Fill %d" % i], item.ramp, item.bbox, size,
                        active=item.enabled and ramp, fill=True)
-        tint=_material_tint(item)
         amount = 0.0 if ramp else item.fill
-        if tint:amount=tint.opacity*item.stack_opacity/100 if tint.enabled else 0.0
         idle = not item.enabled or (amount == 0 and item.hue == 0 and item.saturation == 1)
         in_raw = item.mix_mode == "RAW"
         gain = 2.0 ** settings.scene_exposure  # the picture has it already at this point
@@ -1644,7 +2055,7 @@ def sync(scene, removed=(), *, moved=None):
         for node in (raw, post):
             _put(node.inputs["Hue"], 0.5 + item.hue)
             _put(node.inputs["Saturation"], item.saturation)
-            _put(node.inputs["Brand"], (*(tint.color_a if tint else item.color), 1.0))
+            _put(node.inputs["Brand"], (*item.color, 1.0))
             _put(node.inputs["Amount"], amount / 100.0)
         _put(post.inputs["Keep"], item.keep_light / 100.0)
         _put(post.inputs["Neutral"], (*item.neutral, 1.0))
@@ -1654,9 +2065,6 @@ def sync(scene, removed=(), *, moved=None):
     grain=nodes[PREFIX+"Grain"]
     _put(grain.inputs[0],settings.grain/100.)
     _mute(grain,settings.grain==0.)
-    compare = nodes[PREFIX + "Compare"]
-    _put(compare.inputs[0], 1.0)
-    _mute(compare, not settings.compare)  # muted, the clean branch isn't computed at all
 
 
 def set_viewports(mode):
@@ -1693,15 +2101,17 @@ _warm_tick=None
 def _free():
     now = time.perf_counter()
     if _compositing["running"]:
-        # Recover a missing completion callback, never interrupt a slow job.
-        return (now - _compositing["since"] > STUCK
-                and not bpy.app.is_job_running("COMPOSITE"))
+        if now - _compositing["since"] <= STUCK or bpy.app.is_job_running("COMPOSITE"):
+            return False
+        # A dropped post/cancel callback must also retire the stale generation.
+        # Otherwise busy() and the released preview can wait indefinitely.
+        _composite_ended()
     return now >= _compositing["due"]
 
 
 def _apply_fill_edit(scene, path):
     """Sync one existing stack for continuous fill controls, including UV.
-    Structural changes and lighting tint remain on the complete sync path.
+    Structural changes remain on the complete sync path.
     """
     tree = tree_of(scene)
     settings = scene.crypto_color
@@ -1709,8 +2119,6 @@ def _apply_fill_edit(scene, path):
     if tree is None or (local and not 0 <= path[1] < len(settings.items)):
         return sync(scene)
     owner = settings.items[path[1]] if local else settings
-    if local and _material_tint(owner):
-        return sync(scene)
     render, output = _base_nodes(tree)
     if render is None or output is None or tree.get("cf_stack") != _stack_key(settings, render):
         return sync(scene)
@@ -1730,6 +2138,33 @@ def _apply_edit(scene, handle):
     """Resolve RNA and current node references after undo."""
     if handle is None or not is_on(scene):
         return sync(scene)
+    if handle[0] in {"light", "curve"}:
+        # Resolve fresh RNA references after undo. Mixed requests are
+        # coalesced into a full sync by request().
+        tree = tree_of(scene)
+        if tree is None or tree.get("cf_graph_revision") != GRAPH_REVISION:
+            return sync(scene)
+        settings = scene.crypto_color
+        render, output = _base_nodes(tree)
+        if render is None or output is None or tree.get("cf_stack") != _stack_key(settings, render):
+            return sync(scene)
+        nodes = {node.name: node for node in tree.nodes}
+        if handle[0] == "curve":
+            i = handle[1]
+            if not 0 <= i < len(settings.items):
+                return sync(scene)
+            shared = ("Log In", "Log Out", "Log Scale", "Log Unscale", "Contrast", "Gamma", "Offset", "Curves")
+            local = ("Levels", "Levels Middle", "Curves", "Levels Mix")
+            if (FRAME not in nodes or any(PREFIX + name not in nodes for name in shared)
+                    or any(PREFIX + f"{name} {i}" not in nodes for name in local)):
+                return sync(scene)
+            _sync_levels(nodes, settings.items[i], i)
+            return _sync_log(nodes, settings)
+        if (FRAME not in nodes or any(PREFIX + name not in nodes for name in
+                ("Glare", "Glare Add", "Straight")) or
+                any(PREFIX + f"Factor {i}" not in nodes for i in range(len(settings.items)))):
+            return sync(scene)
+        return _sync_lighting(tree, nodes, render, settings)
     if handle[0] == "fill":
         return _apply_fill_edit(scene,handle[1:])
     if handle[0] == "delete":
@@ -1801,7 +2236,7 @@ def _settle_tick():
 def busy():
     """A picture is on its way: whatever needs the finished one waits for this."""
     state = _compositing
-    return (state["waiting"] is not None or state["running"] or time.perf_counter() < state["due"]
+    return (state["waiting"] is not None or not _free()
             or _settle["scene"] is not None or _warming)
 
 
@@ -1988,6 +2423,7 @@ def _strip(tree):
     if render and output:
         tree.links.new(_source(tree, render), output.inputs[0])
     tree.pop("cf_bloom_connected", None)
+    tree.pop("cf_light_stack", None)
     tree.pop(SOURCE_KEY, None)
 
 
@@ -2040,6 +2476,7 @@ def migrate_fills(scene):
 
 
 def migrate_all(*, refresh=False):
+    lighting = False
     for scene in bpy.data.scenes:
         if not scene.is_editable:
             continue
@@ -2053,6 +2490,7 @@ def migrate_all(*, refresh=False):
         migrate(scene)
         if not is_on(scene):
             continue
+        lighting |= settings.light_pass
         tree = tree_of(scene)
         if tree is not None:
             if EFFECTS and scene.get(SLOT_KEY) != _effect(scene).name:
@@ -2066,7 +2504,9 @@ def migrate_all(*, refresh=False):
         else:
             sync(scene)
         migrate_fills(scene)
-    _collect_unused_groups()
+    # Neutral lighting has no live rule instances yet. Keep the validated
+    # helpers prepared by rebuild, or prime them for an existing saved tree.
+    _collect_unused_groups(keep=_selection_groups() if lighting else ())
 
 
 def _generated_effect(tree):
@@ -2084,14 +2524,14 @@ def _generated_effect(tree):
     return all(node in owned or node in (render, output, inputs[0]) for node in tree.nodes)
 
 
-def _collect_unused_groups():
+def _collect_unused_groups(*, keep=()):
     # A parent holds references to its helper groups. Remove parents first.
     # Run only on enable, load and disable, never during an interactive edit.
     for tree in list(bpy.data.node_groups):
         if not tree.users and not tree.use_fake_user and not tree.asset_data and _generated_effect(tree):
             bpy.data.node_groups.remove(tree, do_unlink=False)
     for group in list(bpy.data.node_groups):
-        if (group.get(GROUP_KEY) == group.name and not group.users and not group.library
+        if (group.get(GROUP_KEY) == group.name and group not in keep and not group.users and not group.library
                 and not group.override_library and not group.use_fake_user and not group.asset_data):
             bpy.data.node_groups.remove(group, do_unlink=False)
 

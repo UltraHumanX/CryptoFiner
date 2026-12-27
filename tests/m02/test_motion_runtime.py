@@ -63,6 +63,86 @@ a.reset()
 assert not a.states and not a.channels and a.generation==0
 print("PASS single clock, coalescing, isolation, reversal, failed frame, idle and eviction")
 
+
+def check_speed():
+    assert motion.ANIMATION_SPEEDS==(.5,.75,1.,1.25,1.5,2.)
+    reveal=(1,"reveal","light")
+    hover=(1,"button",("save",))
+    action=(1,"action","mask")
+    wheel=(1,"wheel","main","picture")
+    for speed in motion.ANIMATION_SPEEDS:
+        timer=Clock()
+        timer.t=100.
+        requests=[]
+        runtime=motion.Runtime(native,requests.append,timer)
+        assert runtime.speed==1.
+        runtime.set_speed(str(speed))
+        runtime.begin()
+        for key in (reveal,hover,action,wheel):
+            runtime.snap(key,0.)
+            runtime.ease(key,1.)
+        runtime.kick(("save",))
+        runtime.track("menu",1.,motion.MENU_OPEN,initial=0.)
+        runtime.track("pointer",1.,motion.FOLLOW,initial=0.)
+        start=runtime.sweep()
+        runtime.finish(True)
+        assert requests==[100.+motion.SHIMMER/speed]
+        timer.t+=.04
+        runtime.begin()
+        timer.t+=.02
+        assert runtime.now()==100.04
+        elapsed=.04*speed
+        assert abs(runtime.motion_time()-start-elapsed)<1e-10
+        assert abs(runtime.sweep_phase(start)-elapsed/motion.SHIMMER)<1e-10
+        def expected(preset,seconds):
+            return motion.solve(0.,0.,1.,*preset,seconds)[0]
+        assert abs(runtime.measure_reveal(reveal,1.,[])-expected(motion.REVEAL,elapsed))<1e-9
+        assert abs(runtime.ease(hover,1.)-expected(motion.BUTTON_IN,elapsed))<1e-9
+        assert abs(runtime.track("menu",1.,motion.MENU_OPEN)-expected(motion.MENU_OPEN,elapsed))<1e-9
+        assert abs(runtime.bubble(("save",))-motion.solve(0.,64.,0.,*motion.BUBBLE,elapsed)[0])<1e-9
+        assert abs(runtime.ease(action,1.)-native.motion(elapsed/motion.ACTION_TIME))<1e-9
+        assert abs(runtime.ease(wheel,1.)-native.motion(.04/motion.DURATIONS["wheel"]))<1e-9
+        assert abs(runtime.track("pointer",1.,motion.FOLLOW)-expected(motion.FOLLOW,.04))<1e-9
+        assert runtime.deadline==runtime.now()+motion.WAKE_INTERVAL
+        runtime.finish(True)
+        grip=motion.Gesture(runtime,native)
+        grip.grab(("slider",),0.,0.,1.,())
+        assert grip.last_input==timer.t and grip.until==timer.t+motion.RETURN_TIME
+        grip.sample(("slider",),0.,0.,release=True)
+        assert requests[-1]==timer.t+motion.RETURN_TIME
+        runtime.reduced=True
+        runtime.begin()
+        assert runtime.ease(reveal,0.)==0. and not runtime.bubbles
+        runtime.finish(True)
+
+    timer=Clock()
+    timer.t=40.
+    requests=[]
+    runtime=motion.Runtime(native,requests.append,timer)
+    runtime.request(40.2)
+    start=runtime.sweep()
+    runtime.track("menu",1.,motion.MENU_OPEN,initial=0.)
+    timer.t=40.125
+    before=runtime.track("menu",1.,motion.MENU_OPEN)
+    runtime.set_speed(.5)
+    assert runtime.track("menu",1.,motion.MENU_OPEN)==before
+    assert runtime.sweep_phase(start)==.25 and runtime.timed_until==40.2
+    assert 40.875 in requests
+    timer.t=40.375
+    runtime.set_speed(2.)
+    assert runtime.sweep_phase(start)==.5 and requests[-1]==40.5
+    runtime.begin()
+    assert not runtime.settled()
+    runtime.finish(True)
+    timer.t=40.5
+    runtime.begin()
+    assert runtime.sweep_phase(start)==1. and runtime.settled()
+    runtime.finish(True)
+
+
+check_speed()
+print("PASS six visual speeds, continuous retiming, physical wake, pointer and scroll clocks")
+
 # A sampled spring's final timer ticks must not hide an idle layout. A real
 # duration-based animation remains active even without new wake requests.
 clock.t=10.
@@ -109,9 +189,11 @@ def check_preview_gate():
               and n.name=="_preview_can_warm")
     view=NS(region=1,anim=a,press=None)
     other=NS(region=2,press=None)
-    area=NS(type="IMAGE_EDITOR",regions=[NS(type="WINDOW",as_pointer=lambda:1),
-                                        NS(type="WINDOW",as_pointer=lambda:2)])
-    ctx=NS(space_data=NS(image=1),window_manager=NS(windows=[NS(screen=NS(areas=[area]))]))
+    def editor(pointer):
+        return NS(type="IMAGE_EDITOR",spaces=NS(active=NS(image=1)),
+                  regions=[NS(type="WINDOW",as_pointer=lambda:pointer)])
+    area,second=editor(1),editor(2)
+    ctx=NS(space_data=area.spaces.active,window_manager=NS(windows=[NS(screen=NS(areas=[area,second]))]))
     active={1:(None,clock.t+.025)}
     env=dict(_views={1:view,2:other},_active_regions=active,_preview_focus_region=1,
              motion=motion,ops=NS(viewer_image=lambda:1),_tab_motion_active=lambda v:False,
@@ -126,6 +208,10 @@ def check_preview_gate():
     del active[2]
     other.press=("slider",)
     assert not ready()
+    env["_preview_focus_region"]=2
+    second.spaces.active.image=3
+    assert ready() and env["_preview_focus_region"]==1
+    second.spaces.active.image=1
     other.press=None
     a.request(clock.t+.035,sampled=True)
     assert not ready()
@@ -280,7 +366,8 @@ check_notice_tail()
 print("PASS hidden trailing notice releases warmup, stacked and reversing rows stay active")
 
 # Time dilation preserves peak size and the velocity cap even on re-grab.
-for control in ("slider","gpoint","stopcolor","thumb","gcolor","hstart","hend","hstop","gpick"):
+for control in ("slider","gpoint","stopcolor","thumb","gcolor","hstart","hend","hstop","gpick",
+                "selection_swatch","light_color"):
     t=Clock()
     runtime=motion.Runtime(native,lambda end:None,t)
     key=(control,)
@@ -303,3 +390,15 @@ for control in ("slider","gpoint","stopcolor","thumb","gcolor","hstart","hend","
         t.t=0.
 assert 0.6 < motion.ROUND_RATE < .8
 print("PASS round controls retain amplitude at slower speed")
+
+runtime=motion.Runtime(native,lambda end:None,Clock())
+key=(1,"button",("save",))
+runtime.reduced=True
+runtime.begin()
+assert runtime.ease(key,1.)==1.
+assert runtime.ease(key,0.)==0.
+runtime.kick(("save",))
+assert runtime.bubble(("save",))==0.
+runtime.reduced=False
+assert runtime.ease(key,1.)==0.
+print("PASS reduced motion snaps and restores regular easing")

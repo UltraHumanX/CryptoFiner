@@ -1,4 +1,4 @@
-import bpy, sys, importlib, tempfile, time, json, traceback
+import bpy, sys, importlib, os, tempfile, time, json, traceback
 from pathlib import Path
 from types import SimpleNamespace
 root, source, output=map(Path,sys.argv[-3:])
@@ -8,7 +8,11 @@ bpy.ops.wm.open_mainfile(filepath=str(source),load_ui=True,use_scripts=False)
 scene=bpy.context.scene
 settings=scene.crypto_color
 p,grade,ops=addon.panel,addon.grade,addon.ops
-folder=tempfile.TemporaryDirectory()
+if output_dir:=os.environ.get("CF_TEST_OUTPUT"):
+    Path(output_dir).mkdir(parents=True,exist_ok=False)
+    folder=SimpleNamespace(name=output_dir)
+else:
+    folder=tempfile.TemporaryDirectory()
 settings.out_dir=folder.name
 scene.cycles.samples=2
 scene.cycles.use_denoising=False
@@ -72,6 +76,51 @@ def click(key):
     q=hit(key)
     g.invoke(None,ctx,event(*q))
     g.exit(None,ctx,False)
+
+
+def check_divider_gap(key, section, inset=0):
+    """Measure from the resting paint to the near edge of the next divider."""
+    u=p.ui.overlay_scale
+    _,_,bottom,*_=next(h for h in p.ui.hits if h[0]==key)
+    _,_,y,_,height,_=next(h for h in p.ui.hits if h[0]==("section",section))
+    gap=(bottom-y-height)/u+inset-2
+    assert abs(gap-16)<.1,(key,gap)
+    result.setdefault("divider_gaps",{})[key[0]]=round(gap,2)
+
+
+def right_click_point(index, point):
+    """Use the current graph bounds after a reveal, edit or scroll."""
+    x,y,w,h,channel,owner,_=next(d for k,*_,d in p.ui.hits if k==("graph",))
+    assert owner==index
+    a,b=grade.curve_node(scene,index).mapping.curves[channel].points[point].location
+    q=round(x+w*a),round(y+h*b)
+    assert p._find(*q)[0]==("graph",),q
+    e=event(*q)
+    e.type="RIGHTMOUSE"
+    assert p.CCB_OT_swatch_menu.invoke(None,ctx,e)=={"FINISHED"}
+
+
+def ease(t):
+    return t*t*(3-2*t)
+
+
+def glide(origin, dx, dy, frames=60):
+    # Never skip a sample to catch up after a stall. Measure actual event cadence.
+    gaps, calls = [], []
+    for i in range(1, frames+1):
+        t = ease(i/frames)
+        start = time.perf_counter()
+        g.modal(None, ctx, event(round(origin[0]+dx*t), round(origin[1]+dy*t)), set())
+        calls.append(1000*(time.perf_counter()-start))
+        area.tag_redraw()
+        yield max(.001, 1/60-(time.perf_counter()-start))
+        gaps.append(1000*(time.perf_counter()-start))
+    result.setdefault("motion", []).append(dict(control=str(p.ui.press), samples=frames,
+        p95_ms=round(sorted(gaps)[int(.95*(frames-1))],2), worst_ms=round(max(gaps),2),
+        over33=sum(v>33 for v in gaps), over100=sum(v>100 for v in gaps)))
+    return max(calls)
+
+
 def exercise():
     bpy.ops.render.render()
     area.spaces.active.image=bpy.data.images["Render Result"]
@@ -94,9 +143,7 @@ def exercise():
     press_ms=(time.perf_counter()-start)*1000
     preview=p.ui.drag_preview
     assert preview and preview.get("prepared"),str(preview)[:300]
-    start=time.perf_counter()
-    g.modal(None,ctx,event(q[0]+14,q[1]),set())
-    move_ms=(time.perf_counter()-start)*1000
+    move_ms=yield from glide(q,14,0,18)
     assert settings.g_exposure!=old
     g.exit(None,ctx,False)
     result.update(objects=len(settings.items),size=list(ops.viewer_image().size),press_ms=press_ms,move_ms=move_ms,prepared=True,old=old,new=settings.g_exposure)
@@ -110,7 +157,7 @@ def exercise():
         q=hit(("tab",index))
         g.test_select(None,ctx,q)
         g.invoke(None,ctx,event(*q))
-        g.modal(None,ctx,event(q[0]+direction*160,q[1]+24),set())
+        yield from glide(q,direction*160,24,36)
         yield .07
         base,shape=rects["tab_flex"]
         dy=shape[1]+shape[3]/2-base[1]-base[3]/2
@@ -129,7 +176,7 @@ def exercise():
     yield .40
     slider=hit(key)
     g.invoke(None,ctx,event(*slider))
-    g.modal(None,ctx,event(slider[0]+350,slider[1]+20),set())
+    yield from glide(slider,350,20,78)
     yield .07
     yield .15
     base,shape=rects["slider_flex"]
@@ -169,5 +216,7 @@ def run():
     except Exception:result["error"]=traceback.format_exc()
     output.write_text(json.dumps(result,indent=2),encoding="utf-8")
     print(result,flush=True)
-    bpy.ops.wm.quit_blender()
+    # A setup error must never close an artist's interactive Blender session.
+    if os.environ.get("CF_TEST_INTERACTIVE")!="1":
+        bpy.ops.wm.quit_blender()
 bpy.app.timers.register(run,first_interval=1.5)

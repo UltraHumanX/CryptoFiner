@@ -1,8 +1,11 @@
 """M01 pixel regressions, executed by Blender with --background --factory-startup."""
 import importlib
+import json
 from pathlib import Path
 import sys
 import tempfile
+from types import SimpleNamespace
+from unittest.mock import patch
 
 import bpy
 import numpy as np
@@ -74,11 +77,172 @@ def delta(a, b):
     return float(np.max(np.abs(a-b)))
 
 
+def check_light_splice():
+    # Exercise the actual Blender sockets independently of EXR/session setup.
+    # Use Combined for both factors and reuse the fixture's single matte.
+    tree = grade.tree_of(scene)
+    render, _ = grade._base_nodes(tree)
+    first = (0, "diffuse_direct", (.25, .5, .75))
+    second = (1, "diffuse_direct", (-.5, 0., .5))
+    label = grade._LIGHT + "1 diffuse_direct "
+
+    def apply(*edits):
+        nodes = {n.name: n for n in tree.nodes}
+        nodes[grade.PREFIX + "Factor 1"] = nodes[grade.PREFIX + "Factor 0"]
+        with patch.object(grade, "light_edits", return_value=edits):
+            grade._sync_lighting(tree, nodes, render, settings)
+
+    with patch.object(addon.ops, "lighting_for", return_value=object()), \
+            patch.dict(grade.LIGHT_PASSES, diffuse_direct=("Image", "Image")):
+        with patch.object(grade, "light_edits", return_value=(first,)), \
+                patch.object(grade, "sync", side_effect=AssertionError("full sync on light release")):
+            grade._apply_edit(scene, ("light",))
+            assert grade._LIGHT + "0 diffuse_direct weight" in tree.nodes
+        grade._apply_edit(scene, ("light",))
+        assert not any(n.name.startswith(grade._LIGHT) for n in tree.nodes)
+        # A complete object bypass retains the chain but no pixel passes
+        # through it. Resolve sockets anew, as after restoring a saved graph.
+        item = SimpleNamespace(enabled=True, light_enabled=True, selections=[])
+        for key in grade.LIGHT_PASSES:
+            setattr(item, "light_" + key, 100.)
+            setattr(item, "light_color_" + key, (1.,) * 3)
+        item.light_diffuse_direct = 125.
+        single = SimpleNamespace(id_data=scene, light_pass=True, glare=False, items=[item])
+        prefix = grade._LIGHT + "0 diffuse_direct "
+
+        def update():
+            grade._sync_lighting(tree, {n.name: n for n in tree.nodes}, render, single)
+            return tree.nodes[grade.PREFIX + "Straight"].inputs[0].links[0].from_socket
+
+        update()
+        tree.nodes[prefix + "add"]["kept"] = True
+        item.light_enabled = False
+        assert update() == grade._source(tree, render)
+        assert tree.nodes[grade.PREFIX + "Glare"].inputs["Image"].links[0].from_socket == grade._source(tree, render)
+        assert tree.nodes[prefix + "add"].get("kept")
+        item.light_diffuse_direct = 150.
+        item.light_enabled = True
+        assert update() == grade._mix_sockets(tree.nodes[prefix + "add"])[2]
+        assert tree.nodes[prefix + "add"].get("kept")
+        assert tuple(tree.nodes[prefix + "weight"].inputs[1].default_value) == (.5,) * 3
+        item.light_enabled = False
+        assert update() == grade._source(tree, render)
+        item.light_diffuse_direct = 100.
+        assert update() == grade._source(tree, render)
+        assert not tree.get("cf_light_stack") and not any(n.name.startswith(grade._LIGHT) for n in tree.nodes)
+        item.light_enabled = True
+        item.light_diffuse_direct = 125.
+        update()
+        tree.pop("cf_light_stack", None)
+        item.light_diffuse_direct = 100.
+        assert update() == grade._source(tree, render)
+        assert not any(n.name.startswith(grade._LIGHT) for n in tree.nodes)
+        apply(second)
+        tree.nodes[label + "add"]["kept"] = True
+        apply(first, second)
+        assert tree.nodes[label + "add"].get("kept")
+        weight = tree.nodes[label + "weight"]
+        assert weight.inputs[0].links[0].from_node.name == grade._LIGHT + "0 diffuse_direct color"
+        assert label + "color" not in tree.nodes
+        apply(second)
+        assert tree.nodes[label + "add"].get("kept")
+        assert weight.inputs[0].links[0].from_node == tree.nodes[label + "color"]
+        assert grade._mix_sockets(tree.nodes[label + "add"])[0].links[0].from_socket == grade._source(tree, render)
+        rule = SimpleNamespace(source_color=tuple(colors[0]), replacement=(.9, .8, .2),
+                               tolerance=5, softness=10, strength=100,
+                               hue_shift=0, chroma=0, lightness=0)
+        obj = SimpleNamespace(enabled=True, light_enabled=False, selections=[rule])
+        masks = SimpleNamespace(light_pass=True, items=[obj, obj])
+        both = grade.light_edits(masks)
+        assert [(i, key) for i, key, _ in both] == [(0, "selection"), (1, "selection")]
+        masks.compare = True
+        assert grade.light_edits(masks) == both
+        with patch.dict(grade.LIGHT_PASSES, diffuse_indirect=("Image", "Image")):
+            apply(*both, second)
+            root = tree.nodes[grade._LIGHT + "selection root"]
+            root["shared"] = True
+            apply(both[1], second)
+            assert tree.nodes[grade._LIGHT + "selection root"].get("shared")
+            assert tree.nodes[label + "add"].get("kept")
+            assert grade._LIGHT + "0 selection add" not in tree.nodes
+        apply()
+        assert not any(n.name.startswith(grade._LIGHT) for n in tree.nodes)
+        assert tree.nodes[grade.PREFIX + "Straight"].inputs[0].links[0].from_socket == grade._source(tree, render)
+
+
+def check_selection_colors(tmp, base):
+    # Substitute the known emission patches for all three diffuse inputs.
+    # A half-strength second rule must blend from the first rule's delta.
+    tree = grade.tree_of(scene)
+    render, _ = grade._base_nodes(tree)
+    label = grade._LIGHT + "0 selection "
+    direct, indirect = (.5, .25, 1.), (.25, .75, .5)
+    a = colors[0]
+    source = (.36, .20, .15)
+    first = (source, (.18, .38, .06), .05, .1, .8)
+    second = (tuple(a), (.5, .1, .3), .05, .1, .5)
+
+    def apply(*rules):
+        edits = ((0, "selection", (direct, indirect, rules)),) if rules else ()
+        with patch.object(grade, "light_edits", return_value=edits):
+            grade._sync_lighting(tree, {n.name: n for n in tree.nodes}, render, settings)
+
+    with patch.object(addon.ops, "lighting_for", return_value=object()), \
+            patch.dict(grade.LIGHT_PASSES, diffuse_direct=("Image", "Image"),
+                       diffuse_indirect=("Image", "Image")):
+        apply(first)
+        tree.nodes[label + "0 mix"]["kept"] = True
+        apply(first, second)
+        assert tree.nodes[label + "0 mix"].get("kept")
+        expected = colors.copy()
+        # sqrt(.36)-sqrt(.25) = .1, halfway through the feather.
+        delta1 = (np.array(first[1]) - source) * (.25 / .36) * .4
+        expected[0] += .5 * (delta1 + second[1] - a) * a * np.add(direct, indirect)
+        measured = pixels(tmp, "selection")
+        np.testing.assert_allclose(centers(measured), expected, atol=4e-5)
+        np.testing.assert_array_equal(measured[:, :, 3], base[:, :, 3])
+        writes = grade._writes
+        apply(first, second)
+        assert grade._writes == writes
+        apply(first, (*second[:-1], 0.))
+        assert grade._writes == writes + 1
+        expected[0] = a + delta1 * a * np.add(direct, indirect)
+        np.testing.assert_allclose(centers(pixels(tmp, "selection_update")), expected, atol=4e-5)
+        apply(first)
+        assert label + "1 mix" not in tree.nodes
+        apply()
+        assert not any(n.name.startswith(grade._LIGHT) for n in tree.nodes)
+        np.testing.assert_array_equal(pixels(tmp, "selection_reset"), base)
+
+
+check_light_splice()
 with tempfile.TemporaryDirectory() as tmp:
     base = pixels(tmp, 'base')
     np.testing.assert_allclose(centers(base), colors, atol=3e-5)
     print('BASE', centers(base), flush=True)
+    check_selection_colors(tmp, base)
+    # Append two batches to an empty and then populated stack. Compare each
+    # incremental graph to a complete rebuild without losing the user nodes.
+    for owner in (settings, item):
+        for batch in range(2):
+            anchor = grade.tree_of(scene).nodes[grade.PREFIX + "Curves"].as_pointer()
+            for paint in ("SOLID", "GRADIENT"):
+                g = owner.layers.add()
+                g.paint, g.enabled, g.opacity = paint, True, 43
+                g.color_a, g.color_b = (.1,.9,.3), (.85,.24,.68)
+                g.angle = 40 + batch*75
+            grade.sync(scene)
+            assert grade.tree_of(scene).nodes[grade.PREFIX + "Curves"].as_pointer() == anchor
+            fast = pixels(tmp, "append")
+            assert delta(fast, base) > .01
+            grade.rebuild(scene)
+            np.testing.assert_array_equal(fast, pixels(tmp, "rebuild"))
+        owner.layers.clear()
+        grade.rebuild(scene)
+    np.testing.assert_array_equal(base, pixels(tmp, "reset_stack"))
+    assert not settings.vignette_enabled
     settings.vignette = -60
+    assert settings.vignette_enabled  # Legacy scene without a stored switch.
     settings.vignette_size = 30
     hard_soft = (10, 90)
     frames = []
@@ -95,6 +259,22 @@ with tempfile.TemporaryDirectory() as tmp:
         frames.append(result)
     print('FEATHER', delta(*frames), flush=True)
     assert delta(*frames) > .1
+    with patch.object(grade, "rebuild", wraps=grade.rebuild) as rebuild:
+        settings.vignette_enabled = False
+        assert not addon.presets._look_values(settings)["vignette_enabled"]
+        np.testing.assert_array_equal(base, pixels(tmp, "vignette_off"))
+        assert (settings.vignette, settings.vignette_size, settings.vignette_soft) == (-60, 30, 90)
+        settings.vignette_enabled = True
+        np.testing.assert_array_equal(frames[-1], pixels(tmp, "vignette_on"))
+        rebuild.assert_not_called()
+    settings.vignette_enabled = False
+    with patch.object(addon.presets, "path_of", return_value=str(Path(tmp) / "vignette.json")) as path_of:
+        for values, expected in (({"vignette": -60}, True),
+                                 ({"vignette": -60, "vignette_enabled": False}, False)):
+            addon.presets._write(path_of.return_value, values)
+            assert bpy.ops.crypto_color.apply_preset(kind="LOOK", name="vignette") == {"FINISHED"}
+            assert settings.vignette_enabled == expected
+    print("VIGNETTE SWITCH PASS", flush=True)
     settings.vignette = 0
     # Legacy values are preserved but never update the graph. Old look and recipe
     # fields are accepted without being emitted in newly saved presets.
@@ -131,16 +311,20 @@ with tempfile.TemporaryDirectory() as tmp:
         previous = old.outputs[0]
     tree.links.new(previous, vignette)
     assert delta(base, pixels(tmp, 'legacy_connected')) > .05
+    settings.vignette = -60
     old_file = str(Path(tmp) / 'legacy.blend')
     bpy.ops.wm.save_as_mainfile(filepath=old_file)
     bpy.ops.wm.open_mainfile(filepath=old_file)
     scene = bpy.context.scene
     settings = scene.crypto_color
     item = settings.items['patch0']
+    assert not settings.vignette_enabled and settings.vignette == -60
     assert settings.g_vibrance == 80 and item.vibrance == -80
     assert not any(n.name.startswith(grade.PREFIX + 'Vibrance') for n in grade.tree_of(scene).nodes)
     assert delta(base, pixels(tmp, 'legacy_migrated')) < 4e-5
     print('LEGACY VIBRANCE BYPASS PASS', flush=True)
+    settings.vignette = 0
+    settings.vignette_enabled = True
     controls = {
         'g_exposure': 0.5, 'g_contrast': 35, 'g_brightness': 35,
         'g_gamma': 1.4, 'g_offset': .06, 'g_highlights': 35,
@@ -151,7 +335,8 @@ with tempfile.TemporaryDirectory() as tmp:
     }
     controls_local = {'exposure': .5, 'highlights': 35, 'shadows': 35,
                       'hue': .15, 'saturation': .4, 'contrast': 35,
-                      'temperature': 40, 'tint': 40}
+                      'temperature': 40, 'tint': 40, 'level_black': 12,
+                      'level_white': 85, 'level_middle': 1.4}
     for owner, values in ((settings, controls), (item, controls_local)):
         for key, value in values.items():
             default = owner.bl_rna.properties[key].default
@@ -163,6 +348,82 @@ with tempfile.TemporaryDirectory() as tmp:
             setattr(owner, key, default)
             restored = pixels(tmp, key+'_neutral')
             assert delta(base, restored) < 4e-5, key
+    # Local curves are editable at neutral. Check the same log transform as
+    # Global at full coverage and one feathered mix of the complete adjustment.
+    local = grade.curve_node(scene, 0)
+    assert local.mute and grade.curve_is_flat(local) and not grade._tones_in_use(settings)
+    points = grade._curve_points(local)
+    points[3].insert(1, (.5, .62, "AUTO"))
+    stored = json.dumps(points)
+    assert grade._tones_in_use(settings, curve_override=stored, index=0)
+    with patch.object(grade, "sync", wraps=grade.sync) as full:
+        grade.set_curve(scene, stored, index=0)
+        full.assert_not_called()
+    edited = pixels(tmp, "object_curve_only")
+    grade.sync(scene)
+    np.testing.assert_array_equal(edited, pixels(tmp, "object_curve_full_sync"))
+    assert delta(base, edited) > .001
+    grade.set_curve(scene, "", index=0)
+    assert local.mute and not grade._tones_in_use(settings)
+    np.testing.assert_array_equal(base, pixels(tmp, "object_curve_removed"))
+    grade.set_curve(scene, stored, index=0)
+    assert not grade._tones_in_use(settings, curve_override="", index=0)
+    assert grade.curve_is_flat(grade.curve_node(scene))
+    item.feather = 0
+    item.level_middle = 1.15
+    sharp = pixels(tmp, "object_levels")
+    assert delta(centers(sharp)[0], colors[0]) > .01
+    np.testing.assert_allclose(centers(sharp)[1:], colors[1:], atol=4e-5)
+    item.feather = 8
+    assert delta(sharp, pixels(tmp, "object_levels_feather")) > .001
+    item.feather = 0
+    grade.rebuild(scene)
+    assert item.curves == stored and grade._curve_points(grade.curve_node(scene, 0)) == points
+    np.testing.assert_array_equal(sharp, pixels(tmp, "object_levels_rebuilt"))
+    # Revision 16 could be saved showing Original. Recover the edits on load
+    # without removing an unrelated artist node in the same compositor.
+    tree = grade.tree_of(scene)
+    artist = tree.nodes.new("ShaderNodeValue")
+    artist.name = "Artist value"
+    artist.outputs[0].default_value = .375
+    gamma = tree.nodes[grade.PREFIX + "Scene Gamma"]
+    exposure = tree.nodes[grade.PREFIX + "Scene Exposure"]
+    before = grade._view_node(tree, "Before", settings, exposure.outputs[0])
+    mix, a, b, out = grade._mix(tree)
+    mix.name = grade.PREFIX + "Compare"
+    mix.parent = before.parent = tree.nodes[grade.FRAME]
+    mix.inputs[0].default_value = 1.
+    tree.links.new(gamma.inputs[0].links[0].from_socket, a)
+    tree.links.new(before.outputs[0], b)
+    tree.links.new(out, gamma.inputs[0])
+    tree["cf_graph_revision"] = 16
+    np.testing.assert_allclose(base, pixels(tmp, "object_levels_compare"), atol=4e-5)
+    preview_file = str(Path(tmp) / 'legacy_preview.blend')
+    bpy.ops.wm.save_as_mainfile(filepath=preview_file)
+    bpy.ops.wm.open_mainfile(filepath=preview_file)
+    scene = bpy.context.scene
+    settings = scene.crypto_color
+    item = settings.items['patch0']
+    tree = grade.tree_of(scene)
+    assert tree["cf_graph_revision"] == grade.GRAPH_REVISION
+    assert tree.nodes["Artist value"].outputs[0].default_value == .375
+    assert all(grade.PREFIX + name not in tree.nodes for name in ("Before", "Compare"))
+    np.testing.assert_array_equal(sharp, pixels(tmp, "object_levels_restored"))
+    item.enabled = False
+    assert not grade._tones_in_use(settings)
+    np.testing.assert_allclose(base, pixels(tmp, "object_levels_disabled"), atol=4e-5)
+    settings.level_middle = 1.15
+    grade.set_curve(scene, stored)
+    np.testing.assert_allclose(centers(sharp)[0], centers(pixels(tmp, "global_levels"))[0], atol=4e-5)
+    grade.set_curve(scene, "")
+    settings.level_middle = item.level_middle = 1.
+    item.curves = ""
+    grade.sync(scene)
+    assert grade.curve_is_flat(grade.curve_node(scene, 0))
+    item.enabled = True
+    assert not grade._tones_in_use(settings)
+    np.testing.assert_array_equal(base, pixels(tmp, "object_levels_reset"))
+    item.feather = item.bl_rna.properties['feather'].default
     # Local Feather changes the width of the masked adjustment boundary.
     item.exposure = .5
     item.feather = 0
@@ -195,7 +456,8 @@ with tempfile.TemporaryDirectory() as tmp:
     settings.glare = False
     settings.g_exposure = .5
     settings.vignette = -60
-    addon.panel._reset(scene, settings, ('g_exposure', 'vignette', 'vignette_size', 'vignette_soft'))
+    addon.panel._reset(scene, settings, ('g_exposure', 'vignette_enabled', 'vignette', 'vignette_size', 'vignette_soft'))
+    assert not settings.vignette_enabled
     assert delta(base, pixels(tmp, 'reset')) < 4e-5
     print('RESET PASS', flush=True)
 

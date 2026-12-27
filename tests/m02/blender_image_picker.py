@@ -87,6 +87,29 @@ def exercise():
     f.click(key)
     yield .5
     assert layer.image.name==name and not ui.sheet and not ui.image_rows
+    # Select a file before its first row draw. The pending choice must be
+    # cancelable, and a later click must commit exactly once after decoding.
+    previous=layer.image
+    fixture=Path(f.folder.name)/"Picker cold.png"
+    source=f.bpy.data.images["Picker test 0"]
+    source.save(filepath=str(fixture))
+    for cancel in (True,False):
+        cold=f.bpy.data.images.load(str(fixture),check_existing=False)
+        cold.buffers_free()
+        assert not cold.has_data
+        f.click(upload)
+        index=next(i for i,(value,_) in enumerate(ui.sheet[2]) if value==cold.name)
+        p._dispatch(f.ctx,index)
+        assert ui.sheet and layer.image==previous and cold.session_uid in p._pending_images
+        if cancel:p._image_key(f.ctx,"ESC")
+        limit=time.monotonic()+10
+        while ui.sheet or cold.session_uid in p._pending_images or f.bpy.app.is_job_running("RENDER_PREVIEW"):
+            assert time.monotonic()<limit
+            yield .02
+        yield .35
+        assert layer.image==(previous if cancel else cold)
+        assert cold.has_data
+    f.result["early_selection"]=True
     f.result.update(ok=True,visible=len(first))
 
 

@@ -77,7 +77,7 @@ def exercise():
         yield .06
     result["devices"]=devices
     result["keys"]=[str(h[0]) for h in p.ui.hits if h[0][0] in ("glare","slider","section")]
-    result["status"]=[settings.glare_strength,settings.glare_threshold,settings.compare,grade.busy(),bool(grade.tree_of(scene).nodes.get(grade.PREFIX+"Glare")),p.ui.scroll]
+    result["status"]=[settings.glare_strength,settings.glare_threshold,settings.glare,grade.busy(),bool(grade.tree_of(scene).nodes.get(grade.PREFIX+"Glare")),p.ui.scroll]
     import numpy as np
     result["enabled"]=settings.glare
     result["delta"]=float(np.max(np.abs(pixels()-before)))
@@ -159,7 +159,7 @@ def exercise():
     settings.g_whites=7
     settings.g_offset=.04
     settings.g_gamma=1.2
-    p._act(ctx,("reset","settings"))
+    p._act(ctx,("reset","color_management"))
     assert settings.g_hue>.12 and settings.g_whites==7 and settings.g_offset>.03
     p._act(ctx,("reset","light"))
     assert settings.g_hue==settings.g_whites==0 and settings.g_offset>.03

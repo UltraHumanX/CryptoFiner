@@ -7,6 +7,7 @@ running all the time. The color wheel uses the same cached GPU batch."""
 
 import math
 from collections import namedtuple
+from types import SimpleNamespace
 import json
 import colorsys
 import re
@@ -19,7 +20,7 @@ import bpy
 from . import icons
 import gpu
 import numpy as np
-from . import native, motion, updates, notices
+from . import native, motion, updates, notices, managed_files
 from . import foundations as design
 from .foundations import (
     hexc, _tone, INK, ON_WHITE, PANEL, PILL, TRACK, TEXT, TEXT_DOWN, ACCENT_HOT, FILLED,
@@ -30,7 +31,7 @@ from .foundations import (
 from bpy.app.handlers import persistent
 from gpu_extras.batch import batch_for_shader
 
-from . import grade, ops, props, drag_preview
+from . import grade, ops, props, drag_preview, selection_colors, output
 from .ops import PASS_PROPS
 
 
@@ -38,48 +39,48 @@ from functools import lru_cache
 
 DEFAULT_SCALE = 85 if sys.platform == "darwin" else 100
 SCALE_OPTIONS = (70,75,80,85,90,95,100,110,120,125)
-_session_scale = DEFAULT_SCALE
-_session_magnet = True
+SPEED_OPTIONS = tuple((f"{v:g}",f"{v:g}×") for v in motion.ANIMATION_SPEEDS)
+_session_preferences = SimpleNamespace(interface_scale=DEFAULT_SCALE, animation_speed="1", compare_magnet=True,
+                                       show_tooltips=True, reduce_motion=False)
 COMPARE_REACH_PX = 1200
 
 
-def _compare_magnet(context):
+def _preferences(context):
+    # Standalone builds register without an AddonPreferences entry.
     addon=context.preferences.addons.get(__package__)
-    return addon.preferences.compare_magnet if addon else _session_magnet
+    return addon.preferences if addon else _session_preferences
 
 
-def _set_compare_magnet(context,enabled):
-    global _session_magnet
-    addon=context.preferences.addons.get(__package__)
-    if addon:
-        addon.preferences.compare_magnet=enabled
-        context.preferences.is_dirty=True
-    else:
-        _session_magnet=enabled
+def _set_preference(context,name,value):
+    prefs=_preferences(context)
+    if getattr(prefs,name)==value:return
+    setattr(prefs,name,value)
+    if prefs is not _session_preferences:context.preferences.is_dirty=True
+    for view in _views.values():
+        if name=="show_tooltips":
+            view.tip=view.last_tip=view.tip_due=None
+        elif name=="reduce_motion":
+            view.anim.reduced=value
+        elif name=="animation_speed":
+            view.anim.set_speed(value)
+        elif name=="interface_scale":
+            view.presented=None
     _redraw()
 
 
 def _scale_percent(context):
-    # Standalone development builds register without a Preferences entry.
-    addon=context.preferences.addons.get(__package__)
-    return addon.preferences.interface_scale if addon else _session_scale
+    return _preferences(context).interface_scale
 
 
 def _set_scale(context,value):
-    global _session_scale
     old=_scale_percent(context)
     if value==old:return
-    addon=context.preferences.addons.get(__package__)
-    if addon:
-        addon.preferences.interface_scale=value
-        context.preferences.is_dirty=True
-    else:
-        _session_scale=value
+    _set_preference(context,"interface_scale",value)
     for view in _views.values():
         view.scroll*=value/old
         view.side_scroll*=value/old
-        view.presented=None
-    _redraw()
+        view.settings_scroll*=value/old
+
 
 @lru_cache(1024)
 def _width(text, size):
@@ -122,7 +123,7 @@ LEVEL_SLIDERS = (
     ("level_middle", "Midtones", 0.2, 3.0, "%.2f"),
 )
 VIGNETTE_SLIDERS = (
-    ("vignette", "Vignette", -100.0, 100.0, "%+.0f"),
+    ("vignette", "Strength", -100.0, 100.0, "%+.0f"),
     ("vignette_size", "Size", 0.0, 140.0, "%.0f%%"),
     ("vignette_soft", "Feather", 1.0, 100.0, "%.0f%%"),
 )
@@ -138,27 +139,20 @@ COLOR_SLIDERS = (
     ("g_hue", "Hue", -0.5, 0.5, "%+.2f"),
     ("g_saturation", "Saturation", 0.0, 2.0, "%.2f"),
 )
-MASK_TUNE_SLIDERS = (
-    ("exposure", "Exposure", -3.0, 3.0, "%+.2f"),
-    ("highlights", "Highlights", -100.0, 100.0, "%+.0f"),
-    ("shadows", "Shadows", -100.0, 100.0, "%+.0f"),
-    ("hue", "Hue", -0.5, 0.5, "%+.2f"),
-    ("saturation", "Saturation", 0.0, 2.0, "%.2f"),
-)
-SECTION_SLIDERS = {"light": LIGHT_SLIDERS, "tones": TONE_SLIDERS, "color": COLOR_SLIDERS, "levels": LEVEL_SLIDERS,
-                   "effects": VIGNETTE_SLIDERS + GLARE_SLIDERS, "mask_tune": MASK_TUNE_SLIDERS}
 
 
-COMMON_ADJUSTMENTS=(*LIGHT_SLIDERS[:2],COLOR_SLIDERS[3],*COLOR_SLIDERS[:2],*TONE_SLIDERS[:2])
-PRIMARY=(*COMMON_ADJUSTMENTS,LIGHT_SLIDERS[2],*TONE_SLIDERS[2:],COLOR_SLIDERS[2])
+PRIMARY=(*LIGHT_SLIDERS[:3],*TONE_SLIDERS,*COLOR_SLIDERS[:2],COLOR_SLIDERS[3],COLOR_SLIDERS[2])
 LOCAL=tuple((k[2:],*rest) for k,*rest in PRIMARY if k not in {"g_brightness","g_whites","g_blacks"})
 ADJUSTMENT_SPECS=frozenset((*PRIMARY,*LOCAL))
 # Offset keeps its three-decimal input and global scope.
 LEVEL_ADJUSTMENTS=LIGHT_SLIDERS[3:4]
-SECTION_SLIDERS.update(light=(*PRIMARY,LIGHT_SLIDERS[4]),mask_tune=LOCAL,levels=LEVEL_SLIDERS+LEVEL_ADJUSTMENTS)
-CONFIG_FIELDS=("compare","grade_view")
-FX_FIELDS=("grain","glare","glare_tint")+tuple(s[0] for s in SECTION_SLIDERS["effects"])
-BG_FIELDS=("enabled","include_output","paint","color_a","offset","color_b","kind","pos_a","pos_b","alpha_a","alpha_b","scale","angle")
+SECTION_SLIDERS = {"light": (*PRIMARY,LIGHT_SLIDERS[4]), "mask_tune": LOCAL,
+                   "levels": LEVEL_SLIDERS+LEVEL_ADJUSTMENTS, "effects": VIGNETTE_SLIDERS+GLARE_SLIDERS,
+                   "tones": TONE_SLIDERS, "color": COLOR_SLIDERS}
+CONFIG_FIELDS=("grade_view",)
+MASK_SIZES={1:"All Objects",16:"16 px",64:"64 px",256:"256 px"}
+FX_FIELDS=("grain","vignette_enabled","glare","glare_tint")+tuple(s[0] for s in SECTION_SLIDERS["effects"])
+BG_FIELDS=("enabled","include_output","shadow_strength","paint","color_a","offset","color_b","kind","pos_a","pos_b","alpha_a","alpha_b","scale","angle")
 
 
 def _changed(owner,fields):
@@ -169,7 +163,7 @@ def _changed(owner,fields):
             if any(abs(a-b)>1e-6 for a,b in zip(current,prop.default_array)):return True
         elif current!=prop.default:return True
     return False
-TUNE_FIELDS={q[0] for q in MASK_TUNE_SLIDERS+LOCAL}|{"feather"}
+TUNE_FIELDS={q[0] for q in LOCAL}|{"feather"}
 class State:
     """What the panel remembers between redraws; none of it belongs in the file."""
 
@@ -180,8 +174,12 @@ class State:
     slider_grab=None
     slider_owner=None
     row_drag=None
+    pass_gesture=None
     no_active=False
     clear_selection=False
+    custom_mask_size=False
+    storage_stamp=storage_request=storage_snapshot=storage_error=None
+    storage_confirm=False
     unmatched=()
     upload_error=None
     channel="RGB"
@@ -190,6 +188,14 @@ class State:
     preset_dirty=False
     entry = None
     inspector = None
+    advanced = closing_advanced = advanced_box = advanced_position = advanced_hits = None
+    advanced_folded = False
+    settings_open = closing_settings = settings_folded = False
+    settings_box = settings_position = settings_hits = settings_reveal = None
+    settings_scroll = settings_scroll_max = 0.
+    settings_room = 1.
+    tool_order = ("inspector","advanced","settings")
+    all_passes = None
     sheet = None
     preset_confirm = None
     sheet_box = None
@@ -207,13 +213,16 @@ class State:
     drawn_size = None
     presented = None
     pointer = (0,0)
+    graph_rest = (0,0)
     folded = False
     image_move = None
     tab = "picture"  # or "mask"
     open = {"light": True, "tones": False, "color": False, "levels": False, "gradients": False, "effects": False,
-            "settings": False,"legacy":False, "mask_tune": True, "mask_gradients": False}
+            "legacy":False, "mask_tune": True, "mask_levels": False, "mask_selection": False, "mask_gradients": False}
     wipe_zone = None
     wipe = None  # where the line of Before / After is, 0 to 1 across the frame; None when it is off
+    inspecting = False
+    image_cursor = None
     wipe_pixels = None  # the picture without corrections, bottom row first
     wipe_version = 0
     wipe_read = -1  # which read of the masks they came from
@@ -272,7 +281,7 @@ def _shader():
     info.fragment_out(0, "VEC4", "fragColor")
     info.vertex_source("""
 void main() {
-    float margin = params.z + 2.0;
+    float margin = params.w <= -1.0 && params.w >= -2.0 ? 3.0 + max(0.0, -params.y-1.0) : params.z + 2.0;
     vPos = rect.xy - margin + pos * (rect.zw + 2.0 * margin);
     gl_Position = vec4(vPos / size * 2.0 - 1.0, 0.0, 1.0);
 }
@@ -304,6 +313,32 @@ void main() {
     float aa = max(params.z, max(fwidth(d)*0.75, 0.75));
     float cover = 1.0 - smoothstep(-aa, aa, d);
     vec4 col = mix(fill, fillEnd, clamp((vPos.x - rect.x) / rect.z, 0.0, 1.0));
+    if (params.w <= -1.0 && params.w >= -2.0) {
+        // Swatches use framebuffer pixels, independent of UI scale. Adjacent
+        // coverages share a boundary, so the rim is never clipped by the fill.
+        // Positive edge width marks split colors. Viewer stops use a wider
+        // continuous rim and never split, so they supply a negative width.
+        float rimWidth = max(1.0, -params.y);
+        if (params.y > 0.0) {
+            vec2 local = vPos - rect.xy - rect.zw * .5;
+            float side = dot(local, normalize(vec2(rect.w, -rect.z)));
+            col = mix(fill, fillEnd, smoothstep(-.75, .75, side));
+        }
+        vec2 grad = vec2(dFdx(d), dFdy(d));
+        float px = d * inversesqrt(max(dot(grad, grad), 1e-6));
+        float offset = px + params.w + 1.0;
+        float body = col.a * (1.0 - smoothstep(-.85, .85, px));
+        float rim = edge.a * (smoothstep(-.85, .85, offset)
+                            - smoothstep(-.85, .85, offset - rimWidth));
+        float alpha = body + rim;
+        vec3 rgb = pow(max(col.rgb, vec3(0.0)), vec3(2.2)) * body
+                 + pow(edge.rgb, vec3(2.2)) * rim;
+        // Handles can sit on white. Fade a dark backing outside the fill.
+        float shade = params.z * col.a * (1.0 - smoothstep(.5, 2.3, offset - rimWidth + 1.0));
+        alpha += (1.0-alpha) * shade;
+        fragColor = vec4(rgb / max(alpha, 1e-6), alpha);
+        return;
+    }
     if(params.w<=-6.0){
         vec2 q=(vPos-rect.xy)/rect.zw*2.-1.;
         if(params.w < -6.5) col.rgb*=clamp(.5+.5*q.y,0.,1.);
@@ -352,19 +387,16 @@ void main() {
     return shader
 
 
-def _mask_shader():
-    if "mask_shader" in _gpu:
-        return _gpu["mask_shader"]
-    iface = gpu.types.GPUStageInterfaceInfo("ccb_mask_iface")
+def _rect_shader_info(name):
+    iface = gpu.types.GPUStageInterfaceInfo("ccb_" + name + "_iface")
     iface.smooth("VEC2", "vPos")
     info = gpu.types.GPUShaderCreateInfo()
     info.push_constant("VEC2", "size")
     info.push_constant("VEC4", "rect")
-    info.push_constant("VEC4", "params")  # mask id, tint, outline width in texels, strength
-    info.push_constant("VEC4","sweep")
-    info.push_constant("VEC4","coverageRect")
-    info.push_constant("VEC2","wave")
-    info.sampler(0, "FLOAT_2D", "owners")
+    return info, iface
+
+
+def _finish_rect_shader(name, info, iface, fragment):
     info.vertex_in(0, "VEC2", "pos")
     info.vertex_out(iface)
     info.fragment_out(0, "VEC4", "fragColor")
@@ -374,7 +406,24 @@ void main() {
     gl_Position = vec4(vPos / size * 2.0 - 1.0, 0.0, 1.0);
 }
 """)
-    info.fragment_source("""
+    info.fragment_source(fragment)
+    shader = gpu.shader.create_from_info(info)
+    _gpu[name + "_iface"] = iface
+    _gpu[name + "_shader"] = shader
+    _gpu[name + "_quad"] = batch_for_shader(shader, "TRIS", {"pos": ((0, 0), (2.2, 0), (0, 2.2))})
+    return shader
+
+
+def _mask_shader():
+    if "mask_shader" in _gpu:
+        return _gpu["mask_shader"]
+    info, iface = _rect_shader_info("mask")
+    info.push_constant("VEC4", "params")  # mask id, tint, outline width in texels, strength
+    info.push_constant("VEC4","sweep")
+    info.push_constant("VEC4","coverageRect")
+    info.push_constant("VEC2","wave")
+    info.sampler(0, "FLOAT_2D", "owners")
+    return _finish_rect_shader("mask", info, iface, """
 float memberAt(ivec2 p, ivec2 last) {
     if (coverageRect.z > 0.) {
         if (any(lessThan(p,ivec2(0))) || any(greaterThan(p,last))) return 0.;
@@ -440,35 +489,17 @@ void main() {
     fragColor=vec4(vec3(light/max(.00001,alpha)),alpha*params.w);
 }
 """)
-    shader = gpu.shader.create_from_info(info)
-    _gpu["mask_iface"] = iface
-    _gpu["mask_shader"] = shader
-    _gpu["mask_quad"] = batch_for_shader(shader, "TRIS", {"pos": ((0, 0), (2.2, 0), (0, 2.2))})
-    return shader
 
 
 def _wipe_shader():
     if "wipe_shader" in _gpu:
         return _gpu["wipe_shader"]
-    iface = gpu.types.GPUStageInterfaceInfo("ccb_wipe_iface")
-    iface.smooth("VEC2", "vPos")
-    info = gpu.types.GPUShaderCreateInfo()
-    info.push_constant("VEC2", "size")
-    info.push_constant("VEC4", "rect")
+    info, iface = _rect_shader_info("wipe")
     info.push_constant("VEC4", "dark")
     info.push_constant("VEC4", "light")
-    info.push_constant("VEC4", "params")  # the line in region pixels, the size of a checker square
+    info.push_constant("VEC2", "params")  # divider and checker size
     info.sampler(0, "FLOAT_2D", "before")
-    info.vertex_in(0, "VEC2", "pos")
-    info.vertex_out(iface)
-    info.fragment_out(0, "VEC4", "fragColor")
-    info.vertex_source("""
-void main() {
-    vPos = rect.xy + pos * rect.zw;
-    gl_Position = vec4(vPos / size * 2.0 - 1.0, 0.0, 1.0);
-}
-""")
-    info.fragment_source("""
+    return _finish_rect_shader("wipe", info, iface, """
 void main() {
     vec2 uv = (vPos - rect.xy) / rect.zw;
     fragColor = vec4(0.0);
@@ -487,22 +518,24 @@ void main() {
     fragColor = vec4(mix(behind, pow(max(p.rgb, vec3(0.0)), vec3(2.2)), clamp(p.a, 0.0, 1.0)), 1.0);
 }
 """)
-    shader = gpu.shader.create_from_info(info)
-    _gpu["wipe_iface"] = iface
-    _gpu["wipe_shader"] = shader
-    _gpu["wipe_quad"] = batch_for_shader(shader, "TRIS", {"pos": ((0, 0), (2.2, 0), (0, 2.2))})
-    return shader
 
 
 def _wipe_texture():
     if ui.wipe_pixels is None:
         return None
-    if _gpu.get("wipe_version") != (ui.region,ui.wipe_version):
+    version=ui.region,ui.wipe_version
+    if _gpu.get("wipe_version") != version:
         height, width = ui.wipe_pixels.shape[:2]
         data = gpu.types.Buffer("FLOAT", width * height * 4, ui.wipe_pixels.ravel())
         _gpu["wipe_texture"] = gpu.types.GPUTexture((width, height), format="RGBA16F", data=data)
-        _gpu["wipe_version"] = (ui.region,ui.wipe_version)
+        _gpu["wipe_version"] = version
     return _gpu["wipe_texture"]
+
+
+def _clear_compare(view):
+    view.wipe = view.wipe_pixels = view.wipe_zone = view.wipe_timer = None
+    _gpu.pop("wipe_texture", None)
+    _gpu.pop("wipe_version", None)
 
 
 def _load_wipe(scene):
@@ -541,9 +574,7 @@ def _refresh_wipe(scene_name):
 
 def _toggle_wipe(scene):
     if ui.wipe is not None:
-        ui.wipe = ui.wipe_pixels = None
-        _gpu.pop("wipe_texture",None)
-        _gpu.pop("wipe_version",None)
+        _clear_compare(ui)
         # The disappearing divider is the confirmation. Retire its earlier hint too.
         ui.feedback=tuple(row for row in ui.feedback if row[4]!="A01")
         return
@@ -555,7 +586,10 @@ def _toggle_wipe(scene):
     ui.wipe = 0.5
     _feedback("A01")
     name,view=scene.name,ui
-    bpy.app.timers.register(lambda:_wipe_tick(name,view),first_interval=.25)
+    def tick():
+        if view.wipe_timer is tick:return _wipe_tick(name,view)
+    view.wipe_timer=tick
+    bpy.app.timers.register(tick,first_interval=.25)
 
 
 def _frame_on_screen(context):
@@ -571,11 +605,14 @@ def _frame_on_screen(context):
 
 
 def _draw_wipe(c, context):
-    """Under everything else: outlines and handles stay on top of it."""
-    texture = _wipe_texture() if ui.wipe is not None else None
+    if ui.wipe is None:
+        return
+    texture = _wipe_texture()
     if texture is None:
         return
     x0, y0, x1, y1 = _frame_on_screen(context)
+    if x1 <= x0 or y1 <= y0:
+        return
     theme = context.preferences.themes[0].user_interface
     shader = _wipe_shader()
     gpu.state.blend_set("ALPHA")
@@ -584,13 +621,14 @@ def _draw_wipe(c, context):
     shader.uniform_float("rect", (x0, y0, x1 - x0, y1 - y0))
     shader.uniform_float("dark", (*theme.transparent_checker_primary, 1.0))
     shader.uniform_float("light", (*theme.transparent_checker_secondary, 1.0))
-    shader.uniform_float("params", (x0 + (x1 - x0) * ui.wipe, drag_preview.checker_size(theme), 0.0, 0.0))
+    shader.uniform_float("params", (x0 + (x1 - x0) * ui.wipe, drag_preview.checker_size(theme)))
     shader.uniform_sampler("before", texture)
     _gpu["wipe_quad"].draw(shader)
 
 
 def _draw_wipe_line(c, context):
     if ui.wipe is None:
+        ui.wipe_zone=None
         return
     u = c.u
     x0, y0, x1, y1 = _frame_on_screen(context)
@@ -606,7 +644,7 @@ def _draw_wipe_line(c, context):
     zoom=(x1-x0)/ui.wipe_pixels.shape[1]
     reach=max(26*u,COMPARE_REACH_PX*zoom)
     inner=max(13*u,36*zoom)
-    magnet=_compare_magnet(context)
+    magnet=_preferences(context).compare_magnet
     tracking=reach if magnet else 13*u
     ui.wipe_zone=(x-tracking,bottom,2*tracking,top-bottom)
     # Editors own their input. Follow the live pointer even during a UV drag.
@@ -642,24 +680,11 @@ def _draw_wipe_line(c, context):
 def _clip_shader():
     if "clip_shader" in _gpu:
         return _gpu["clip_shader"]
-    iface = gpu.types.GPUStageInterfaceInfo("ccb_clip_iface")
-    iface.smooth("VEC2", "vPos")
-    info = gpu.types.GPUShaderCreateInfo()
-    info.push_constant("VEC2", "size")
-    info.push_constant("VEC4", "rect")
+    info, iface = _rect_shader_info("clip")
     info.define("lowInk", "vec4"+str(ACCENT_HOT))
     info.define("highInk", "vec4"+str(ALERT))
     info.sampler(0, "FLOAT_2D", "codes")
-    info.vertex_in(0, "VEC2", "pos")
-    info.vertex_out(iface)
-    info.fragment_out(0, "VEC4", "fragColor")
-    info.vertex_source("""
-void main() {
-    vPos = rect.xy + pos * rect.zw;
-    gl_Position = vec4(vPos / size * 2.0 - 1.0, 0.0, 1.0);
-}
-""")
-    info.fragment_source("""
+    return _finish_rect_shader("clip", info, iface, """
 void main() {
     vec2 uv = (vPos - rect.xy) / rect.zw;
     fragColor = vec4(0.0);
@@ -674,11 +699,6 @@ void main() {
     }
 }
 """)
-    shader = gpu.shader.create_from_info(info)
-    _gpu["clip_iface"] = iface
-    _gpu["clip_shader"] = shader
-    _gpu["clip_quad"] = batch_for_shader(shader, "TRIS", {"pos": ((0, 0), (2.2, 0), (0, 2.2))})
-    return shader
 
 
 def _clip_texture():
@@ -807,12 +827,25 @@ def _mask_texture():
     return _gpu["mask_texture"]
 
 
+def _line_opacity(c,y,size):
+    """Keep the text, grip and disclosure symbol together at the scroll edge."""
+    clip=getattr(c,"clip",None)
+    if not clip:return 1.
+    lo,hi=clip
+    reveal=getattr(c,"reveal_fade",None)
+    if reveal and reveal[0] is clip:
+        lo,hi=reveal[1:]
+    room=min(y-lo-size*.24*c.u,hi-y-size*.8*c.u)
+    return motion.smooth_unit(room/(design.TEXT_FADE*c.u))
+
+
 class Canvas:
     """Immediate drawing in region pixels. A dry run only measures: the same
     code then knows how tall the panel is before anything is drawn."""
 
     def __init__(self, region, scale):
         self.alpha=1.
+        self.chrome=1.
         self.width, self.height = region.width, region.height
         self.ranges={}
         self.pending_reveals=[]
@@ -856,10 +889,11 @@ class Canvas:
             scale=min(self.menu_transform[:2])
             radius*=scale
             edge_w*=scale
-        if self.alpha<1:
-            fill=(*fill[:3],fill[3]*self.alpha)
-            if end:end=(*end[:3],end[3]*self.alpha)
-            if edge:edge=(*edge[:3],edge[3]*self.alpha)
+        opacity=self.alpha*self.chrome
+        if opacity<1:
+            fill=(*fill[:3],fill[3]*opacity)
+            if end:end=(*end[:3],end[3]*opacity)
+            if edge:edge=(*edge[:3],edge[3]*opacity)
         shader = _shader()
         gpu.state.blend_set("ALPHA")  # blf.draw leaves blending off
         shader.bind()
@@ -875,6 +909,10 @@ class Canvas:
     def text(self, x, y, s, color=TEXT, size=design.TYPE_BODY, right=False, center=False):
         if self.dry:
             return
+        if self.clip:
+            opacity=_line_opacity(self,y,size)
+            if not opacity:return
+            if opacity<1.:color=(*color[:3],color[3]*opacity)
         if self.squeeze:
             y+=(self.anchor-y)*self.squeeze
             color=(*color[:3],color[3]*(1-self.squeeze)**3)
@@ -887,7 +925,7 @@ class Canvas:
             x -= width
         elif center:
             x -= width / 2
-        blf.color(0,*color[:3],color[3]*self.alpha)
+        blf.color(0,*color[:3],color[3]*self.alpha*self.chrome)
         blf.position(0, round(x), round(y), 0)
         blf.draw(0, s)
 
@@ -907,7 +945,7 @@ class Canvas:
             end=min(y+h,hi)
             y=max(y,lo)
             h=end-y
-            if h<2:return
+            if h<design.OPTION_INSET*self.u:return
         if self.menu_transform is not None:x,y,w,h=self.transformed_rect(x,y,w,h)
         if self.menu_content_clip is not None:
             mx,my,mw,mh=self.menu_content_clip
@@ -940,7 +978,7 @@ def _inside(box,x,y):
 
 
 def _in_panel(x,y):
-    return any(_inside(b,x,y) for b in (ui.box,ui.side_box,ui.sheet_box,*getattr(ui,"notice_boxes",())))
+    return any(_inside(b,x,y) for b in (ui.box,ui.side_box,ui.advanced_box,ui.settings_box,ui.sheet_box,*getattr(ui,"notice_boxes",())))
 
 
 def _along(x, y):
@@ -967,6 +1005,11 @@ def _find(x, y):
         if key[0] in ("uvscale","uvrotate","uvdrag") and (inside or key[1:]!=ui.image_move):
             continue
         if hx <= x <= hx + hw and hy <= y <= hy + hh and not (inside and key[0] in HANDLES):
+            # A second press may arrive before the first redraw after a pick.
+            if ((key[0] in {"slider","number","slider_number"} and key[1:2]==("light",)
+                    and key[2:4]!=ui.advanced) or
+                    (key[0] in {"light_solo","light_color"} and key[1:3]!=ui.advanced)):
+                return ("background",),None
             if key==("wipe",) and data=="grip":
                 if ((x-hx)*2/hw-1)**2+((y-hy)*2/hh-1)**2>1:continue
                 return key,None
@@ -985,6 +1028,14 @@ def _find(x, y):
 def _owner(settings, path):
     """Hits keep a path, not the property group: the collection may be rebuilt."""
     owner = settings
+    if path[0]=="selection":
+        if settings.layer!=path[1] or not 0<=settings.index<len(settings.items):return None
+        item=settings.items[settings.index]
+        if item.name!=path[2] or not 0<=path[3]<len(item.selections):return None
+        rule=item.selections[path[3]]
+        return rule if tuple(rule.source_color)==path[4] else None
+    if path[0]=="light":
+        return settings.items.get(path[2]) if settings.layer == path[1] else None
     if path[0]=="bg":
         bg=settings.id_data.ccb_preview
         if path[-2:-1]==("stop",):return bg.stops[path[-1]]
@@ -1023,7 +1074,7 @@ def _stop_transition(index,removed=None):
     """Keep only value snapshots for outgoing rows. Blender renumbers live stops."""
     changes=getattr(ui,"stop_changes",{}) if getattr(ui,"stop_path",None)==ui.edit else {}
     ui.stop_path=ui.edit
-    now=ui.anim.now()
+    now=ui.anim.motion_time()
     if removed is None:
         spring=motion.Spring(0.,now,motion.MENU_OPEN)
         spring.aim(1.,now,motion.MENU_OPEN)
@@ -1041,7 +1092,7 @@ def _stop_transition(index,removed=None):
 def _advance_stops():
     changes=getattr(ui,"stop_changes",None)
     if not changes:return
-    now=ui.anim.now()
+    now=ui.anim.motion_time()
     for key,(spring,removed) in tuple(changes.items()):
         ui.anim.drive(spring,float(removed is None),spring.preset,now)
         if not spring.moving:del changes[key]
@@ -1053,13 +1104,9 @@ def _new_stop(scene, gradient, t):
     if len(gradient.stops) >= grade.MAX_STOPS:
         return None
     color, alpha = grade.color_at(gradient, t)
-    was_muted = props.muted
-    props.muted = True
-    try:
+    with props.mute_updates():
         stop = gradient.stops.add()
         stop.color, stop.alpha, stop.position = color, alpha * 100.0, round(t * 100.0)
-    finally:
-        props.muted = was_muted
     if not drag_preview.move(scene, ui, gradient, stop=True):
         _request_stop_edit(scene, gradient)
     index=len(gradient.stops)-1
@@ -1104,12 +1151,8 @@ def _move_stop(gradient, which, t):
         else:
             setattr(owner, prop, position)
         return
-    was_muted = props.muted
-    props.muted = True
-    try:
+    with props.mute_updates():
         setattr(owner, prop, position)
-    finally:
-        props.muted = was_muted
     scene = gradient.id_data
     if not drag_preview.move(scene, ui, gradient, stop=True):
         grade.request(scene)
@@ -1125,16 +1168,23 @@ def _divider(c):
     _gap(c, 16)
 
 
-def _title(c,label,right="",key=None,*,secondary=False):
+def _title(c,label,right="",key=None):
     u=c.u
-    _gap(c,28)
+    _gap(c,design.GROUP_HEIGHT)
     if c.dry:return
-    y=c.y+(9 if secondary else 8)*u
-    c.text(c.x0,y,label,MUTED if secondary else TEXT)
+    y=c.y+(design.GROUP_HEIGHT/2-5)*u
+    c.text(c.x0,y,label,TEXT)
     if right:
-        if secondary:right=c.fit(right,c.x1-c.x0-90*u)
         c.text(c.x1,y,right,_hover(c,key,MUTED,TEXT) if key else MUTED,right=True)
     if key:c.hit(key,c.x0,c.y,c.x1-c.x0,26*u)
+
+
+def _reset_visible(key,changed):
+    """Keep edits visible through neutral until the drag ends."""
+    latch=getattr(ui,"reset_latch",None)
+    if latch is None:return changed
+    if changed:latch.add(key)
+    return key in latch
 
 
 def _section(c, key, label, note="", reset=False):
@@ -1146,32 +1196,34 @@ def _section(c, key, label, note="", reset=False):
     if c.dry:
         c.measure_reveal(key,ui.open.get(key,False))
     progress=c.ranges[key][0]
-    h=54-(8*progress if key in {"mask_tune","light","effects"} else 0)
+    if key not in {"light","preferences"}:
+        _gap(c,2)
+        c.shape(c.x0,c.y,c.x1-c.x0,2*u,LINE)
+    h=design.SECTION_HEIGHT
     _gap(c,h)
-    y=c.y-(54-h)*u
-    if key!="light":
-        full=key in {"light","mask_tune"}
-        c.shape(c.px if full else c.x0,y+54*u,c.pw if full else c.x1-c.x0,2*u,LINE)
+    y=c.y
     fold=("section",key)
-    c.text(c.x0,y+22*u,label,TEXT,design.TYPE_BODY)
-    right=c.x1-22*u
+    baseline=y+(h/2-5)*u
+    opacity=1. if c.dry else _line_opacity(c,baseline,design.TYPE_BODY)
+    if not opacity:
+        yield from _reveal(c,key)
+        return
+    c.text(c.x0,baseline,label,TEXT,design.TYPE_BODY)
+    right=c.x1-design.SECTION_INSET*u
     if not c.dry:
         t=progress
         ink=_hover(c,fold,MUTED,TEXT)
         bounce=u*_pulse((ui.region,"reveal",key))
-        _icon(c,"add",c.x1-6*u,y+27*u,16+2*bounce/u,1-t,ink=ink)
-        _icon(c,"subtract",c.x1-6*u,y+27*u,16+2*bounce/u,t,ink=ink)
+        _icon(c,"add",c.x1-4*u,y+h*u/2,16+2*bounce/u,opacity*(1-t),ink=ink)
+        _icon(c,"subtract",c.x1-4*u,y+h*u/2,16+2*bounce/u,opacity*t,ink=ink)
     c.hit(fold,c.x0,c.y,c.x1-c.x0,h*u)
     if not c.dry:
-        # Remember a dirty section for the entire drag, even through neutral.
-        latch=getattr(ui,"reset_latch",None)
-        if latch is not None and reset:latch.add(key)
-        visible=bool(reset or (latch is not None and key in latch))
+        cmd=("reset",key)
+        visible=_reset_visible(cmd,reset)
         alpha=_ease((ui.region,"hot","reset_visible",key),float(visible))
         if alpha>0.:
-            cmd=("reset",key)
             ink=_hover(c,cmd,MUTED,TEXT)
-            c.text(right,y+22*u,"Reset",(*ink[:3],ink[3]*alpha),design.TYPE_SMALL,right=True)
+            c.text(right,baseline,"Reset",(*ink[:3],ink[3]*alpha),design.TYPE_BODY,right=True)
             if visible:c.hit(cmd,right-60*u,y+8*u,62*u,38*u)
     if note and not reset:
         c.text(right, y + 9 * u, note, MUTED, design.TYPE_SMALL, right=True)
@@ -1193,11 +1245,21 @@ def _reveal(c,key,on=None):
         yield None
     else:
         old,alpha=c.clip,c.alpha
+        parent=getattr(c,"reveal_fade",None)
         lo,hi=start-full*t,start
         if old:lo,hi=max(lo,old[0]),min(hi,old[1])
         if hi>lo:
             c.alpha=alpha*t
             c.clip=(lo,hi)
+            # The moving cut is temporary. Ease its text fade out over the
+            # last few pixels, keeping the real scroll viewport and hits intact.
+            fade=design.TEXT_FADE*c.u
+            bottom=start-full*t-max(0.,fade-full*(1.-t))
+            top=start+fade
+            if old:
+                outer=parent[1:] if parent and parent[0] is old else old
+                bottom,top=max(bottom,outer[0]),min(top,outer[1])
+            c.reveal_fade=(c.clip,bottom,top)
             c.y-=min(7*c.u,full*.06)*(1-t)
             saved=gpu.state.scissor_get() if old else None
             gpu.state.scissor_test_set(True)
@@ -1207,6 +1269,7 @@ def _reveal(c,key,on=None):
             try:yield None
             finally:
                 c.clip,c.alpha=old,alpha
+                c.reveal_fade=parent
                 if saved:gpu.state.scissor_set(*saved)
                 else:gpu.state.scissor_test_set(False)
     c.y=start-full*t
@@ -1219,10 +1282,17 @@ def _is_set(owner, specs):
 def _sliders(c, key, label, path, specs):
     owner=c.owner(path)
     group=_marked(owner.id_data.crypto_color) if path[0]=="mask" else ()
+    if group:label+=f" · {len(group)} marked"
     for _ in _section(c,key,label,reset=any(_is_set(it,specs) for it in group or (owner,))):
-        for i,spec in enumerate(specs):
-            if i==len(COMMON_ADJUSTMENTS):_gap(c,10)
+        for spec in specs:
+            prop=spec[0].removeprefix("g_")
+            if prop in ("exposure","highlights","temperature"):
+                if prop!="exposure":_gap(c,design.GROUP_INSET)
+                title={"exposure":"Light","highlights":"Tone Range","temperature":"Color"}[prop]
+                _title(c,title)
+                _gap(c,-design.OPTION_GAP)
             _slider(c, path, spec)
+        _gap(c,12)
 
 
 
@@ -1269,9 +1339,10 @@ def _ease(key,target,duration=None,*,scale=1.):
     return ui.anim.ease(key,target,duration,scale=scale)
 
 
-SWITCH_KEYS={"bg_enable","bg_output","glare","clip","gon","tint","compare_magnet"}
-WINDOW_DRAGS={"wheel_drag","side_drag","main_drag"}
-DRAG_KEYS={*WINDOW_DRAGS,"wheel","wheel_channel","slider","amount","selectlayer","number","slider_number","level","graph","gpoint","tab","uvscale","uvdrag","uvrotate",*HANDLES,*SWITCH_KEYS}
+SWITCH_KEYS={"light_setup","uv_pass","shadow_pass","bg_enable","bg_output","vignette_enabled","glare","clip","gon",
+             "compare_magnet","show_tooltips","reduce_motion"}
+WINDOW_DRAGS={"wheel_drag","side_drag","main_drag","advanced_drag","settings_drag"}
+DRAG_KEYS={*WINDOW_DRAGS,"wheel","wheel_channel","slider","amount","selectlayer","number","slider_number","level","curve_field","graph","gpoint","tab","uvscale","uvdrag","uvrotate",*HANDLES,*SWITCH_KEYS}
 
 def _flex(c,key,x,y,w,h,strength=1.,horizontal=False):
     g=getattr(ui,"gesture",None)
@@ -1347,12 +1418,12 @@ def _elastic(c,key,x,y,w,h,fill,r,pop=0.,hovered=None,pressed=None,profile=motio
     c.shape(x-dx,y-dy,w+2*dx,h+2*dy,fill,radius,**style)
 
 
-def _action_atom(c,key,x,y,w,label,fill,ink=TEXT,size=design.TYPE_CAPTION,*,hit=True,pop=0.,
-                 hovered=None,pressed=None,shimmer=None,compact=False,static=False,icon=None):
+def _action_atom(c,key,x,y,w,label,fill,ink=TEXT,size=design.TYPE_BODY,*,hit=True,pop=0.,
+                 hovered=None,pressed=None,shimmer=None,static=False,icon=None):
     """Fixed label and optional hit. Only the painted capsule follows the spring."""
     u=c.u
-    h=(design.BUTTON_HEIGHT if compact else design.ACTION_HEIGHT)*u
-    r=(design.BUTTON_RADIUS if compact else design.ACTION_RADIUS)*u
+    h=design.ACTION_HEIGHT*u
+    r=design.ACTION_RADIUS*u
     if static:c.shape(x,y,w,h,fill,r)
     elif shimmer is None:
         _elastic(c,key,x,y,w,h,fill,r,pop,hovered,pressed)
@@ -1363,24 +1434,40 @@ def _action_atom(c,key,x,y,w,label,fill,ink=TEXT,size=design.TYPE_CAPTION,*,hit=
         offset=design.ICON_ACTION*u/2
         center+=offset
         _icon(c,icon,center-_width(label,size*u)/2-2*offset,y+r,design.ICON_SMALL+2*_lift(c,key)/u)
-    c.text(center,y+(11 if compact else 15)*u,label,ink,size,center=True)
+    c.text(center,y+15*u,label,ink,size,center=True)
     if hit:c.hit(key,x,y,w,h)
 
 
-def _circle_action(c,key,x,y,icon,size,fold=None):
+def _circle_action(c,key,x,y,icon,size,fold=None,*,active=False,enabled=None,alternate=None):
     u=c.u
     d=design.ACTION_HEIGHT*u
     r=design.ACTION_RADIUS*u
-    _elastic(c,key,x,y,d,d,_hover(c,key),r)
-    if fold is None:
-        _icon(c,icon,x+r,y+r,size)
+    opacity=1.
+    if enabled is not None:
+        opacity=.4+.6*_ease((ui.region,"checked",key),float(enabled))
+    if alternate:
+        t=_ease((ui.region,"turn",key),float(active),motion.DURATIONS["eye"])
+        fill=_hover(c,key,_tone(PILL,FILLED,t),_tone(PILL_ON,ACCENT_HOT,t))
+    else:
+        fill=PILL_ON if active else _hover(c,key)
+    if opacity<1.:fill=(*fill[:3],fill[3]*opacity)
+    _elastic(c,key,x,y,d,d,fill,r)
+    if alternate:
+        # Blink through a narrow lid. Both glyphs share the same center and
+        # width, and the button keeps its full hit area throughout the turn.
+        blink=.65*(4*t*(1-t))**2
+        mix=motion.smooth_unit((t-.35)/.30)
+        if mix<1.:_icon(c,icon,x+r,y+r,size/(1+blink),opacity*(1-mix),squash=blink)
+        if mix>0.:_icon(c,alternate,x+r,y+r,size/(1+blink),opacity*mix,squash=blink)
+    elif fold is None:
+        _icon(c,icon,x+r,y+r,size,opacity)
     else:
         _icon(c,icon,x+r,y+r,size,1-fold)
         _icon(c,"add",x+r,y+r,size,fold)
-    c.hit(key,x,y,d,d)
+    if enabled is not False:c.hit(key,x,y,d,d)
 
 
-def _text_button(c,key,x,y,label,*,size=design.TYPE_CAPTION,right=False,center=False,hot=TEXT):
+def _text_button(c,key,x,y,label,*,size=design.TYPE_BODY,right=False,center=False,hot=TEXT):
     """Keep the text on its baseline. The host owns the clickable area."""
     c.text(x,y,label,_hover(c,key,MUTED,hot),size,right=right,center=center)
 
@@ -1400,15 +1487,15 @@ def _tab_position(x):
 def _pills(c, key, labels, active, room=0.0):
     """A segmented switch; `key` + index is what a click reports."""
     u = c.u
-    _gap(c, 40)
+    _gap(c,design.ACTION_HEIGHT)
     if c.dry:
         return
-    y,height=c.y,40*u
+    y,height=c.y,design.ACTION_HEIGHT*u
     x=c.x0-4*u
     full=c.x1-c.x0+8*u-room
     pulse=getattr(c,"tab_pulse",0.) if key==("tab",) else 0.
     dx,dy=full*pulse*.5,height*pulse
-    c.shape(x-dx,y-dy,full+2*dx,height+2*dy,PILL,20*u+dy)
+    c.shape(x-dx,y-dy,full+2*dx,height+2*dy,PILL,design.ACTION_RADIUS*u+dy)
     part=(full-8*u)/len(labels)
     x+=4*u
     tab_drag=bool(key==("tab",) and ui.press and ui.press[0]=="tab")
@@ -1421,7 +1508,7 @@ def _pills(c, key, labels, active, room=0.0):
         if dragging:dest=_tab_position(ui.mouse[0])
         elif tab_drag:dest=ui.press[1]
     pos,travel_strain=ui.anim.pill(key,dest,active,last,dragging)
-    if key==("tab",):ui.tab_visual=pos
+    if key==("tab",):ui.tab_visual=max(0.,min(last,pos))
     pressure=ui.anim.capture(ui.region,key,tab_drag)
     impulse=_bubble(key)
     gesture=getattr(ui,"gesture",None)
@@ -1432,7 +1519,7 @@ def _pills(c, key, labels, active, room=0.0):
     strain=0. if elastic_drag else travel_strain
     width,h=motion.tab_size(part,u,strain,pressure,impulse)
     center=x+part*(pos+.5)
-    left=max(x-3*u,min(center-width/2,x+part*len(labels)+3*u-width))
+    left=center-width/2
     rect=(left,y+(height-h)/2,width,h)
     if pulse:
         rect=(left+(left-x-part*1.5)*pulse,rect[1]-dy,width*(1+pulse),h+2*dy)
@@ -1445,15 +1532,15 @@ def _pills(c, key, labels, active, room=0.0):
         k=key+(i,)
         label_x=x+part*(i+.5)+part*(i-1)*pulse
         if k==("tab",2) and (ui.no_active or not c.owner(("picture",)).items):
-            c.text(label_x,y+15*u,label,FAINT,design.TYPE_CAPTION,center=True)
+            c.text(label_x,y+15*u,label,FAINT,design.TYPE_BODY,center=True)
             continue
-        c.text(label_x,y+15*u,label,_hover(c,k,TEXT if i==active else MUTED,TEXT),design.TYPE_CAPTION,center=True)
+        c.text(label_x,y+15*u,label,_hover(c,k,TEXT if i==active else MUTED,TEXT),design.TYPE_BODY,center=True)
         c.hit(k,x+part*i,y,part,height)
 
 
 def _button(c, x, w, y, label, key, on=False, *, static=False):
     fill=PILL_ON if on else _hover(c,key,PILL,ROW)
-    _action_atom(c,key,x,y,w,label,fill,size=design.TYPE_BODY,compact=True,static=static)
+    _action_atom(c,key,x,y,w,label,fill,size=design.TYPE_BODY,static=static)
 
 
 def _axis(owner,prop,lo,hi):
@@ -1465,9 +1552,13 @@ def _unit(v,lo,hi,d):
     if d is None:return (v-lo)/(hi-lo)
     return .5+.5*(v-d)/((hi-d) if v>=d else (d-lo))
 
-def _ununit(t,lo,hi,d,fine=False):
-    if d is None:return lo+(hi-lo)*t
-    x=native.drag(2*t-1,-1.,1.,124.,fine)
+def _ununit(t,lo,hi,d,fine=False,*,dragging=False):
+    # Drag toward the nearest detent. A rail click at the left end still
+    # places the exact value, and Shift bypasses both detents.
+    left=dragging and lo==0. and 0.<t<.25 and not fine
+    if d is None and not left:return lo+(hi-lo)*t
+    x=native.drag(2*t if left else 2*t-1,-1.,1.,124.,fine)
+    if left:return x*(d if d is not None else hi*.5)
     return d+x*((hi-d) if x>=0 else (d-lo))
 
 def _number_hover(c,number,field):
@@ -1523,9 +1614,9 @@ def _slider(c, path, spec):
     adjustment=spec in ADJUSTMENT_SPECS
     decimal=adjustment and prop not in {"hue","g_hue"}
     effect=prop in ("grain","vignette")
-    _gap(c,design.ADJUSTMENT_STEP if adjustment or effect else design.SLIDER_STEP)
-    y = c.y
-    if c.dry or (c.clip and (y > c.clip[1]+4*u or y+30*u < c.clip[0])):
+    _gap(c,design.SLIDER_STEP)
+    y=c.y+(design.SLIDER_HEIGHT-design.NUMBER_HEIGHT)*u/2
+    if c.dry or (c.clip and not _line_opacity(c,y+design.CONTROL_BASELINE*u,design.TYPE_BODY)):
         return
     st=owner.id_data.crypto_color
     mixed=len(path)==2 and path[0]=="mask" and _mixed(st,prop)
@@ -1537,8 +1628,11 @@ def _slider(c, path, spec):
     key = ("slider",) + path + (prop,)
     shown = c.hovered(key)
     number = ("slider_number",) + path + (prop,)
-    field=(c.x1-design.NUMBER_WIDTH*u,y,design.NUMBER_WIDTH*u,design.NUMBER_HEIGHT*u)
-    _control_label(c,label,shown or getattr(ui,"slider_focus",None)==key)
+    lighting=path[0]=="light"
+    width=(design.LIGHT_NUMBER_WIDTH if lighting else design.NUMBER_WIDTH)*u
+    field=(c.x1-width,y,width,design.NUMBER_HEIGHT*u)
+    active=shown or getattr(ui,"slider_focus",None)==key
+    c.text(c.x0,y+design.CONTROL_BASELINE*u,label,TEXT if active else MUTED)
     _number_hover(c,number,field)
     if decimal or effect:
         display=round(value,1) or 0.
@@ -1549,7 +1643,8 @@ def _slider(c, path, spec):
     _percent_label(c,field,"Mixed" if mixed else label,design.TYPE_VALUE,TEXT)
     # Reserve room for the expanded thumb and the field impulse at full travel.
     tw=design.SLIDER_WIDTH*u
-    tx=field[0]-design.SLIDER_GAP*u-tw
+    compact_gap=lighting or prop=="shadow_strength"
+    tx=field[0]-(design.LIGHT_SLIDER_GAP if compact_gap else design.SLIDER_GAP)*u-tw
     start = low if prop in {"feather","opacity","stack_opacity","fill","alpha","alpha_a","alpha_b"} else owner.bl_rna.properties[prop].default
     start=_display(prop,start)
     d=_axis(owner,prop,low,high)
@@ -1570,17 +1665,35 @@ def _hex(rgb):
     return "#%02X%02X%02X" % tuple(int(round(min(max(v, 0.0), 1.0) * 255)) for v in rgb)
 
 
-def _color_thumb(c,key,g,x,y,d):
-    box=_grip_box(c,("thumb",)+key,x,y,d,d,owner=key)
-    _thumb(c,g,*box,min(box[2:])/2)
+def _swatch_shape(c,box,fill,focus=0.,*,end=None,handle=False,split=False,viewer=False):
+    """Keep the color and its outline on the same animated bounds."""
+    focus=min(1.,max(0.,focus))
+    # Handles sit on arbitrary images or a strip of their own color.
+    idle=.75 if viewer else .48 if handle else design.SWATCH_RIM
+    alpha=idle+(design.SWATCH_ACTIVE-idle)*focus
+    c.shape(*box,fill,min(box[2:])/2,end=end,edge=(*TEXT[:3],alpha),
+            soft=.42 if handle or viewer else 0.,dash=-1.-focus,
+            edge_w=-max(1.5,2.*c.u) if viewer else float(split))
 
 
-def _thumb(c,g,x,y,w,h,r):
+def _color_chip(c,key,rgb,x,y,d,*,owner=None,selected=False,replacement=None):
+    """Keep the original pointer target while the swatch grows and settles."""
     if c.dry:return
-    if g.paint!="IMAGE":
-        c.shape(x,y,w,h,(*g.color_a,1.),r,end=(*g.color_b,1.) if g.paint=="GRADIENT" else None)
-        return
-    _image_thumb(c,g.image,x,y,w,h,r)
+    box=_grip_box(c,key,x,y,d,d,owner=owner)
+    focus=_ease((ui.region,"checked",key),float(selected))
+    end=(*replacement,1.) if replacement is not None else None
+    _swatch_shape(c,box,(*rgb,1.),focus,end=end,split=end is not None)
+
+
+def _color_thumb(c,key,g,x,y,d,focus):
+    if c.dry:return
+    box=_grip_box(c,("thumb",)+key,x,y,d,d,owner=key)
+    if g.paint=="IMAGE":
+        _image_thumb(c,g.image,*box,min(box[2:])/2)
+        _swatch_shape(c,box,(0.,0.,0.,0.),focus)
+    else:
+        end=(*g.color_b,1.) if g.paint=="GRADIENT" else None
+        _swatch_shape(c,box,(*g.color_a,1.),focus,end=end)
 
 
 def _image_thumb(c,image,x,y,w,h,r,*,checker=False,cover=False,preview=None):
@@ -1643,7 +1756,7 @@ def _image_thumb(c,image,x,y,w,h,r,*,checker=False,cover=False,preview=None):
     sh.uniform_float("rect",(x,y,w,h))
     fit=min if cover else max
     crop=preview[1] if preview else 1.
-    sh.uniform_float("params",(r,crop*fit(1.,aspect),crop*fit(1.,1./aspect),c.alpha*(1-c.squeeze)))
+    sh.uniform_float("params",(r,crop*fit(1.,aspect),crop*fit(1.,1./aspect),c.alpha*c.chrome*(1-c.squeeze)))
     sh.uniform_float("straight_alpha",float(not preview and image.alpha_mode=="STRAIGHT"))
     sh.uniform_float("checker_size",5*c.u if checker else 0.)
     sh.uniform_sampler("picture",tex)
@@ -1702,7 +1815,7 @@ def _icon(c,index,x,y,size,alpha=1.,angle=0.,squash=0.,key=None,ink=TEXT,profile
     w,h=size*c.u*(1+squash),size*c.u*(1-squash)
     sh.uniform_float("rect",(x-w/2,y-h/2,w,h))
     sh.uniform_float("rotation",(math.cos(angle),math.sin(angle)))
-    sh.uniform_float("opts",(c.width,c.height,index,c.alpha*alpha))
+    sh.uniform_float("opts",(c.width,c.height,index,c.alpha*c.chrome*alpha))
     sh.uniform_float("tint",ink)
     sh.uniform_sampler("atlas",tex)
     batch.draw(sh)
@@ -1738,9 +1851,9 @@ def _checkbox(c,key,x,y,state):
 def _list_cell(c,key,x,y,width,fill,hovered,*,layer=False,lift=0.,selected=0.,moving=False):
     """Fixed capture geometry while selection, lift and landing animate."""
     u=c.u
-    x-=12*u
-    width+=24*u
-    h=(48 if layer else 36)*u
+    x-=design.ROW_INSET*u
+    width+=2*design.ROW_INSET*u
+    h=(design.LAYER_HEIGHT if layer else design.OBJECT_HEIGHT)*u
     r=(14 if layer else 12)*u
     if lift:
         c.shape(x-u,y-3*u,width+2*u,50*u,(*INK[:3],.20*lift),13*u)
@@ -1750,15 +1863,15 @@ def _list_cell(c,key,x,y,width,fill,hovered,*,layer=False,lift=0.,selected=0.,mo
         c.shape(*_flex(c,key,x,y,width,h),fill,r)
     else:
         _elastic(c,key,x,y,width,h,fill,r,hovered=hovered)
-    if layer:c.hit(key,x,y,width,h,(y,52*u))
-    else:c.hit(key,x,y,width,40*u)
+    if layer:c.hit(key,x,y,width,h,(y,design.LAYER_STEP*u))
+    else:c.hit(key,x,y,width,h)
 
 
 def _mask_row(c, settings, i):
     u = c.u
     item = settings.items[i]
-    _gap(c,40)
-    y=c.y
+    _gap(c,design.OBJECT_STEP)
+    y=c.y+design.OPTION_GAP*u
     key=("mask",i)
     x=c.x0
     right=x+c.list_width
@@ -1770,22 +1883,23 @@ def _mask_row(c, settings, i):
     bg=tuple(a+(b-a)*t for a,b in zip(PANEL,HOVER))
     _list_cell(c,key,x,y,c.list_width,tuple(a+(b-a)*selected for a,b in zip(bg,ROW)),row_hover)
     check=("mark",i)
-    _checkbox(c,check,x+9*u,y+19*u,_row_mark(i,item))
-    c.hit(check,x-6*u,y,32*u,38*u)
+    _checkbox(c,check,x+6*u,y+18*u,_row_mark(i,item))
+    c.hit(check,x-10*u,y,32*u,36*u)
     top=next((g for g in reversed(item.layers) if g.enabled),None)
     label={"IMAGE":"Image","SOLID":"Solid","GRADIENT":"Gradient Fill"}[top.paint] if top else ""
-    left=right-27*u-_width(label,design.TYPE_VALUE*u)
+    unmatched=item.name in ui.unmatched
+    left=right-27*u-_width("Unmatched" if unmatched else label,design.TYPE_VALUE*u)
     base,hot=(MUTED,TEXT) if item.enabled else (FAINT,MUTED)
     intensity=min(1.,max(0.,selected,t))
     color=tuple(a+(b-a)*intensity for a,b in zip(base,hot))
-    c.text(x+30*u,y+14*u,c.fit(item.name,left-x-64*u),color)
-    if item.name in ui.unmatched:
+    c.text(x+26*u,y+13*u,c.fit(item.name,left-x-55*u),color)
+    if unmatched:
         c.text(right-27*u,y+14*u,"Unmatched",MUTED,design.TYPE_VALUE,right=True)
     elif top:
-        _color_thumb(c,tool,top,left-23*u,y+11*u,16*u)
+        _color_thumb(c,tool,top,left-23*u,y+11*u,16*u,selected)
         c.hit(tool,left-27*u,y+7*u,24*u,24*u)
         c.text(right-27*u,y+14*u,label,MUTED,design.TYPE_VALUE,right=True)
-    _eye(c,("eye",i),right-16*u,y+11*u,item.enabled)
+    _eye(c,("eye",i),right-14*u,y+10*u,item.enabled)
 
 def _eye(c,k,x,y,on):
     u=c.u
@@ -1830,16 +1944,16 @@ def _mask_list(c, settings):
     count = len(settings.items)
     shown = min(MASK_ROWS, count)
     if c.dry:
-        _gap(c, 40 * shown)
+        _gap(c, design.OBJECT_STEP * shown)
         return
     ui.list_top = max(0, min(ui.list_top, count - shown))
     c.list_width = c.x1 - c.x0
     top = c.y
     offset=_scroll_offset("objects",ui.list_top,count-shown,"mask")
-    for i,edge in _visible_rows(c,top,40*u,shown,count,offset):
+    for i,edge in _visible_rows(c,top,design.OBJECT_STEP*u,shown,count,offset):
         c.y=edge
         _mask_row(c, settings, i)
-    c.y=top-shown*40*u
+    c.y=top-shown*design.OBJECT_STEP*u
     if count > shown:
         height = top - c.y
         before = len(ui.hits)
@@ -1873,6 +1987,7 @@ def _edit_palette(settings,action,index=None,rgb=None,alpha=None):
         if any(_hex(c)==_hex(rgb) and (alpha is None or
                 abs((palette.colors[i].alpha if palette.custom and palette.colors[i].alpha>=0 else 100.)-alpha)<.01)
                 for i,c in enumerate(colors)):
+            ui.palette_retry=tuple(rgb),alpha
             _say("Color already in palette")
             return False
     elif action!="remove" or index is None or not 0<=index<len(colors):
@@ -1945,16 +2060,11 @@ def _strip(c, path, gradient, points=None, changes=None):
                 if scale>.04:
                     rx=9*u*scale
                     ry=rx*(1.-spring.strain(.48,.16))
-                    c.shape(x-rx,middle-ry,2*rx,2*ry,(*color,min(1.,scale)),ry,
-                            edge=TEXT,edge_w=2*u*scale)
+                    _swatch_shape(c,(x-rx,middle-ry,2*rx,2*ry),(*color,min(1.,scale)),handle=True)
                 continue
             r*=max(.05,scale)
         box=_grip_box(c,key,x-r,middle-r,r*2,r*2,horizontal=True)
-        c.shape(*box,TEXT,min(box[2],box[3])/2)
-        rim=(1.5+1.2*focus)*u
-        bx,by,bw,bh=box
-        inner_w,inner_h=max(u,bw-2*rim),max(u,bh-2*rim)
-        c.shape(bx+(bw-inner_w)/2,by+(bh-inner_h)/2,inner_w,inner_h,(*color,1.),min(inner_w,inner_h)/2)
+        _swatch_shape(c,box,(*color,1.),focus,handle=True)
         c.hit(key, x - 9 * u, y, 18 * u, 24 * u, (left, width))
 
 
@@ -1988,6 +2098,10 @@ def _setting_row(c,title,value,key=None,*,icon=None,rgb=None):
         _setting_field(c,c.x1,c.y+design.SETTING_INSET*u,value,key,rgb)
 
 
+def _color_row(c,key,rgb,title="Color",*,icon="bucket"):
+    _setting_row(c,title,_hex(rgb),key,icon=icon,rgb=rgb)
+
+
 def _choice(c, path, prop, title):
     owner=c.owner(path)
     label=owner.bl_rna.properties[prop].enum_items[getattr(owner,prop)].name
@@ -1999,25 +2113,39 @@ def _choice(c, path, prop, title):
 
 def _icon_label(c,label,icon):
     u=c.u
-    _icon(c,icon,c.x0+12*u,c.y+22*u,design.ICON_LARGE,ink=MUTED)
-    c.text(c.x0+28*u,c.y+17*u,label,MUTED)
+    _icon(c,icon,c.x0+12*u,c.y+design.SETTING_STEP*u/2,design.ICON_LARGE,ink=MUTED)
+    c.text(c.x0+28*u,c.y+design.SETTING_BASELINE*u,label,MUTED)
 
 def _layer_name(g):
     return g.label or g.paint.title()+" Fill"
 
-def _warning(c,title,hint,action=None,label="",glyph="error",*,card=False):
+def _inline(c,title,hint,action=None,label="",glyph="info"):
+    _gap(c,design.ACTION_HEIGHT)
+    if c.dry:return
+    _inline_row(c,c.px,c.y,c.pw,title,hint,action,label,glyph)
+
+
+def _inline_row(c,x,y,width,title,hint,action=None,label="",glyph="info"):
+    """Keep the badge and optional action on the same axis in every window."""
     u=c.u
-    _gap(c,92 if card else 68)
-    if card:
-        c.shape(c.x0-4*u,c.y,328*u,84*u,PILL,16*u)
-        c.y+=17*u
-    _badge(c,glyph,c.x0+18*u,c.y+25*u,36*u)
-    width=(192 if action else 266)*u
-    c.text(c.x0+46*u,c.y+30*u,c.fit(title,width,design.TYPE_VALUE),ERROR if glyph=="error" else TEXT,design.TYPE_VALUE)
-    c.text(c.x0+46*u,c.y+10*u,c.fit(hint,width,design.TYPE_CAPTION),MUTED,design.TYPE_CAPTION)
+    left=x+design.HEADER_INSET*u
+    right=x+width-design.HEADER_INSET*u
+    _badge(c,glyph,left+18*u,y+design.ACTION_RADIUS*u,36*u)
+    x=left+48*u
     if action:
-        _action_atom(c,action,c.x0+246*u,c.y+5*u,74*u,label,_hover(c,action,design.NOTICE_TEXT,TEXT_DOWN),ON_WHITE)
-    if card:c.y-=17*u
+        button=_width(label,design.TYPE_BODY*u)+2*design.HEADER_INSET*u
+        right-=button
+        _action_atom(c,action,right,y,button,label,_hover(c,action,design.NOTICE_TEXT,TEXT_DOWN),ON_WHITE)
+        right-=12*u
+    ink=ERROR if glyph=="error" else TEXT
+    c.text(x,y+25*u,c.fit(title,right-x),ink)
+    c.text(x,y+5*u,c.fit(hint.rstrip("."),right-x),MUTED)
+
+
+def _warning(c,title,hint,action=None,label="",glyph="error"):
+    _gap(c,12)
+    _inline(c,title,hint,action,label,glyph)
+
 
 def _gradient(c, settings, base, which, number):
     u = c.u
@@ -2030,7 +2158,8 @@ def _gradient(c, settings, base, which, number):
             return
     if extra:
         if not gradient.enabled:
-            _title(c,"Layer hidden","Show layer",("visible",)+path,secondary=True)
+            _inline(c,"Layer Hidden","Show to preview edits",("visible",)+path,"Show","eye_closed")
+            _gap(c,design.GROUP_INSET)
         _choice(c,path,"paint","Type")
         _choice(c,path,"mode","Blend mode")
     if not extra and which!="bg":
@@ -2042,7 +2171,7 @@ def _gradient(c, settings, base, which, number):
         w=328*u
         uv_enabled=bpy.context.view_layer.use_pass_uv
         if not uv_enabled:
-            _warning(c,"UV Pass Is Off","Needed for image mapping.",("enableuv",),"Enable","stacks")
+            _warning(c,"UV Pass Is Off","Required for mapping",("enableuv",),"Enable","stacks")
         loaded=bool(gradient.image and all(gradient.image.size))
         if loaded:
             _gap(c,294)
@@ -2066,7 +2195,7 @@ def _gradient(c, settings, base, which, number):
             _warning(c,"Image Unavailable","Try a PNG, JPEG, or EXR.",("notice_action","browse")+path,"Browse")
         elif gradient.image and obj and obj.type=="MESH" and not obj.data.uv_layers:
             _warning(c,"Missing UV Map",obj.name,("notice_action","uv_add",obj.name) if obj.data.is_editable else None,"Add")
-        elif loaded and uv_enabled and ops.uv_pass is None:_warning(c,"UV Pass Unavailable","Refresh the image with F12.",("notice_action","uv_render"),"Render","stacks")
+        elif loaded and uv_enabled and ops.uv_pass is None:_warning(c,"UV Pass Unavailable","Render to refresh UVs",("notice_action","uv_render"),"Render","stacks")
         if loaded:
             _gap(c,10)
             _title(c,"Placement","Reset",("reset_image",)+path)
@@ -2075,12 +2204,9 @@ def _gradient(c, settings, base, which, number):
                 _slider(c,path,spec)
         return
     if gradient.paint=="SOLID":
-        _setting_row(c,"Color",_hex(gradient.color_a),("solidpick",)+path,icon="bucket",rgb=gradient.color_a)
+        _color_row(c,("solidpick",)+path,gradient.color_a)
         _swatches(c,settings,path)
-        if extra and gradient.tint_source and which=="layer:0" and base[0]=="mask" and gradient.mode==("NORMAL" if c.owner(base).mix_mode=="RAW" else "COLOR"):
-            _switch(c,"Preserve lighting",("tint",)+path,gradient.tint_source)
         return
-    _gap(c,0)
     _choice(c,path,"kind","Gradient")
     _gap(c,38)
     c.text(c.x0,c.y+8*u,"Stops",MUTED)
@@ -2092,7 +2218,7 @@ def _gradient(c, settings, base, which, number):
         ink=_tone(MUTED,TEXT,t)
         angle=_ease((ui.region,"swap_turn",path),getattr(ui,"swap_turns",{}).get(path,0.),.25)
         _icon(c,"update",c.x1-48*u,c.y+13*u,design.ICON_SMALL,angle=-math.tau*angle,ink=ink)
-        c.text(c.x1,c.y+8*u,"Swap",ink,design.TYPE_CAPTION,right=True)
+        c.text(c.x1,c.y+8*u,"Swap",ink,design.TYPE_BODY,right=True)
     c.hit(swap,c.x1-64*u,c.y,74*u,26*u)
     changes=getattr(ui,"stop_changes",None) if getattr(ui,"stop_path",None)==path else None
     _strip(c,path,gradient,points,changes)
@@ -2136,8 +2262,7 @@ def _gradient(c, settings, base, which, number):
         _stop_percent(c,pos_key,x+3*u,y,46,position,("Position","%.1f%%"))
         c.shape(x+55*u,y+13*u,2*u,6*u,FAINT,u)
         dot=("stopcolor",)+path+(which,)
-        box=_grip_box(c,dot,x+65*u,y+8*u,16*u,16*u)
-        c.shape(*box,(*rgb,1.),min(box[2:])/2,edge=MUTED,edge_w=1)
+        _color_chip(c,dot,rgb,x+65*u,y+8*u,16*u,selected=selected)
         code=("stophex",)+path+(which,)
         hot=_ease((ui.region,"hot",code),float(c.hovered(code)))
         label=_hex(rgb)
@@ -2170,6 +2295,7 @@ def _swatches(c,settings,path):
     _gap(c,38)
     _pipette(c,c.x1-4*u,c.y,("pipette",)+path)
     colors=_colors(settings)
+    selected=_palette_index(settings,path,colors) if not c.dry else None
     step=24*u
     left=c.x0+4*u
     right=c.x1-32*u
@@ -2189,8 +2315,7 @@ def _swatches(c,settings,path):
                          edge=edge,edge_w=u)
                 _icon(c,"add",x-3*u+width/2,y+12*u,design.ICON_TINY,ink=TEXT)
             else:
-                box=_grip_box(c,key,x,y+5*u,width,width)
-                c.shape(*box,(*colors[i],1.),min(box[2:])/2)
+                _color_chip(c,key,colors[i],x,y+5*u,width,selected=i==selected)
             c.hit(key,x-3*u,y,step,step)
         x+=step
 
@@ -2201,12 +2326,29 @@ def _palette_target(settings,path):
     return _point(path,_chosen(fill))
 
 
-def _pipette(c, right, y, key, *, header=False):
+def _palette_index(settings,path,colors):
+    """Follow the current fill or stop, including edits made outside the palette."""
+    place,prop,opacity=_palette_target(settings,path)
+    owner=_owner(settings,place)
+    if owner is None:return None
+    rgb=tuple(getattr(owner,prop))
+    palette=settings.id_data.ccb_palette
+    match=None
+    for i,color in enumerate(colors):
+        if not all(abs(a-b)<1e-6 for a,b in zip(color,rgb)):continue
+        alpha=palette.colors[i].alpha if palette.custom else -1.
+        if alpha<0:
+            if match is None:match=i
+        elif abs(alpha-getattr(owner,opacity,100.))<.01:
+            return i
+    return match
+
+
+def _pipette(c, right, y, key):
     u = c.u
     on = ui.pick is not None
-    _icon(c,"dropper",right-10*u,y+12*u,design.ICON_ACTION,key=key,ink=TEXT if on or c.hovered(key) else MUTED)
-    if header:c.hit(key,right-30*u,y-8*u,40*u,40*u)
-    else:c.hit(key,right-24*u,y,28*u,24*u)
+    _icon(c,"dropper",right-10*u,y+12*u,design.ICON_ACTION,key=key,ink=TEXT if on else _hover(c,key,MUTED,TEXT))
+    c.hit(key,right-24*u,y,28*u,24*u)
 
 
 def _progress(c,box,base,color,fraction,radius,**style):
@@ -2227,6 +2369,9 @@ def _scrub_capsule(c,key,box,fraction,label,size=design.TYPE_CAPTION,enabled=Tru
     if active:
         fill=_tone(fill,STOP_FIELD_HOT if contrast else PROGRESS,active)
         base=_tone(base,FIELD_HOT,active)
+    if key[0]=="level":
+        # The three fields share a quiet surface until the user scrubs.
+        fill=_tone(base,fill,min(1.,max(0.,active,down)))
     rim=min(1.,.65*active+.25*down)
     edge=(*ACCENT_HOT[:3],rim)
     if key[0]=="amount" and rim<.18:
@@ -2239,8 +2384,8 @@ def _scrub_capsule(c,key,box,fraction,label,size=design.TYPE_CAPTION,enabled=Tru
     else:
         x,y,w,h=box
         baseline=y+(h-_percent_height(size*u))*.5
-        c.text(x+14*u,baseline,prefix,MUTED,size)
-        c.text(x+w-14*u,baseline,label,ink,size,right=True)
+        c.text(x+12*u,baseline,prefix,MUTED,size)
+        c.text(x+w-12*u,baseline,label,ink,size,right=True)
 
 
 def _scrub_cell(c,key,box,fraction,label,size=design.TYPE_BODY,*,data=None,prefix=None,on_stop=False,enabled=True,hit_box=None):
@@ -2280,9 +2425,9 @@ def _drag_target(y):
     return slot
 
 def _stack_rows(c,base,count):
-    pitch=52*c.u
+    pitch=design.LAYER_STEP*c.u
     bottom=c.y-count*pitch+3*c.u
-    _gap(c,count*52)
+    _gap(c,count*design.LAYER_STEP)
     if c.dry:return
     dragging=ui.press and ui.press[0]=="selectlayer" and ui.press[1:-1]==base and ui.press_moved and ui.drag_count==count
     springs=getattr(ui,"row_springs",None)
@@ -2320,7 +2465,7 @@ def _stack_rows(c,base,count):
     lo,hi=bottom,bottom+(count-1)*pitch
     if c.clip:
         lo=max(lo,c.clip[0])
-        hi=min(hi,c.clip[1]-48*c.u)
+        hi=min(hi,c.clip[1]-design.LAYER_HEIGHT*c.u)
     y=min(hi,max(lo,bottom+slot*pitch))
     ui.drag_slot=(y-bottom)/pitch
     yield source,y,True
@@ -2352,7 +2497,8 @@ def _land_rows(owner,base,src,dst):
     ui.row_springs={(b,index(i)):g for (b,i),g in springs.items() if b==base}
     ui.hover=None
     ui.drop_at=ui.mouse
-    ui.landing=(base,dst,now)
+    ui.landing=(base,dst,ui.anim.motion_time())
+    ui.anim.request_motion(ui.landing[2]+motion.RELEASE_TIME)
     if getattr(ui,"gesture",None):ui.gesture.key=("selectlayer",)+base+("layer:%d"%dst,)
     # A row index is a slot, not the identity of the selected fill.
     ui.anim.discard_layers(ui.region,base)
@@ -2385,12 +2531,9 @@ def _finish_reorder(context,key,cancel):
         ui.row_springs={}
         receiver=_owner(settings,target)
         values=ops.gradient_values(owner.layers[src])
-        muted=props.muted
-        props.muted=True
-        try:
+        with props.mute_updates():
             ops._set_gradient(receiver.layers.add(),values)
             receiver.layer_index=len(receiver.layers)-1
-        finally:props.muted=muted
         ui.tab="picture" if target[0]=="picture" else "layers"
         ui.scroll=0
         if ui.tab=="picture":
@@ -2412,11 +2555,11 @@ def _gradients(c, settings, key, base):
     count=len(owner.layers)
     if base[0]=="mask":
         _gap(c,34)
-        title=c.fit(owner.name,c.x1-c.x0-120*u,design.TYPE_VALUE)
-        c.text(c.x0,c.y+7*u,title+" Effects",TEXT,design.TYPE_VALUE)
+        title=c.fit(owner.name,c.x1-c.x0-120*u,design.TYPE_BODY)
+        c.text(c.x0,c.y+11*u,title+" Effects",TEXT,design.TYPE_BODY)
         k=("clearstack",)+base
         if count or owner.fill or owner.grad1.enabled or owner.grad2.enabled:
-            c.text(c.x1,c.y+7*u,"Reset",_hover(c,k,MUTED,ERROR),right=True)
+            c.text(c.x1,c.y+11*u,"Reset",_hover(c,k,MUTED,ERROR),right=True)
             c.hit(k,c.x1-60*u,c.y,64*u,32*u)
 
     if count:
@@ -2440,10 +2583,12 @@ def _gradients(c, settings, key, base):
                        moving=getattr(ui,"row_springs",None) and (base,i) in ui.row_springs)
             # Grip, visibility, layer name, opacity and actions have separate bounds.
             _icon(c,"dragable",x+4*u,y+24*u,design.ICON_SMALL)
+            c.hit(row,x-design.ROW_INSET*u,y,design.LAYER_GRIP*u,design.LAYER_HEIGHT*u,
+                  (y,design.LAYER_STEP*u,"grip"))
             _eye(c,("visible",)+path,x+20*u,y+16*u,g.enabled)
             left=x+48*u
             field=r-96*u
-            _color_thumb(c,row,g,field-32*u,y+12*u,24*u)
+            _color_thumb(c,row,g,field-32*u,y+12*u,24*u,selected)
             c.text(left,y+28*u,c.fit(_layer_name(g),field-left-40*u),TEXT if g.enabled else MUTED)
             mode=("choice","mode")+path
             label=g.bl_rna.properties["mode"].enum_items[g.mode].name
@@ -2455,8 +2600,8 @@ def _gradients(c, settings, key, base):
             c.hit(mode,left-4*u,y+2*u,mw,22*u)
             k=("amount",)+path
             _scrub_cell(c,k,(field,y+8*u,64*u,design.BUTTON_HEIGHT*u),g.opacity*.01,
-                        "%.0f%%"%g.opacity,design.TYPE_CAPTION,enabled=g.enabled,data=(field,64*u),
-                        hit_box=(field,y+5*u,64*u,design.FIELD_HEIGHT*u))
+                        "%.0f%%"%g.opacity,design.TYPE_BODY,enabled=g.enabled,data=(field,64*u),
+                        hit_box=(field,y+4*u,64*u,design.FIELD_HEIGHT*u))
             more=("more",)+path
             mx,my=r-12*u,y+24*u
             strength=_ease((ui.region,"hot",more),float(c.hovered(more)))
@@ -2465,28 +2610,236 @@ def _gradients(c, settings, key, base):
             c.hit(more,mx-16*u,my-17*u,32*u,34*u)
     if not count:
         _gap(c,60 if base[0]=="mask" else 24)
-        c.text((c.x0+c.x1)/2,c.y+9*u,"Add a color, gradient or UV Texture" if base[0]=="mask" else "No global layers. Add a layer to begin.",MUTED,design.TYPE_VALUE,center=True)
+        c.text((c.x0+c.x1)/2,c.y+9*u,"Add a color, gradient or UV Texture" if base[0]=="mask" else "No global layers. Add a layer to begin",MUTED,design.TYPE_BODY,center=True)
     if base[0]!="mask":
-        _gap(c,52)
+        _gap(c,design.ACTION_HEIGHT+12)
         _add_button(c,base)
-        _gap(c,16)
+        _gap(c,design.SECTION_BOTTOM)
     if owner.grad1.enabled or owner.grad2.enabled:
         for _ in _section(c,key,"Legacy fills"):
             for n in (1,2):
                 _gradient(c,settings,base,"grad%d"%n,n)
+            if base[0]!="mask":_gap(c,design.SECTION_BOTTOM)
+
+
+_SELECTION_SLIDERS = (
+    ("hue_shift","Hue",-180.,180.,"%+.1f°"),
+    ("chroma","Saturation",-100.,100.,"%+.1f"),
+    ("lightness","Lightness",-100.,100.,"%+.1f"),
+    ("tolerance","Tolerance",0.,100.,"%.1f"),
+    ("softness","Feather",0.,100.,"%.1f"),
+    ("strength","Amount",0.,100.,"%.1f%%"),
+)
+
+
+def _selection_palette(item, colors):
+    # Keep the original palette order while replacing a color. Manual samples
+    # and saved colors from an earlier render always have a reachable swatch.
+    saved = [tuple(rule.source_color) for rule in item.selections]
+    extra = [rgb for rgb in saved if rgb not in colors]
+    chosen = set(saved)
+    budget = selection_colors.LIMIT-len(saved)
+    result = []
+    for rgb in colors:
+        if rgb not in chosen:
+            if budget <= 0:continue
+            budget -= 1
+        result.append(rgb)
+    return result+extra
+
+
+def _frame_lighting(c,scene):
+    # One Canvas lives for one draw. Validate the mask names once across
+    # measurement, paint and floating tools, including an unavailable source.
+    if not hasattr(c,"lighting"):
+        c.lighting=ops.lighting_for(scene)
+    return c.lighting
+
+
+def _light_notice(settings,session,*,setup=False):
+    """Return one inline message for the current pass source, or None when ready."""
+    scene=settings.id_data
+    if ops.reading:
+        return "Preparing Light Passes","Reading the rendered image",None,"","render"
+    if ops.rendering():
+        return "Rendering Light Passes","Available when rendering finishes",None,"","render"
+    if scene.render.engine!="CYCLES":
+        return "Light Passes Unavailable","Switch the render engine to Cycles",None,"","render"
+    if not settings.light_pass:
+        return "Light Passes Are Off","Enable before rendering",("notice_action","light_setup"),"Enable","stacks"
+    if setup:
+        if session is None or not session.transmission:
+            target="transmission" if session else "light passes"
+            return "Render Required","Capture "+target,("notice_action","render_now"),"Render","render"
+    elif session is None:
+        return "Light Passes Unavailable",ops.lighting_unavailable(scene),None,"","render"
+    return None
+
+
+def _selection_controls(c,settings):
+    index=settings.index
+    item=settings.items[index]
+    target=(settings.layer,item.name)
+    session=_frame_lighting(c,settings.id_data)
+    if session is not None:
+        profile=session.profiles[index]
+        diffuse=profile.available if ui.all_passes==target or item.selections else profile.main
+        if diffuse.isdisjoint(("diffuse_direct","diffuse_indirect")):
+            return
+    for _ in _section(c,"mask_selection","Selection Colors",reset=bool(len(item.selections))):
+        u=c.u
+        if session is None:
+            _inline(c,*_light_notice(settings,session))
+            _gap(c,design.SECTION_BOTTOM)
+            continue
+        colors=session.mixer.palettes[index]
+        swatches=_selection_palette(item,colors)
+        n=min(item.selection_index,len(item.selections)-1)
+        rule=item.selections[n] if n>=0 else None
+        source=tuple(rule.source_color) if rule else None
+        _gap(c,36)
+        if not c.dry:
+            row=design.SLIDER_HEIGHT*u
+            cy=c.y+18*u
+            radius=10*u
+            step=min(row,(c.x1-c.x0-row)/selection_colors.LIMIT)
+            rules={tuple(r.source_color):r for r in item.selections}
+            for j,rgb in enumerate(swatches):
+                key=("selection_swatch",*target,rgb)
+                x=c.x0+j*step
+                original=selection_colors.display(rgb)
+                saved=rules.get(rgb)
+                changed=selection_colors.active_color(saved,rgb,original) if saved else None
+                _color_chip(c,key,original,x,cy-radius,2*radius,
+                            selected=source==rgb,replacement=changed)
+                c.hit(key,x+radius-step*.5,c.y,step,36*u)
+            _pipette(c,c.x1,cy-12*u,("selection_pick",*target))
+        for _ in _reveal(c,"selection_hint",rule is None):
+            _gap(c,design.SETTING_STEP)
+            c.text(c.x0,c.y+design.PAD*u,c.fit("Choose a swatch or sample the object",c.x1-c.x0),MUTED)
+        for _ in _reveal(c,"selection_detail",rule is not None):
+            if rule is None:
+                # The last rule can be deleted while its section is closing.
+                # Retain only the measured space, never a removed RNA pointer.
+                _gap(c,getattr(ui,"selection_detail_height",0.))
+                continue
+            start=c.y
+            path=("selection",*target,n,source)
+            _gap(c,design.OPTION_GAP)
+            _color_row(c,("selection_color",*target,n,source),rule.replacement,"Replace Color",icon=None)
+            for spec in _SELECTION_SLIDERS:_slider(c,path,spec)
+            _gap(c,design.ACTION_HEIGHT+12)
+            half=(c.x1-c.x0)/2
+            left=c.x0-4*u
+            showing=_selection_mask_path()==path
+            _button(c,left,half,c.y,"Hide Mask" if showing else "Show Mask",
+                    ("selection_show",*path[1:]),showing)
+            _button(c,left+half+8*u,half,c.y,"Remove",("selection_remove",*path[1:]))
+            _gap(c,design.SECTION_BOTTOM)
+            if c.dry:ui.selection_detail_height=(start-c.y)/u
+
+
+def _close_selection_wheel():
+    if _wheel_active(ui) and ui.sheet[0][1:2]==("selection_color",):
+        _retire_sheet()
+
+
+def _commit_selection(scene):
+    ui.selection_mask=None
+    grade.request(scene,("light",))
+    _undo_step()
+    _redraw()
+
+
+def _select_source(item,source):
+    ui.selection_mask=None
+    for i,rule in enumerate(item.selections):
+        if tuple(rule.source_color)==source:
+            item.selection_index=i
+            _redraw()
+            return i
+    if len(item.selections)>=selection_colors.LIMIT:
+        _say("Remove a color to add another")
+        return
+    with props.mute_updates():
+        rule=item.selections.add()
+        rule.source_color=source
+        rule.replacement=selection_colors.display(rule.source_color)
+        item.selection_index=len(item.selections)-1
+    ui.reveal="mask_selection"
+    _undo_step()
+    _redraw()
+    return item.selection_index
+
+
+def _selection_action(context,settings,item,key):
+    kind=key[0]
+    scene=context.scene
+    session=ops.lighting_for(scene)
+    if session is None:return
+    if kind=="selection_swatch":
+        index=_select_source(item,key[3])
+        ui.anim.swatch_tap=key
+        if index is not None and _wheel_active(ui):
+            source=tuple(item.selections[index].source_color)
+            path=(*key[1:3],index,source)
+            _wheel_open(settings,("selection_color",*path),(("selection",*path),"replacement"))
+        return
+    if kind=="selection_pick":
+        if ui.pick is not None:
+            _stop_pick()
+            return
+        _close_selection_wheel()
+        ui.selection_mask=None
+        for axis in ("pick_x","pick_y"):ui.anim.reset_track(axis)
+        ui.pick=dict(target=key,pixels=session.mixer.base,at=None,window=context.window,
+                     sample=(session.mixer,session.masks[settings.index]),premul=False)
+        context.window.cursor_modal_set("EYEDROPPER")
+        return
+    path=("selection",*key[1:])
+    if _owner(settings,path) is None:return
+    if kind=="selection_color":
+        ui.selection_mask=None
+        _wheel_open(settings,key,(path,"replacement"))
+    elif kind=="selection_show":
+        ui.selection_mask=None if getattr(ui,"selection_mask",None)==path else path
+        _redraw()
+    elif kind=="selection_remove":
+        _close_selection_wheel()
+        item.selections.remove(path[3])
+        item.selection_index=max(0,min(path[3],len(item.selections)-1))
+        _commit_selection(scene)
+
+
+def _tool_button(c,label,key,active):
+    _gap(c,design.ACTION_HEIGHT+design.OPTION_GAP)
+    if c.dry:return
+    inset=design.HEADER_INSET*c.u
+    _action_atom(c,key,c.px+inset,c.y,WIDTH*c.u-2*inset,label,
+                 _hover(c,key,ROW if active else PILL),size=design.TYPE_BODY)
 
 
 def _mask_detail(c, settings):
-    if settings.index >= len(settings.items):
+    if not 0<=settings.index<len(settings.items):
         return
     index=settings.index
+    # Edit Lighting follows the selected object, even during a batch edit.
+    target=(settings.layer,settings.items[index].name)
+    _tool_button(c,"Edit Lighting",("advanced",*target),ui.advanced==target)
+    _gap(c,4)
     if not settings.items[index].marked:
         index=next((i for i,it in enumerate(settings.items) if it.marked),index)
     path=("mask",index)
     _slider(c,path,("feather","Edge Feather",0.,12.,"%.1f px"))
-    _gap(c,19)
+    _gap(c,12)
+    _selection_controls(c,settings)
     _sliders(c,"mask_tune","Light & Color",path,LOCAL)
-    _gap(c,10)
+    # A curve belongs to the selected object even when other rows are marked.
+    owner=settings.items[settings.index]
+    node=grade.curve_node(settings.id_data,settings.index)
+    changed=(node is not None and not grade.curve_is_flat(node)) or _is_set(owner,LEVEL_SLIDERS)
+    for _ in _section(c,"mask_levels","Curves & Levels",reset=changed):
+        _levels(c,owner,settings.id_data,settings.index)
 
 
 def _object_header(settings):
@@ -2502,34 +2855,39 @@ def _header(c,settings,compact=False):
     if compact:return
     c.alpha*=_body_visibility(c.fold)
     obj=_object_header(settings)
-    if ui.tab!="picture" and (not obj or ui.no_active):
-        _gap(c,48)
-        c.text(c.x0,c.y+17*u,"No active object" if obj and ui.no_active else "Object Settings")
-        _gap(c,38)
-        c.text(c.x0,c.y+14*u,"Preset",FAINT)
-        _field_shell(c,None,c.x0+104*u,c.y,220*u,PANEL,PILL)
-        c.text(c.x0+118*u,c.y+14*u,"Select preset",FAINT)
-        _icon(c,"arrow_down",c.x1-22*u,c.y+19*u,design.ICON_LARGE,.45)
-        return
+    unavailable=ui.tab!="picture" and (not obj or ui.no_active)
     item=settings.items[settings.index] if obj else None
-    _gap(c,48)
-    multi=False
-    title=item.name if obj else "Image Settings"
-    c.text(c.x0,c.y+17*u,c.fit(title,210*u,design.TYPE_BODY),TEXT,design.TYPE_BODY)
-    reset=("resetmask",) if obj else ("resetall",)
-    if not multi:c.text(c.x1,c.y+17*u,("Reset Object" if ui.tab=="layers" else "Reset") if obj else "Reset All",_hover(c,reset,MUTED,ERROR),right=True)
-    if not multi:c.hit(reset,c.x1-100*u,c.y,104*u,44*u)
-    _gap(c,38)
-    c.text(c.x0,c.y+14*u,"Preset",MUTED)
-    name=item.recipe if obj else settings.look
-    dirty=bool(name and not obj and _modified(settings))
-    _field(c,c.x0+104*u,c.y,220*u,(name+("*" if dirty else "")) or "Select preset",("recipes",) if obj else ("looks",))
+    _gap(c,design.EDITOR_HEAD-design.ACTION_OFFSET-design.FIELD_HEIGHT-12)
+    if unavailable:
+        title="Object Settings"
+    else:
+        title=item.name if obj else "Image Settings"
+        reset=("resetmask",) if obj else ("resetall",)
+        c.text(c.x1,c.y+19*u,"Reset Object" if obj else "Reset All",_hover(c,reset,MUTED,ERROR),right=True)
+        c.hit(reset,c.x1-100*u,c.y,104*u,36*u)
+    c.text(c.x0,c.y+18*u,c.fit(title,220*u,design.TYPE_TITLE),TEXT,design.TYPE_TITLE)
+    _gap(c,design.FIELD_HEIGHT)
+    c.text(c.x0,c.y+15*u,"Preset",FAINT if unavailable else MUTED)
+    x=c.x0+104*u
+    if unavailable:
+        _field_shell(c,None,x,c.y,220*u,PANEL,PILL)
+        c.text(x+16*u,c.y+15*u,"Select preset",FAINT)
+        _icon(c,"arrow_down",x+192*u,c.y+design.FIELD_RADIUS*u,design.ICON_LARGE,.45)
+    else:
+        name=item.recipe if obj else settings.look
+        dirty=bool(name and not obj and _modified(settings))
+        _field(c,x,c.y,220*u,(name+("*" if dirty else "")) or "Select preset",("recipes",) if obj else ("looks",))
+    _gap(c,12)
+
+
+def _field_open(key):
+    return bool(ui.sheet and ui.sheet[0] in (key,("colorwheel",)+key)) or (
+        key==("wheel_mode",) and _wheel_active(ui) and ui.sheet[3]["options"])
 
 
 def _chevron(c,key,x,y,size):
     if c.dry:return
-    opened=bool(ui.sheet and ui.sheet[0]==key) or (key==("wheel_mode",) and _wheel_active(ui) and ui.sheet[3]["options"])
-    turn=_ease((ui.region,"turn",key),float(opened))
+    turn=_ease((ui.region,"turn",key),float(_field_open(key)))
     _icon(c,"arrow_down",x,y,size,angle=-math.pi*turn)
 
 def _field_shell(c,key,x,y,w,fill,edge,profile=None):
@@ -2544,7 +2902,7 @@ def _field_shell(c,key,x,y,w,fill,edge,profile=None):
 
 def _field(c,x,y,w,label,key,rgb=None):
     u=c.u
-    opened=bool(ui.sheet and ui.sheet[0]==key) or (key==("wheel_mode",) and _wheel_active(ui) and ui.sheet[3]["options"])
+    opened=_field_open(key)
     fill=PILL if opened else _hover(c,key,PANEL,PILL)
     edge=PILL if opened else EDGE if EDGE==TRACK else _hover(c,key,EDGE,TRACK)
     blend_mode=_blend_key(key)
@@ -2552,21 +2910,20 @@ def _field(c,x,y,w,label,key,rgb=None):
     transitioning=opened or bool(closing and closing[0]==key)
     _field_shell(c,key,x,y,w,fill,edge,None if blend_mode else motion.Button.DROPDOWN)
     if rgb is not None:
-        box=_grip_box(c,("thumb",)+key,x+w-31*u,y+7*u,24*u,24*u,owner=key)
-        c.shape(*box,(*rgb,1.),min(box[2:])/2,edge=(*TEXT[:3],.18),edge_w=1)
-    pad=14*u
-    c.text(x+pad,y+14*u,c.fit(label,w-pad-32*u),MUTED if label=="Select preset" or (ui.box and x<ui.box[0]) else TEXT)
-    if rgb is None:_chevron(c,key,x+w-26*u,y+design.FIELD_RADIUS*u,24 if blend_mode or transitioning else 24+.6*_lift(c,key)/u)
+        _color_chip(c,("thumb",)+key,rgb,x+w-32*u,y+8*u,24*u,owner=key,selected=opened)
+    pad=16*u
+    muted=rgb is None and (label=="Select preset" or (ui.box and x<ui.box[0]))
+    c.text(x+pad,y+15*u,c.fit(label,w-pad-40*u),MUTED if muted else TEXT)
+    if rgb is None:_chevron(c,key,x+w-28*u,y+design.FIELD_RADIUS*u,24 if blend_mode or transitioning else 24+.6*_lift(c,key)/u)
     c.hit(key,x,y,w,design.FIELD_HEIGHT*u)
 
 
 def _content(c, settings, context):
-    _gap(c,0)
     if ui.tab=="layers":
         if not ui.no_active and 0<=settings.index<len(settings.items):
             _gradients(c,settings,"mask_gradients",("mask",settings.index))
         else:
-            _title(c,"Select an object to edit layers")
+            _inline(c,"No Object Selected","Select an object to edit",("notice_action","objects"),"Objects","stacks")
     elif ui.tab == "picture":
         _picture_tab(c, settings, context)
     else:
@@ -2579,9 +2936,16 @@ def _switch(c, label, key, on):
     _gap(c,design.SWITCH_STEP)
     if c.dry:
         return
+    # Text and switch must disappear together at the scrolling/reveal edge.
+    opacity=_line_opacity(c,c.y+design.CONTROL_BASELINE*u,design.TYPE_BODY)
+    if not opacity:return
     _control_label(c,label,on)
+    previous=c.alpha
+    c.alpha*=opacity
     _switch_atom(c,key,on,c.x1-motion.SWITCH_WIDTH*u,c.y+design.SWITCH_INSET*u)
-    c.hit(key,c.x0,c.y,c.x1-c.x0,design.NUMBER_HEIGHT*u,(float(on),motion.SWITCH_TRAVEL*u))
+    c.alpha=previous
+    if opacity>.5:
+        c.hit(key,c.x0,c.y,c.x1-c.x0,design.NUMBER_HEIGHT*u,(float(on),motion.SWITCH_TRAVEL*u))
 
 
 def _switch_atom(c,key,on,x,y):
@@ -2599,18 +2963,6 @@ def _switch_atom(c,key,on,x,y):
 
 def _switch_position(original, dx, travel):
     return max(0.,min(1.,original+dx/travel))
-
-
-def _glow_color(c, settings):
-    """The halo's colour: the swatch opens the full picker, the hex its dialog."""
-    u = c.u
-    _gap(c, 30)
-    y = c.y
-    c.text(c.x0, y + 9 * u, "Color", MUTED)
-    _elastic(c,("glarepick",),c.x0+104*u,y+6*u,16*u,16*u,(*settings.glare_tint,1.),8*u,edge=(*TEXT[:3],.18),edge_w=1)
-    c.hit(("glarepick",), c.x0 + 100 * u, y, 24 * u, 28 * u)
-    _text_button(c,("glarehex",),c.x0+130*u,y+9*u,_hex(settings.glare_tint),size=design.TYPE_BODY)
-    c.hit(("glarehex",), c.x0 + 126 * u, y, 62 * u, 28 * u)
 
 
 def _signature(st):
@@ -2631,55 +2983,237 @@ def _modified(st):
     ui.preset_dirty=dirty
     return dirty
 
+def _curve_owner(scene,index):
+    settings=scene.crypto_color
+    if index is None:return settings
+    if index==settings.index and 0<=index<len(settings.items):return settings.items[index]
+
+
+def _curve_points(node):
+    # Keep every untouched coordinate at Blender's full precision.
+    return [[[*point.location,point.handle_type] for point in curve.points]
+            for curve in node.mapping.curves]
+
+
+def _curve_limits(points,i,axis):
+    if axis:return 0.,1.,3
+    if i==0 or i==len(points)-1:return points[i][0],points[i][0],3
+    return points[i-1][0]+.001,points[i+1][0]-.001,3
+
+
+def _curve_valid(scene,key):
+    owner=_curve_owner(scene,key[1])
+    selection=key[2]
+    return (owner is not None and selection==getattr(ui,"curve_selection",None)
+            and selection[:2]==(scene.session_uid,owner.as_pointer()))
+
+
+def _curve_press(scene,key):
+    ui.press_moved=False
+    _,index,(_,_,ch,i,count),axis=key
+    node=grade.curve_node(scene,index) if _curve_valid(scene,key) else None
+    if not node or len(node.mapping.curves[ch].points)!=count:
+        ui.press=None
+        return
+    data=_curve_points(node)
+    ui.curve_edit=dict(key=key,data=data,original=json.dumps(data),
+                       stored=_curve_owner(scene,index).curves,value=data[ch][i][axis],
+                       limits=_curve_limits(data[ch],i,axis))
+    _kick_bubble(key,42.)
+
+
+def _curve_step_spec(e):
+    return "curve_field",e["target"]["limits"]
+
+
+def _curve_restore(scene,edit):
+    if not _curve_valid(scene,edit["key"]):return
+    index=edit["key"][1]
+    grade.set_curve(scene,edit["original"],index=index)
+    _curve_owner(scene,index).curves=edit["stored"]
+
+
+def _curve_preview(scene,e,value):
+    edit=e["target"]
+    if not _curve_valid(scene,edit["key"]):raise ValueError("Point unavailable")
+    _,index,(_,_,ch,i,count),axis=edit["key"]
+    low,high,_=edit["limits"]
+    value=max(low,min(high,value))
+    point=edit["data"][ch][i]
+    if point[axis]==value:return
+    e["before_step"]=edit
+    point[axis]=value
+    grade.set_curve(scene,json.dumps(edit["data"]),index=index)
+
+
+def _entry_number(text):
+    try:
+        value = float(text.replace(",", ".").replace("−", "-"))
+    except ValueError:
+        raise ValueError("Enter a number")
+    if not math.isfinite(value):
+        raise ValueError("Enter a finite number")
+    return value
+
+
+def _entry_hex(text):
+    if not re.fullmatch(r"#?[0-9a-fA-F]{6}", text):
+        raise ValueError("Enter six HEX digits")
+    return hexc(text.lstrip("#"))[:3]
+
+
+def _curve_commit(scene,e,text):
+    value = _entry_number(text)
+    _curve_preview(scene,e,value)
+    edit=e["target"]
+    if json.dumps(edit["data"])!=edit["original"]:_undo_step()
+    elif "before_step" in e:_curve_restore(scene,edit)
+
+
+def _begin_adjustment(context, path, adjustment, label, targets=None, *, view=None):
+    if view is None:
+        view = ui
+    try:
+        options = {}
+        if targets is not None:
+            options = dict(all_objects=len(targets) > 1, targets=tuple(it.name for it in targets))
+        drag_preview.begin(context, view, None, path, adjustment=adjustment, **options)
+    except (RuntimeError, ValueError, BufferError, MemoryError, ImportError) as exc:
+        view.drag_preview = None
+        print(f"CryptoFiner {label} preview unavailable:", exc)
+
+
+def _curve_begin_preview(context, index):
+    path = ("mask", index) if index is not None else ("picture",)
+    _begin_adjustment(context, path, "curves", "curve")
+    ui.curve_retry_until = time.perf_counter() + .25 if not bpy.app.background and grade.busy() else 0.
+
+
+def _curve_retry_preview(scene, view):
+    """Reacquire the original editor after a preceding light commit settles."""
+    selection = view.curve_selection
+    owner = _curve_owner(scene, view.curve_owner)
+    if (view.press_version != ops.mask_map_version or not selection or owner is None
+            or selection[:2] != (scene.session_uid, owner.as_pointer())):
+        return
+    path = ("mask", view.curve_owner) if view.curve_owner is not None else ("picture",)
+    for window in bpy.context.window_manager.windows:
+        if window.scene != scene:
+            continue
+        for area in window.screen.areas:
+            if area.type != "IMAGE_EDITOR":
+                continue
+            for region in area.regions:
+                if region.as_pointer() == view.region:
+                    with bpy.context.temp_override(window=window, area=area, region=region):
+                        _begin_adjustment(bpy.context, path, "curves", "curve", view=view)
+                    return
+
+
+def _curve_drag(context,key,x,fine):
+    dx=x-ui.press_at_xy[0]
+    if not ui.press_moved and abs(dx)<=2:return
+    if not _curve_valid(context.scene,key):return
+    _,index,(_,_,ch,i,count),axis=key
+    edit=ui.curve_edit
+    if not ui.press_moved:
+        ui.press_moved=True
+        ui.curve_data,ui.press_value,ui.curve_stored=edit["data"],edit["original"],edit["stored"]
+        ui.curve_owner,ui.curve_scene,ui.curve_fallback=index,None,False
+        _curve_begin_preview(context,index)
+    width=design.SLIDER_WIDTH*ui.overlay_scale
+    raw=edit["value"]+dx/width*(.1 if fine else 1.)
+    low,high,_=edit["limits"]
+    value=max(low,min(high,raw))
+    ui.gesture.resist((raw-value)*width)
+    point=ui.curve_data[ch][i]
+    if point[axis]!=value:
+        point[axis]=value
+        _curve_update(context.scene)
+
+
+def _curve_release(scene,key,cancel):
+    if ui.press_moved:
+        _finish_curve(scene,cancel or not _curve_valid(scene,key))
+    elif not cancel and _curve_valid(scene,key) and _find(*ui.mouse)[0]==key:
+        _entry("%.3f"%ui.curve_edit["value"],"curve_field",ui.curve_edit,key)
+    ui.curve_edit=None
+
+
+def _curve_remove(scene,index,data,scope,i):
+    points=data[scope[2]]
+    if not 0 < i < len(points)-1:return
+    point=points.pop(i)
+    grade.set_curve(scene,json.dumps(data),index=index)
+    selected=getattr(ui,"curve_selection",None)
+    if selected and selected[:3]==scope:
+        if selected[3]==i:
+            # Keep only the two display values while the row folds away.
+            ui.removed_point=selected,point[:2]
+            ui.curve_selection=None
+        else:
+            # Deleting a neighbour must keep the same point selected.
+            ui.curve_selection=(*scope,selected[3]-int(i<selected[3]),len(points))
+    _undo_step()
+
+
 def _change_curve(scene,coords,x,y,begin=False,remove=False):
-    x0,y0,w,h,ch=coords
+    ui.tip=ui.tip_due=None
+    ui.graph_rest=(x,y)
+    x0,y0,w,h,ch=coords[:5]
     px=min(1.,max(0.,(x-x0)/w))
     py=min(1.,max(0.,(y-y0)/h))
     if begin:
-        node=grade.curve_node(scene)
+        index=coords[5] if len(coords)>5 else None
+        owner=_curve_owner(scene,index)
+        if owner is None:return False
+        scope=scene.session_uid,owner.as_pointer(),ch
+        if len(coords)>6 and coords[6]!=(scope,ui.channel):return False
+        node=grade.curve_node(scene,index)
         if not node:return False
-        ui.curve_scene=None
-        ui.curve_fallback=False
-        # Preserve untouched channels at Blender's full coordinate precision.
-        ui.curve_data=[[[*point.location,point.handle_type] for point in curve.points]
-                       for curve in node.mapping.curves]
-        ui.press_value=json.dumps(ui.curve_data)
-        ui.curve_stored=scene.crypto_color.curves
-        points=ui.curve_data[ch]
+        data=_curve_points(node)
+        points=data[ch]
         dist=[math.hypot((p[0]-px)*w,(p[1]-py)*h) for p in points]
         i=dist.index(min(dist))
         near=dist[i]<=w*10/312
         if remove:
-            if near and 0<i<len(points)-1:
-                points.pop(i)
-                grade.set_curve(scene,json.dumps(ui.curve_data))
-                _undo_step()
-            ui.curve_data=None
+            if near:_curve_remove(scene,index,data,scope,i)
             return False
+        ui.curve_owner=index
+        ui.curve_scene=None
+        ui.curve_fallback=False
+        ui.curve_data=data
+        ui.press_value=json.dumps(data)
+        ui.curve_stored=owner.curves
+        ui.curve_previous=getattr(ui,"curve_selection",None)
         if not near and .003<px<.997:
             i=next((j for j,p in enumerate(points) if p[0]>=px),len(points)-1)
             if min(abs(p[0]-px) for p in points)>.002:
                 points.insert(i,[px,py,"AUTO"])
             else:i=min(range(len(points)),key=lambda j:abs(points[j][0]-px))
-        elif near:
-            ui.curve_index=i
-            return True
         ui.curve_index=i
+        ui.curve_selection=(*scope,i,len(points))
+        if near:return True
     points=ui.curve_data[ch]
     i=ui.curve_index
-    if i==0 or i==len(points)-1:px=points[i][0]
-    else:px=max(points[i-1][0]+.001,min(points[i+1][0]-.001,px))
+    low,high,_=_curve_limits(points,i,0)
+    px=max(low,min(high,px))
     if not begin and points[i][0]==px and points[i][1]==py:return True
     points[i][:2]=[px,py]
-    if bpy.app.background or ui.press!=("graph",):
-        grade.set_curve(scene,json.dumps(ui.curve_data))
+    _curve_update(scene)
+    return True
+
+
+def _curve_update(scene):
+    if bpy.app.background or not ui.press or ui.press[0] not in {"graph","curve_field"}:
+        grade.set_curve(scene,json.dumps(ui.curve_data),index=ui.curve_owner)
+        ui.curve_fallback=True
     else:
         # One replaceable position per view. Build Blender's private curve
         # outside draw and never queue intermediate input samples.
         if ui.curve_scene is None:
             ui.curve_scene=(scene.name,scene.session_uid)
             _schedule(_curve_tick,0.)
-    return True
 
 def _curve_tick():
     pending=False
@@ -2688,74 +3222,166 @@ def _curve_tick():
         if not token:continue
         name,uid=token
         scene=bpy.data.scenes.get(name)
-        if not scene or scene.session_uid!=uid or v.press!=("graph",) or not v.curve_data:
+        if not scene or scene.session_uid!=uid or not v.press or v.press[0] not in {"graph","curve_field"} or not v.curve_data:
             v.curve_scene=None
             continue
         value=json.dumps(v.curve_data)
-        if not drag_preview.adjust(scene,v,curve=value):
+        had_preview = v.drag_preview is not None
+        updated = drag_preview.adjust(scene,v,curve=value)
+        if not updated and not v.curve_fallback and (had_preview or v.curve_retry_until):
+            # Keep just the latest pose. A graph write here starts another job
+            # and can strand the whole gesture on the compositor path.
+            if had_preview and not v.curve_retry_until:
+                v.curve_retry_until=time.perf_counter()+.25
+            if grade.busy() and time.perf_counter() < v.curve_retry_until:
+                pending=True
+                continue
+            v.curve_retry_until=0.
+            if not grade.busy():
+                _curve_retry_preview(scene,v)
+                updated=drag_preview.adjust(scene,v,curve=value)
+        if not updated:
             if grade._compositing["running"] and not grade._free():
                 pending=True
                 continue
             v.curve_fallback=True
-            grade.set_curve(scene,value)
+            grade.set_curve(scene,value,index=v.curve_owner)
             grade.tree_of(scene).update_tag()
         v.curve_scene=None
         _request_redraw(v,time.perf_counter())
     return .016 if pending else None
 
 
-def _levels(c,st,scene):
+def _finish_curve(scene,cancel):
+    pending=ui.curve_scene
+    ui.curve_scene=None
+    ui.curve_retry_until=0.
+    if cancel:
+        owner=_curve_owner(scene,ui.curve_owner)
+        if ui.curve_fallback and owner and owner.as_pointer()==ui.curve_selection[1]:
+            grade.set_curve(scene,ui.press_value,index=ui.curve_owner)
+            owner.curves=ui.curve_stored
+        ui.drag_preview=None
+    else:
+        value=json.dumps(ui.curve_data)
+        # A release can precede the timer. Bridge with the final pose.
+        if pending and ui.drag_preview:
+            drag_preview.adjust(scene,ui,curve=value)
+        if value!=ui.press_value or ui.curve_fallback:
+            grade.set_curve(scene,value,index=ui.curve_owner)
+        drag_preview.finish(scene,ui,request=False)
+        if value!=ui.press_value:_undo_step()
+    ui.curve_data=None
+    ui.curve_stored=None
+
+
+def _level_cell(c,column,label):
+    u=c.u
+    width=(design.CONTENT_WIDTH-2*design.FIELD_GAP)/3
+    x=c.x0+column*(width+design.FIELD_GAP)*u
+    c.text(x,c.y+design.LEVEL_LABEL_OFFSET*u,label,MUTED,design.TYPE_BODY)
+    return x,c.y+design.LEVEL_INSET*u,width*u,design.FIELD_HEIGHT*u
+
+
+def _curve_fields(c,index,selection,points):
+    closing=selection is None
+    for _ in _reveal(c,"curve_coordinates",selection is not None):
+        _gap(c,design.CURVE_COORD_ROW)
+        if c.dry:continue
+        if closing:
+            if not getattr(ui,"removed_point",None):continue
+            selection,values=ui.removed_point
+        else:
+            values=points[selection[3]]
+        i=selection[3]
+        gap=design.CURVE_COORD_GAP*c.u
+        width=(c.x1-c.x0-gap)/2
+        for axis,label in enumerate(("In","Out")):
+            box=(c.x0+axis*(width+gap),c.y+8*c.u,width,design.CURVE_COORD_HEIGHT*c.u)
+            value=values[axis]
+            key=("curve_field",index,selection,axis)
+            if not closing:
+                low,high,_=_curve_limits(points,i,axis)
+                if high>low:
+                    _scrub_cell(c,key,box,value,"%.3f"%value,prefix=label)
+                    continue
+            _scrub_capsule(c,key,box,value,"%.3f"%value,design.TYPE_BODY,closing,prefix=label)
+
+
+def _levels(c,st,scene,owner_index=None):
     u=c.u
     _setting_row(c,"Channel",ui.channel,("channel",))
-    _gap(c,137)
+    _gap(c,136)
+    channel={"RGB":3,"Red":0,"Green":1,"Blue":2}[ui.channel]
+    selection=getattr(ui,"curve_selection",None)
+    scope=scene.session_uid,st.as_pointer(),channel
+    if selection and selection[:3]!=scope:selection=None
+    removed=getattr(ui,"removed_point",None)
+    if removed and (selection or removed[0][:3]!=scope):ui.removed_point=None
+    node=grade.curve_node(scene,owner_index) if selection or not c.dry else None
+    curve=node.mapping.curves[channel] if node else None
+    points=None
+    if curve:
+        dragging=(selection and ui.press and ui.press[0] in {"graph","curve_field"}
+                  and getattr(ui,"curve_data",None))
+        points=ui.curve_data[channel] if dragging else [point.location for point in curve.points]
+    if selection and (not points or len(points)!=selection[4]):selection=None
     if not c.dry:
         x,y,w,h=c.x0,c.y,320*u,124*u
         c.shape(x,y,w,h,FIELD,12*u)
         for i in (1,2,3):
             c.shape(x+w*i/4,y,1,h,PILL)
             c.shape(x,y+h*i/4,w,1,PILL)
-        node=grade.curve_node(scene)
-        channel={"RGB":3,"Red":0,"Green":1,"Blue":2}[ui.channel]
-        curve=node.mapping.curves[channel] if node else None
         last=None
         ink=CHANNEL_INK[ui.channel]
         current=getattr(ui,'drag_preview',None)
-        live=current.get('curve_draw') if current and current.get('adjustment')=='curves' else None
+        target=st.name if owner_index is not None else None
+        live=(current.get('curve_draw') if current and current.get('adjustment')=='curves'
+              and current.get('curve_target')==target else None)
         for i in range(65):
             t=i/64
             v=live[channel][i] if live is not None else node.mapping.evaluate(curve,t) if node else t
             pt=(x+4*u+(w-8*u)*t,y+4*u+(h-8*u)*max(0,min(1,v)))
             if c.squeeze:pt=(pt[0],pt[1]+(c.anchor-pt[1])*c.squeeze)
-            if last:_line(last,pt,(*ink[:3],c.alpha*(1-c.squeeze)),1.6*u)
+            if last:_line(last,pt,(*ink[:3],c.alpha*c.chrome*(1-c.squeeze)),1.6*u)
             last=pt
         if curve:
-            points=ui.curve_data[channel] if ui.press==("graph",) and getattr(ui,"curve_data",None) else [point.location for point in curve.points]
             for index,point in enumerate(points):
                 a,b=point[:2]
-                c.shape(*_flex(c,("graph",) if index==getattr(ui,"curve_index",-1) else (),x+(w-8*u)*a,y+(h-8*u)*b,8*u,8*u),TEXT,4*u)
+                active=selection and index==selection[3]
+                box=_flex(c,("graph",) if active else (),x+(w-8*u)*a,y+(h-8*u)*b,8*u,8*u)
+                if active:c.shape(box[0]-2*u,box[1]-2*u,box[2]+4*u,box[3]+4*u,ACCENT_HOT,6*u)
+                c.shape(*box,TEXT,4*u)
         if curve:
-            c.hit(("graph",),x,y,w,h,(x+4*u,y+4*u,w-8*u,h-8*u,channel))
-    _level_row(c,st)
-    _gap(c,16)
+            data=(x+4*u,y+4*u,w-8*u,h-8*u,channel,owner_index,(scope,ui.channel))
+            c.hit(("graph",),x,y,w,h,data)
+    _gap(c,8)
+    _curve_fields(c,owner_index,selection,points)
+    if removed and not c.ranges["curve_coordinates"][0]:ui.removed_point=None
+    _level_row(c,st,owner_index)
+    _gap(c,12)
 
 
-def _level_row(c,st):
-    _gap(c,80)
+def _level_text(prop, value):
+    return "%.2f" % value if prop == "level_middle" else str(round(value * 2.55))
+
+
+def _level_row(c,st,owner_index=None):
+    _gap(c,design.LEVEL_ROW)
     if c.dry:return
-    u=c.u
     for i,(prop,label) in enumerate((("level_black","Black"),("level_middle","Midtone"),("level_white","White"))):
-        x=c.x0+i*design.LEVEL_STEP*u
-        k=("level",prop)
-        c.text(x,c.y+design.LEVEL_LABEL_OFFSET*u,label,MUTED,design.TYPE_CAPTION)
-        box=(x,c.y+design.LEVEL_INSET*u,design.LEVEL_WIDTH*u,design.FIELD_HEIGHT*u)
+        k=("level",prop) if owner_index is None else ("level","mask",owner_index,prop)
+        box=_level_cell(c,i,label)
         v=getattr(st,prop)
         amount=_unit(v,.1,5.,1.) if i==1 else v*.01
-        _scrub_cell(c,k,box,amount,"%.2f"%v if i==1 else str(round(v*2.55)))
+        _scrub_cell(c,k,box,amount,_level_text(prop, v))
 
 class CCB_PreviewColor(bpy.types.PropertyGroup):
     color_a:bpy.props.FloatVectorProperty(size=3,subtype="COLOR_GAMMA",min=0,max=1,default=(.15,.17,.22))
 
 class CCB_PreviewBG(bpy.types.PropertyGroup):
+    shadow_strength:bpy.props.FloatProperty(name="Shadow Catcher", default=0., min=0., max=100.,
+        description="Blend the supplied Cycles receiver factor into this background")
     enabled:bpy.props.BoolProperty(default=False)
     include_output:bpy.props.BoolProperty(name="Include in Output",default=False,
         description="Place the enabled background behind Copy Image and Save")
@@ -2777,17 +3403,25 @@ class CCB_PreviewBG(bpy.types.PropertyGroup):
 def _background_controls(c,context):
     bg=context.scene.ccb_preview
     _switch(c,"Enable Override",("bg_enable",),bg.enabled)
+    _switch(c,"Include in Output",("bg_output",),bg.include_output)
+    _gap(c,design.GROUP_INSET)
     _setting_row(c,"Type",bg.paint.title(),("bg_type",),icon="custom_equalizer")
+    inset=design.SETTING_INSET
     if bg.paint=="IMAGE":
         _setting_row(c,"Image",bg.image.name if bg.image else "Choose Image",("image","bg"),icon="upload")
-        if ui.upload_error==("bg",):_warning(c,"Image Unavailable","Choose another file.",("notice_action","browse","bg"),"Browse")
+        if ui.upload_error==("bg",):
+            _warning(c,"Image Unavailable","Choose another file",("notice_action","browse","bg"),"Browse")
+            inset=0
     elif bg.paint=="GRADIENT":
         _gradient(c,context.scene.crypto_color,(),"bg",0)
     else:
-        _setting_row(c,"Color",_hex(bg.color_a),("solidpick","bg",0),icon="bucket",rgb=bg.color_a)
+        _color_row(c,("solidpick","bg",0),bg.color_a)
 
-    _switch(c,"Include in Output",("bg_output",),bg.include_output)
-    _gap(c,10)
+    session=_frame_lighting(c,context.scene)
+    if session and session.shadow:
+        _slider(c,("bg",),("shadow_strength","Shadow Catcher",0.,100.,"%.1f%%"))
+        inset=design.OPTION_GAP
+    _gap(c,design.SECTION_BOTTOM-inset)
 
 def _bg_shader():
     if "bg_shader" in _gpu:return _gpu["bg_shader"]
@@ -2800,6 +3434,8 @@ def _bg_shader():
     info.sampler(1,"FLOAT_2D","backImage")
     info.sampler(2,"FLOAT_2D","dragImage")
     info.sampler(3,"FLOAT_2D","dragBase")
+    info.sampler(4,"FLOAT_2D","receiver")
+    info.push_constant("FLOAT","receiverAmount")
     info.push_constant("VEC4","dragRect")
     info.vertex_in(0,"VEC2","pos")
     info.vertex_out(iface)
@@ -2848,6 +3484,9 @@ void main(){
         vec2 st=(uv-.5)*vec2(min(1.,ratio),min(1.,1./ratio))+.5;
         bg=texture(backImage,st).rgb;
     }
+    if(receiverAmount>0.){
+        bg*=mix(vec3(1.),texture(receiver,uv).rgb,receiverAmount);
+    }
     float a=clamp(src.a,0.,1.);
     if(first.a<.5){
         fragColor=vec4(bg*(1.-a),0.);
@@ -2881,7 +3520,7 @@ def _composite_bg(c,context,bg,im,preview):
     # Avoid locking the Viewer (including .size/.has_data) on UI-only frames.
     revision=(state["finished"],ops.read_count)
     same=stamp and stamp[:2]==identity and stamp[-1]==revision[-1]
-    static=(im.type=="COMPOSITING" and not grade._glowing(scene.crypto_color)
+    static=(im.type=="COMPOSITING" and not scene.crypto_color.glare
             and (bg.paint!="GRADIENT" or all(point[3]>=.99999 for point in grade.gradient_points(bg))))
     cached=(_gpu.get("bg_plan") or ("",))[0]=="matte"
     update=not same or cached!=static or (not static and stamp[-2:]!=revision)
@@ -2955,6 +3594,22 @@ def _composite_bg(c,context,bg,im,preview):
     sh.uniform_float("opts",(cs,sn,aspect,length))
     sh.uniform_sampler("frontImage",front)
     sh.uniform_sampler("backImage",back)
+    from . import output
+    shadow=output.shadow_factor(bg,w,h)
+    if shadow:
+        if _gpu.get("receiver_version")!=ops.mask_map_version:
+            rgba=np.ones((h,w,4),np.float32)
+            for i,channel in enumerate(shadow):rgba[...,i]=channel[::-1]
+            receiver=drag_preview._texture(rgba)
+            receiver.filter_mode(True)
+            receiver.extend_mode("EXTEND")
+            _gpu["receiver"]=receiver
+            _gpu["receiver_version"]=ops.mask_map_version
+    elif _gpu.get("receiver_version")!=ops.mask_map_version:
+        _gpu.pop("receiver",None)
+        _gpu.pop("receiver_version",None)
+    sh.uniform_sampler("receiver",_gpu["receiver"] if shadow else front)
+    sh.uniform_float("receiverAmount",bg.shadow_strength*.01 if shadow else 0.)
     if preview and preview["size"] == (w,h):
         texture = preview["output"]
         sh.uniform_float("dragRect", (*preview["offset"], texture.width, texture.height))
@@ -2972,11 +3627,9 @@ def _picture_tab(c, settings, context):
     u = c.u
     path = ("picture",)
     _sliders(c,"light","Light & Color",path,SECTION_SLIDERS["light"])
-    _gap(c,16*c.ranges["light"][0])
     has_layers=bool(settings.layers or settings.grad1.enabled or settings.grad2.enabled)
     for _ in _section(c,"gradients","Global Layers",reset=has_layers):
         _gradients(c,settings,"legacy",path)
-        _gap(c,16)
     curve = grade.curve_node(context.scene)
     bent = curve is not None and not grade.curve_is_flat(curve)
     for _ in _section(c, "levels", "Curves & Levels", reset=bent or _is_set(settings, SECTION_SLIDERS["levels"])):
@@ -2984,61 +3637,195 @@ def _picture_tab(c, settings, context):
         for spec in LEVEL_ADJUSTMENTS:_slider(c,path,spec)
         _gap(c,12)
     for _ in _section(c,"effects","Effects",reset=_changed(settings,FX_FIELDS)):
-        for spec in VIGNETTE_SLIDERS:_slider(c,path,spec)
         _slider(c,path,("grain","Grain",0.,100.,"%.1f"))
-        _gap(c,10)
+        _gap(c,design.HEADER_INSET)
+        _switch(c,"Vignette",("vignette_enabled",),settings.vignette_enabled)
+        for _ in _reveal(c,"vignette_body",settings.vignette_enabled):
+            for spec in VIGNETTE_SLIDERS:_slider(c,path,spec)
+            _gap(c,design.GROUP_INSET)
         _switch(c,"Bloom",("glare",),settings.glare)
         for _ in _reveal(c,"glow_body",settings.glare):
             for spec in GLARE_SLIDERS:_slider(c,path,spec)
-            _glow_color(c,settings)
-        _gap(c,16)
+            _color_row(c,("glarepick",),settings.glare_tint)
+        # Measure to the visible bottom edge, including the row's own inset.
+        reveal=c.ranges["glow_body"][0]
+        inset=design.SWITCH_INSET+(design.SETTING_INSET-design.SWITCH_INSET)*reveal
+        _gap(c,design.SECTION_BOTTOM-inset)
     bg=context.scene.ccb_preview
     for _ in _section(c,"background","BG Override",reset=bool(bg.image or bg.stops or _changed(bg,BG_FIELDS))):
         _background_controls(c,context)
-    scale=_scale_percent(context)
-    magnet=_compare_magnet(context)
-    for _ in _section(c,"settings","Advanced Settings",reset=ui.clip or not magnet or scale!=DEFAULT_SCALE or _changed(settings,CONFIG_FIELDS)):
-        _setting_row(c,"Interface Scale",f"{scale}%",("interface_scale",))
-        _gap(c,8)
-        _switch(c,"Compare Grip Magnet",("compare_magnet",),magnet)
-        _setting_row(c,"Working Space","Scene Linear")
-        _setting_row(c,"Preview","Original" if settings.compare else "Live",("preview",))
+    _tool_button(c,"Settings",("open_settings",),ui.settings_open)
+    _gap(c,design.HEADER_INSET)
+
+
+def _editor_settings(c,settings,context):
+    prefs=_preferences(context)
+    changed=(prefs.interface_scale!=DEFAULT_SCALE or prefs.animation_speed!="1"
+             or not prefs.compare_magnet or not prefs.show_tooltips or prefs.reduce_motion)
+    for _ in _section(c,"preferences","Interface",reset=changed):
+        _setting_row(c,"Interface Scale",f"{prefs.interface_scale}%",("interface_scale",))
+        _setting_row(c,"Animation Speed",f"{prefs.animation_speed}×",("animation_speed",))
+        _gap(c,design.GROUP_INSET)
+        _switch(c,"Compare Magnet",("compare_magnet",),prefs.compare_magnet)
+        _switch(c,"Show Tooltips",("show_tooltips",),prefs.show_tooltips)
+        _switch(c,"Reduce Motion",("reduce_motion",),prefs.reduce_motion)
+        _gap(c,design.SECTION_BOTTOM-design.SWITCH_INSET)
+
+    changed=settings.light_pass or settings.layer!="CryptoObject" or settings.min_pixels!=1
+    for _ in _section(c,"render_passes","Render & Passes",reset=changed):
+        _render_settings(c,settings,context)
+    for _ in _section(c,"color_management","Color Management",reset=ui.clip or _changed(settings,CONFIG_FIELDS)):
+        views=settings.bl_rna.properties["grade_view"].enum_items
+        _setting_row(c,"View Transform",views[settings.grade_view].name,("view",))
+        _gap(c,design.GROUP_INSET)
         _switch(c,"Show Clipping",("clip",),ui.clip)
-        _divider(c)
-        for title,prop in (("View Transform","grade_view"),("Cryptomatte","layer")):
-            enum=settings.bl_rna.properties[prop].enum_items
-            _setting_row(c,title,enum[getattr(settings,prop)].name,("view",) if prop=="grade_view" else ("matte_type",))
-        _gap(c,50)
-        c.text(c.x0,c.y+16*u,"Minimum Area",MUTED)
-        _field_shell(c,("area_px",),c.x1-170*u,c.y+3*u,170*u,
-                     _hover(c,("area_px",),PANEL,PILL),EDGE,motion.Button.PRIMARY)
-        c.text(c.x1-156*u,c.y+16*u,str(settings.min_pixels)+" px")
-        c.hit(("area_px",),c.x1-170*u,c.y,170*u,44*u)
-        _gap(c,32)
-        c.text(c.x0,c.y+7*u,"Output Directory",MUTED)
-        _text_button(c,("browse_dir",),c.x1,c.y+7*u,"Browse…",right=True)
-        c.hit(("browse_dir",),c.x1-88*u,c.y,88*u,32*u)
-        _gap(c,42)
-        c.shape(c.x0,c.y,320*u,38*u,_hover(c,("dir_text",),PANEL,PILL),design.FIELD_RADIUS*u,edge=EDGE,edge_w=u)
-        c.text(c.x0+12*u,c.y+14*u,c.fit(settings.out_dir,296*u,design.TYPE_VALUE),TEXT,design.TYPE_VALUE)
-        c.hit(("dir_text",),c.x0,c.y,320*u,38*u)
-        _gap(c,16)
+        _gap(c,design.SECTION_BOTTOM-design.SWITCH_INSET)
+    changed=_changed(settings,("out_dir","previous_count"))
+    for _ in _section(c,"storage","Files & Storage",reset=changed):
+        _storage_settings(c,settings)
+
+
+def _render_settings(c,settings,context):
+    scene=context.scene
+    layer=grade.view_layer(scene,context.view_layer)
+    _switch(c,"UV Pass",("uv_pass",),layer.use_pass_uv)
+    message=None
+    if scene.render.engine=="CYCLES":
+        _switch(c,"Light Passes",("light_setup",),settings.light_pass)
+        for _ in _reveal(c,"light_options",settings.light_pass):
+            _switch(c,"Shadow Catcher",("shadow_pass",),layer.cycles.use_pass_shadow_catcher)
+        if settings.light_pass:
+            session=_frame_lighting(c,scene)
+            message=_light_notice(settings,session,setup=True)
+            if not message and layer.cycles.use_pass_shadow_catcher and not session.shadow:
+                message=("Render Required","Capture Shadow Catcher",("notice_action","render_now"),"Render","render")
+    else:
+        message=_light_notice(settings,None)
+    if not message and layer.use_pass_uv and ops.uv_pass is None and not ops.rendering() and not ops.reading:
+        message=("Render Required","Capture UV coordinates",("notice_action","render_now"),"Render","render")
+    for _ in _reveal(c,"pass_notice",bool(message)):
+        _gap(c,design.GROUP_INSET)
+        if message:_inline(c,*message)
+        else:_gap(c,design.ACTION_HEIGHT)
+    _divider(c)
+    masks=settings.bl_rna.properties["layer"].enum_items
+    _setting_row(c,"Mask Source",masks[settings.layer].name,("matte_type",))
+    custom=ui.custom_mask_size or settings.min_pixels not in MASK_SIZES
+    label="Custom" if custom else MASK_SIZES[settings.min_pixels]
+    _setting_row(c,"Minimum Mask Size",label,("mask_size",))
+    for _ in _reveal(c,"custom_pixels",custom):
+        u=c.u
+        _gap(c,design.SETTING_STEP)
+        if not c.dry:
+            width=design.SETTING_WIDTH*u
+            x,y=c.x1-width,c.y+design.SETTING_INSET*u
+            key=("area_px",)
+            c.text(c.x0,c.y+design.SETTING_BASELINE*u,"Pixels",MUTED)
+            _field_shell(c,key,x,y,width,_hover(c,key,PANEL,PILL),EDGE,motion.Button.PRIMARY)
+            c.text(x+design.HEADER_INSET*u,c.y+design.SETTING_BASELINE*u,str(settings.min_pixels)+" px")
+            c.hit(key,x,y,width,design.FIELD_HEIGHT*u)
+    if settings.mask_read_size!=settings.min_pixels and ops.has_render(scene) and not ops.rendering() and not ops.reading:
+        _gap(c,design.GROUP_INSET)
+        _inline(c,"Mask Size Changed","Refresh the object list",("notice_action","read_masks"),"Apply","stacks")
+        _gap(c,design.SECTION_BOTTOM)
+    else:_gap(c,design.SECTION_BOTTOM-design.SETTING_INSET)
+
+
+def _byte_size(size):
+    for unit in ("B","KB","MB","GB","TB"):
+        if size<1024 or unit=="TB":
+            return f"{size:.0f} B" if unit=="B" else f"{size:.1f} {unit}"
+        size/=1024
+
+
+def _storage_buttons(c,actions):
+    u=c.u
+    _gap(c,design.ACTION_HEIGHT)
+    if c.dry:return
+    gap=design.GROUP_INSET*u
+    x=c.px+design.HEADER_INSET*u
+    width=(c.pw-2*design.HEADER_INSET*u-(len(actions)-1)*gap)/len(actions)
+    for name,label in actions:
+        _button(c,x,width,c.y,label,(name,))
+        x+=width+gap
+
+
+def _storage_settings(c,settings):
+    u=c.u
+    root=ops.working_root(settings)
+    project=settings.out_dir==settings.bl_rna.properties["out_dir"].default
+    label=("Project Folder" if bpy.data.filepath else "Temporary") if project else "Custom"
+    _setting_row(c,"Working Files",label,("storage_location",))
+    _gap(c,design.GROUP_INSET)
+    _inline(c,"Render Data & Masks","Saved images go to a separate folder")
+    _gap(c,design.HEADER_INSET)
+    _gap(c,design.FIELD_HEIGHT)
+    if not c.dry:
+        key=("dir_text",)
+        width=c.x1-c.x0
+        _field_shell(c,key,c.x0,c.y,width,_hover(c,key,PANEL,PILL),EDGE,motion.Button.PRIMARY)
+        c.text(c.x0+design.HEADER_INSET*u,c.y+15*u,c.fit(root,width-2*design.HEADER_INSET*u),TEXT)
+        c.hit(key,c.x0,c.y,width,design.FIELD_HEIGHT*u)
+    _gap(c,design.GROUP_INSET)
+    _storage_buttons(c,(("open_working","Open Folder"),("browse_dir","Change…")))
+    _divider(c)
+    _setting_row(c,"Keep Previous",str(settings.previous_count),("history_count",))
+    stamp=(settings.id_data.session_uid,root,ops.read_count,ops.working_owner(settings))
+    if ui.storage_stamp!=stamp and not c.dry:
+        _scan_storage(ui,stamp)
+    snapshot=ui.storage_snapshot if ui.storage_stamp==stamp else None
+    size=_byte_size(snapshot[0]) if snapshot else "Unavailable" if ui.storage_error else "…"
+    _setting_row(c,"Storage Used",size)
+    _gap(c,design.GROUP_INSET)
+    if ui.storage_confirm and snapshot and snapshot[1]:
+        amount=sum(identity[2] for _,identity in snapshot[1])
+        _inline(c,"Free "+_byte_size(amount)+"?","Only unused previous renders")
+        _gap(c,design.GROUP_INSET)
+        _storage_buttons(c,(("cancel_cleanup","Cancel"),("confirm_cleanup","Clear")))
+    elif snapshot and snapshot[1]:
+        _storage_buttons(c,(("clear_unused","Clear Unused Files"),))
+    else:
+        _storage_buttons(c,(("refresh_storage","Refresh Storage"),))
+    _gap(c,design.SECTION_BOTTOM)
+
+
+def _scan_storage(view,stamp,remove=()):
+    # Capture Blender references once on the main thread. The worker only
+    # sees ordinary paths and the exact identities shown for confirmation.
+    view.storage_stamp=stamp
+    view.storage_snapshot=view.storage_error=None
+    view.storage_confirm=False
+    token=view.storage_request=object()
+    root=stamp[1]
+    job=None
+    def tick():
+        nonlocal job
+        if view.storage_request is not token or _views.get(view.region) is not view:return
+        if job is None:
+            if ops.rendering() or ops.reading:return .2
+            protected=ops.working_protected()
+            def scan():
+                if remove:managed_files.clear_renders(root,remove,protected,stamp[3])
+                return ops.storage_snapshot(root,protected,stamp[3])
+            job=ops._aside(scan)
+            return .05
+        if job[0].is_alive():return .05
+        try:view.storage_snapshot=ops._waited(job[1])
+        except (OSError,ValueError) as exc:view.storage_error=str(exc)
+        _redraw()
+    _schedule(tick,0.)
 
 
 def _marked(st):
     return [it for it in st.items if it.marked]
 
 def _adjustments(item):
-    return {prop:getattr(item,prop) for prop in TUNE_FIELDS}
+    return {prop:getattr(item,prop) for prop in (*TUNE_FIELDS, "curves", "level_black", "level_white", "level_middle")}
 
 def _apply_adjustments(scene,targets,values):
-    muted=props.muted
-    props.muted=True
-    try:
+    with props.mute_updates():
         for item in targets:
             for prop,value in values.items():setattr(item,prop,value)
-    finally:
-        props.muted=muted
     grade.request(scene)
 
 def _mixed(st,prop):
@@ -3079,9 +3866,7 @@ class _RowDrag:
         if self.anchor[0]!="mark" and self.active!=active:
             # One composite request per range change, even on a large mouse jump.
             changed=False
-            muted=props.muted
-            props.muted=True
-            try:
+            with props.mute_updates():
                 for k in self.active^active:
                     item=self.target(settings,k)
                     pointer,old=self.original[k]
@@ -3090,8 +3875,7 @@ class _RowDrag:
                     if item.enabled!=value:
                         item.enabled=value
                         changed=True
-            finally:props.muted=muted
-            if changed and not muted:grade.request(settings.id_data)
+            if changed and not props.muted:grade.request(settings.id_data)
         self.active=active
 
     def finish(self,context,cancel):
@@ -3128,40 +3912,46 @@ def _mask_tab(c, settings, context):
     available=getattr(grade.view_layer(context.scene,context.view_layer),PASS_PROPS[settings.layer])
     # Pass switches configure the next render. Already loaded items stay editable.
     n=len(settings.items)
-    _gap(c,6)
-    _gap(c,28)
+    _gap(c,design.OBJECT_STEP)
     if not c.dry:
         x=c.x0
         if n:
             key=("mark_all",)
-            _checkbox(c,key,x+9*u,c.y+14*u,_mark_state(settings.items))
-            c.hit(key,x-6*u,c.y,32*u,28*u)
-            x+=30*u
-        c.text(x,c.y+8*u,"Scene Objects")
-        c.text(x+_width("Scene Objects",design.TYPE_BODY*u)+7*u,c.y+8*u,str(n),FAINT)
+            _checkbox(c,key,x+6*u,c.y+20*u,_mark_state(settings.items))
+            c.hit(key,x-10*u,c.y,32*u,design.OBJECT_STEP*u)
+            x+=26*u
+        c.text(x,c.y+14*u,"Scene Objects",TEXT,design.TYPE_TITLE)
+        right=x+_width("Scene Objects",design.TYPE_TITLE*u)+design.GROUP_INSET*u
+        c.text(right,c.y+14*u,str(n),MUTED,design.TYPE_TITLE)
+        marked=sum(_row_mark(i,it) for i,it in enumerate(settings.items))
+        if marked:
+            c.text(c.x1,c.y+14*u,f"{marked} marked",TEXT,design.TYPE_VALUE,right=True)
     if n:
-        _gap(c,8)
+        if n>100 and settings.min_pixels==1:
+            _gap(c,design.GROUP_INSET)
+            _inline(c,"Large Object List","Hide small masks",("filter_masks",),"Filter","stacks")
+            _gap(c,design.GROUP_INSET)
         _mask_list(c,settings)
-        _gap(c,9)
-        if ui.no_active or not 0<=settings.index<n:
-            _gap(c,35)
-            c.text(c.x0,c.y+13*u,"Select a scene object to edit its settings.",MUTED,design.TYPE_VALUE)
-        else:_mask_detail(c,settings)
         _gap(c,4)
+        if ui.no_active or not 0<=settings.index<n:
+            _gap(c,design.GROUP_INSET)
+            _inline(c,"No Object Selected","Select an object to edit its settings")
+        else:_mask_detail(c,settings)
     else:
         empty=not any(ob.type not in {"CAMERA","LIGHT","EMPTY"} for ob in context.scene.objects)
+        _gap(c,design.GROUP_INSET)
         if empty:
-            _warning(c,"No Objects in the Scene","Add a mesh to get started.",("notice_action","add_mesh"),"Add","info",card=True)
+            _inline(c,"No Objects in the Scene","Add a mesh to start",("notice_action","add_mesh"),"Add")
         elif available:
-            _warning(c,"No Cryptomatte Data","Waiting for render data.",glyph="stacks",card=True)
+            _inline(c,"No Cryptomatte Data","Waiting for render data",glyph="stacks")
         else:
-            _warning(c,"No Cryptomatte Data","Turn on the missing passes.",("passes",),"Enable","stacks",card=True)
+            _inline(c,"No Cryptomatte Data","Enable missing passes",("passes",),"Enable","stacks")
 
 
 def _add_button(c,base):
     u=c.u
     action=("addlayer",)+base
-    x=c.px+16*u
+    x=c.px+design.HEADER_INSET*u
     _action_atom(c,action,x,c.y,(WIDTH-2*design.HEADER_INSET)*u,
                  "Add Effect" if base[0]=="mask" else "Add Layer",_hover(c,action),
                  size=design.TYPE_BODY,pop=getattr(c,"add_wave",0.),icon="add")
@@ -3174,7 +3964,7 @@ def _copy_shimmer(now):
     if pose is None:
         ui.copy_start=None
         return (0.,0.)
-    _wake_region(now + motion.WAKE_INTERVAL)
+    _wake_region(ui.anim.now() + motion.WAKE_INTERVAL)
     return pose
 
 
@@ -3182,7 +3972,7 @@ def _finish_action(view, action):
     if action:
         view.pending_actions.discard(action)
         if action == "copy_image":
-            view.copy_end = view.anim.now()
+            view.copy_end = view.anim.motion_time()
 
 
 def _prepare_footer(c, settings):
@@ -3201,7 +3991,10 @@ def _prepare_footer(c, settings):
 
 def _footer(c, settings):
     u=c.u
-    x=c.px+16*u
+    inset=design.HEADER_INSET*u
+    x=c.px+inset
+    width=c.pw-2*inset
+    gap=8*u
     amount=max(0.,c.progress)
     if amount>0:
         c.y-=56*u*amount
@@ -3209,36 +4002,41 @@ def _footer(c, settings):
             inherited=c.alpha
             c.alpha=inherited*min(1.,amount)
             bottom=c.y
-            c.y=bottom+16*u
+            c.y=bottom+inset
             if c.add:
                 _add_button(c,("mask",settings.index))
             else:
+                w=(width-gap)/2
                 for i,label in enumerate(("Copy Adjustments","Paste Adjustments")):
                     k=("paste_adj" if i else "copy_adj",)
+                    if i:
+                        count=sum(it.marked for it in settings.items)
+                        if count:label=f"Paste to {count} object"+("s" if count!=1 else "")
                     enabled=c.apply and (not i or bool(getattr(ui,"adjustments",None)))
-                    bx=x+167*i*u
+                    bx=x+(w+gap)*i
                     fill=_hover(c,k,FILLED if i else PILL,ACCENT_HOT if i else ROW) if enabled else PILL
-                    _action_atom(c,k,bx,c.y,161*u,label,fill,TEXT if enabled else FAINT,
+                    _action_atom(c,k,bx,c.y,w,label,fill,TEXT if enabled else FAINT,
                                  design.TYPE_BODY,hit=enabled,pop=c.wave)
             c.y=bottom
             c.alpha=inherited
-    _gap(c,4)
-    h=108*u
+    _gap(c,design.OPTION_GAP)
+    h=design.FOOTER_HEIGHT*u
     c.shape(c.px,c.y-h,c.pw,h,PANEL,design.PANEL_RADIUS*u)
-    _gap(c,56)
-    w=316*u/3
+    _gap(c,design.HEADER_INSET)
+    _gap(c,design.ACTION_HEIGHT)
+    w=(width-2*gap)/3
     for i,(label,key) in enumerate((("Compare","compare"),("Copy","copy_image"),("Save","save"))):
-        a=x+i*(w+6*u)
-        on=i==0 and (ui.wipe is not None or settings.compare)
+        a=x+i*(w+gap)
+        on=i==0 and ui.wipe is not None
         fill=_hover(c,(key,),TEXT,TEXT_DOWN) if i==2 else _hover(c,(key,),FILLED if on else PILL)
-        shimmer = _copy_shimmer(ui.anim.now()) if i == 1 and not c.dry else (0.,0.)
+        shimmer = _copy_shimmer(ui.anim.motion_time()) if i == 1 and not c.dry else (0.,0.)
         _action_atom(c,(key,),a,c.y,w,label,fill,ON_WHITE if i==2 else TEXT,shimmer=shimmer)
-    _gap(c,36)
+    _gap(c,38)
     key=("tophotoshop",)
-    _text_button(c,key,x+82*u,c.y+10*u,"Send to Photoshop",center=True)
-    c.hit(key,x,c.y,164*u,35*u)
-    _text_button(c,("open_dir","footer"),x+246*u,c.y+10*u,"Open Folder",center=True)
-    c.hit(("open_dir","footer"),x+164*u,c.y,164*u,35*u)
+    _text_button(c,key,x+80*u,c.y+11*u,"Send to Photoshop",center=True)
+    c.hit(key,x,c.y,160*u,32*u)
+    _text_button(c,("open_dir","footer"),x+248*u,c.y+11*u,"Open Folder",center=True)
+    c.hit(("open_dir","footer"),x+168*u,c.y,160*u,32*u)
     _gap(c,16)
 
 def _notice_copy(message,detail=""):
@@ -3363,29 +4161,16 @@ def _pass_line(c,detail,now,limit):
         prior=max(prior,p)
 
 
-def _badge(c,glyph,x,y,d,bright=False,opacity=1.,scale=1.,squash=0.,*,surface=PILL):
-    c.shape(x-d/2,y-d/2,d,d,design.NOTICE_BADGE if bright else surface,d/2)
+def _badge(c,glyph,x,y,d,bright=False,opacity=1.,scale=1.,squash=0.):
+    c.shape(x-d/2,y-d/2,d,d,design.NOTICE_BADGE if bright else PILL,d/2)
     _icon(c,glyph,x,y,.56*d*scale/c.u,alpha=opacity,squash=squash,ink=design.NOTICE_TEXT)
-
-
-def _render_notice(c,bottom):
-    """The neutral notice lives in the header, above the scrolling controls."""
-    u=c.u
-    x,w=c.x0,c.x1-c.x0
-    h=design.NOTICE_HEIGHT*u
-    c.shape(x,bottom,w,h,PILL,h/2)
-    _badge(c,"render",x+h/2,bottom+h/2,h*design.NOTICE_BADGE_RATIO,scale=1.2,surface=TRACK)
-    title,detail=notices.RENDER
-    for text,dy,size,ink in ((title,36,design.TYPE_VALUE,design.NOTICE_TEXT),
-                             (detail,15,design.TYPE_CAPTION,NOTICE_DETAIL)):
-        c.text(x+68*u,bottom+dy*u,c.fit(text,w-84*u,size),ink,size)
 
 
 def _notice_opacity(rect,u):
     # Fade with penetration depth so reversing a drag reverses the fade immediately.
     x,y,w,h=rect
     depth=0.
-    for box in (ui.box,ui.side_box,ui.sheet_box):
+    for box in (ui.box,ui.side_box,ui.advanced_box,ui.settings_box,ui.sheet_box):
         if box:
             bx,by,bw,bh=box
             depth=max(depth,min(x+w-bx,bx+bw-x,y+h-by,by+bh-y))
@@ -3409,7 +4194,7 @@ def _notice(c,context):
             seen.add(title)
     w=min(WIDTH*u,c.width-2*x)
     h=design.NOTICE_HEIGHT*u
-    now=ui.anim.now() if not bpy.app.background else time.perf_counter()
+    now=ui.anim.motion_time() if not bpy.app.background else time.perf_counter()
     cards=[]
     for slot,(msg,p,live) in enumerate(_notice_slots(messages,now)):
         span,diameter,bend=motion.notice_pose(p,w,h)
@@ -3429,6 +4214,14 @@ def _resolve_notices(cards,u):
         if target==1.:
             ui.notice_boxes.append(rect)
             ui.hits.extend(actions)
+
+
+def _message_text(c,x,center,message,detail,ink,*,pass_line=False,now=None,limit=None):
+    """The notice and hover surfaces share their baseline grid and text roles."""
+    u=c.u
+    c.text(x,center+(4 if detail else -5)*u,message,ink,design.TYPE_VALUE)
+    if pass_line:_pass_line(c,detail,now,limit)
+    elif detail:c.text(x,center-17*u,detail,NOTICE_DETAIL,design.TYPE_CAPTION)
 
 
 def _notice_card(c,msg,p,live,now,x,row_top,span,diameter,w,h,slot=0):
@@ -3470,9 +4263,8 @@ def _notice_card(c,msg,p,live,now,x,row_top,span,diameter,w,h,slot=0):
         blf.clipping(0,c.x0,c.y,c.x0+max(0.,span-reserved),c.y+h)
         blf.enable(0,blf.CLIPPING)
     try:
-        c.text(c.x0,c.y+(36 if detail else 27)*u,message,ink,design.TYPE_VALUE)
-        if offer=="passes":_pass_line(c,detail,now,limit)
-        elif detail:c.text(c.x0,c.y+15*u,detail,NOTICE_DETAIL,design.TYPE_CAPTION)
+        _message_text(c,c.x0,c.y+design.NOTICE_HEIGHT*u/2,message,detail,ink,
+                      pass_line=offer=="passes",now=now,limit=limit)
     finally:
         if span<w:blf.disable(0,blf.CLIPPING)
     actions=()
@@ -3495,12 +4287,12 @@ def _notice_actions(c,offer,version,interactive):
     by=c.y+12*u
     label=notices.ACTIONS[offer[1] if isinstance(offer,tuple) else offer]
     fill,fg=_hover(c,key,design.NOTICE_TEXT,TEXT_DOWN),ON_WHITE
-    _action_atom(c,key,bx,by,80*u,label,fill,fg,hit=interactive)
+    _action_atom(c,key,bx,by,80*u,label,fill,fg,design.TYPE_CAPTION,hit=interactive)
     if dismissible:
         dismiss=("dismiss_version",version)
         left=bx-62*u
         shade=_hover(c,dismiss,(0.,0.,0.,.13),(0.,0.,0.,.22))
-        _action_atom(c,dismiss,left,by,56*u,"Skip",shade,design.NOTICE_TEXT,hit=interactive)
+        _action_atom(c,dismiss,left,by,56*u,"Skip",shade,design.NOTICE_TEXT,design.TYPE_CAPTION,hit=interactive)
 
 
 def _bg_editable(settings):
@@ -3578,15 +4370,17 @@ def _line(a, b, color, width):
     batch.draw(shader)
 
 
-def _dot(c, key, x, y, rgb, r):
-    """A point on the line: a colour in a white ring, with a shadow."""
+def _dot(c, key, x, y, rgb, r, selected):
+    """Keep the original drag target while the stop follows the selection spring."""
     u = c.u
-    bx,by,w,h=_grip_box(c,key,x-r,y-r,2*r,2*r)
+    focus=_ease((ui.region,"checked",key),float(selected))
+    radius=r+1.5*u*focus
+    box=_grip_box(c,key,x-radius,y-radius,2*radius,2*radius)
+    bx,by,w,h=box
     radius=min(w,h)/2
     c.shape(bx,by-u,w,h,(*INK[:3],.5),radius,soft=4*u)
-    c.shape(bx,by,w,h,TEXT,radius)
-    rim=min(2.5*u,radius*.5)
-    c.shape(bx+rim,by+rim,w-2*rim,h-2*rim,(*rgb,1.),radius-rim)
+    _swatch_shape(c,box,(*rgb,1.),focus,viewer=True)
+    if selected:r+=1.5*u
     c.hit(key, x - r - 3 * u, y - r - 3 * u, r * 2 + 6 * u, r * 2 + 6 * u)
 
 
@@ -3599,25 +4393,25 @@ def _draw_handles(c, context, settings):
     a, b = _to_region(context, start), _to_region(context, end)
     ui.line = (a, b)
     gpu.state.blend_set("ALPHA")
-    _line(a, b, (*INK[:3],.45), 3.0 * u)
-    _line(a, b, (*TEXT[:3],.9), 1.5 * u)
+    _line(a, b, (*INK[:3],.55), 4.5 * u)
+    _line(a, b, (*TEXT[:3],.9), 2.5 * u)
     chosen = _chosen(gradient)
     if middle:
         x, y = _to_region(context, middle)
         r = (6 if ui.press == ("hmiddle",) or ui.hover == ("hmiddle",) else 4.5) * u
-        c.shape(*_flex(c,("hmiddle",),x-r,y-r,2*r,2*r), TEXT, r, edge=(*INK[:3], 0.4), edge_w=1)
+        c.shape(*_flex(c,("hmiddle",),x-r,y-r,2*r,2*r), TEXT, r, edge=(*INK[:3], .55), edge_w=1.5*u)
         c.hit(("hmiddle",), x - 9 * u, y - 9 * u, 18 * u, 18 * u)
     for key, (x, y), rgb, which in (("hstart", a, gradient.color_a, "color_a"), ("hend", b, gradient.color_b, "color_b")):
-        _dot(c, (key,), x, y, rgb, (10 if chosen == which else 8.5) * u)
+        _dot(c, (key,), x, y, rgb, 8.5*u, chosen==which)
     for which, place, rgb, _alpha in grade.gradient_points(gradient):
         if not isinstance(which,int): continue
         key = ("hstop", which)
         _dot(c, key, a[0] + (b[0] - a[0]) * place, a[1] + (b[1] - a[1]) * place, rgb,
-             (9 if chosen == which else 7.5) * u)
+             7.5*u, chosen==which)
     if ui.hover == ("hline",) and len(gradient.stops) < grade.MAX_STOPS:  # where a click would put a point
         x, y = a[0] + (b[0] - a[0]) * ui.line_t, a[1] + (b[1] - a[1]) * ui.line_t
         r = 5 * u
-        c.shape(x - r, y - r, r * 2, r * 2, (*grade.color_at(gradient, ui.line_t)[0], 1.0), r, edge=TEXT, edge_w=1.5)
+        _swatch_shape(c,(x-r,y-r,2*r,2*r),(*grade.color_at(gradient,ui.line_t)[0],1.),viewer=True)
 
 
 def _uv_basis(uv,owners,owner,fx,fy,coverage=None):
@@ -3762,62 +4556,6 @@ def _uv_interior(x,y):
     if np.max(np.abs(inverse@((x,y)-data[0])))<=scale*.5:return data
 
 
-def _uv_grip(c,center,point):
-    """Keep the grip on its original ray when zoom or a tool covers the end.
-    Only the hit location moves inward. The projected outline and pivot stay put."""
-    pad=15*c.u
-    cx,cy=center
-    dx,dy=point-center
-    t=1.
-    for origin,direction,span in ((cx,dx,c.width),(cy,dy,c.height)):
-        if direction>0:t=min(t,(span-pad-origin)/direction)
-        elif direction<0:t=min(t,(pad-origin)/direction)
-    # Layout follows overlays. Use only the most recently presented bounds.
-    bounds=getattr(ui,"presented",None)
-    if bounds:
-        for box in (bounds.box,bounds.side_box,bounds.sheet_box):
-            if not box:continue
-            x,y,w,h=box
-            enter,leave=0.,t
-            for origin,direction,low,high in ((cx,dx,x-pad,x+w+pad),(cy,dy,y-pad,y+h+pad)):
-                if not direction:
-                    if not low<=origin<=high:leave=-1.
-                    continue
-                a,b=(low-origin)/direction,(high-origin)/direction
-                enter=max(enter,min(a,b))
-                leave=min(leave,max(a,b))
-            if 0.<enter<=leave:t=enter
-    return center+(point-center)*t if 0.<t<1. else point
-
-
-def _uv_exposed(c,point,avoid=None):
-    """Keep the two round controls usable even when the pivot is behind a tool."""
-    pad=15*c.u
-    bounds=getattr(ui,"presented",None)
-    obstacles=[]
-    if bounds:
-        for box in (bounds.box,bounds.side_box,bounds.sheet_box):
-            if box:
-                x,y,w,h=box
-                obstacles.append((x-pad,y-pad,x+w+pad,y+h+pad))
-    if avoid is not None:
-        x,y=avoid
-        obstacles.append((x-2*pad,y-2*pad,x+2*pad,y+2*pad))
-    def clear(x,y):
-        return (pad<=x<=c.width-pad and pad<=y<=c.height-pad
-                and not any(l<x<r and b<y<t for l,b,r,t in obstacles))
-    if clear(*point):return point
-    # Adjacent inspectors can overlap when padded. Test their joint boundary
-    # instead of pushing the grip back and forth between the two panels.
-    xs=[point[0],pad,c.width-pad]
-    ys=[point[1],pad,c.height-pad]
-    for l,b,r,t in obstacles:
-        xs.extend((l,r))
-        ys.extend((b,t))
-    options=((x,y) for x in xs for y in ys if clear(x,y))
-    return np.asarray(min(options,key=lambda q:math.dist(q,point),default=point))
-
-
 def _image_handles(c,context,settings):
     path=ui.image_move
     if not path:return
@@ -3837,25 +4575,15 @@ def _image_handles(c,context,settings):
     mid=(points[2]+points[3])*.5
     delta=mid-center
     arm=delta*(25*u/max(.001,np.linalg.norm(delta)))
-    pivot=_uv_exposed(c,center)
-    knob=_uv_grip(c,center,mid+arm)
-    if pivot is not center or math.dist(knob,pivot)<30*u:
-        knob=_uv_exposed(c,mid+arm,pivot)
-    guide(knob-arm,knob)
-    if pivot is not center:guide(pivot,center)
-    for kind,point,r in (("uvdrag",pivot,5),("uvrotate",knob,6)):
+    knob=mid+arm
+    guide(mid,knob)
+    for kind,point,r in (("uvdrag",center,5),("uvrotate",knob,6)):
         x,y=point
         key=(kind,)+path
         radius=r*u
         c.shape(x-radius,y-radius,2*radius,2*radius,TEXT,radius,edge=ACCENT_DOWN,edge_w=2*u)
         c.hit(key,x-10*u,y-10*u,20*u,20*u,data)
-    for corner in points:
-        grip=_uv_grip(c,center,corner)
-        if min(math.dist(grip,pivot),math.dist(grip,knob))<20*u:continue
-        if grip is not corner:
-            direction=corner-center
-            guide(grip,grip+direction*(13*u/max(.001,np.linalg.norm(direction))))
-        x,y=grip
+    for x,y in points:
         key=("uvscale",)+path
         c.shape(x-5*u,y-5*u,10*u,10*u,TEXT,2*u,edge=ACCENT_DOWN,edge_w=1.5*u)
         c.hit(key,x-9*u,y-9*u,18*u,18*u,data)
@@ -3875,12 +4603,9 @@ def _move_uv(context,settings,key,x,y):
     if key[0]=="uvdrag":
         du,dv=matrix@(np.array((x,y))-ui.press_at_xy)
         dx,dy=ui.press_value
-        muted=props.muted
-        props.muted=True
-        try:
+        with props.mute_updates():
             g.image_x=dx+100*du
             g.image_y=dy+100*dv
-        finally:props.muted=muted
         if not drag_preview.move(context.scene,ui,g):
             if str(key[-1]).startswith("layer:"):grade.request_fill(context.scene,path)
             else:grade.request(context.scene)
@@ -3901,21 +4626,17 @@ def _move_uv(context,settings,key,x,y):
 def _begin_fill_control(context, settings, key):
     if not key:
         return
+    if len(key)>1 and key[1] in {"light","selection"} and key[0] in {"slider","sv","number"}:
+        if ops.lighting_for(context.scene) is None:return
+        _begin_adjustment(context, ("picture",), "light", "light")
+        return
     if key[0] == 'slider' and key[1] in {'mask','picture'} and len(key)==(4 if key[1]=='mask' else 3):
         path=key[1:-1]
         targets=_targets(settings,key)
-        try:
-            drag_preview.begin(context,ui,None,path,adjustment=key[-1],all_objects=len(targets)>1,targets=tuple(it.name for it in targets))
-        except (RuntimeError,ValueError,BufferError,MemoryError,ImportError) as exc:
-            ui.drag_preview=None
-            print('CryptoFiner adjustment preview unavailable:',exc)
+        _begin_adjustment(context, path, key[-1], "adjustment", targets)
         return
     if key[0] == 'level':
-        try:
-            drag_preview.begin(context,ui,None,('picture',),adjustment=key[-1])
-        except (RuntimeError,ValueError,BufferError,MemoryError,ImportError) as exc:
-            ui.drag_preview=None
-            print('CryptoFiner adjustment preview unavailable:',exc)
+        _begin_adjustment(context, key[1:-1] or ("picture",), key[-1], "adjustment")
         return
     if key[0] in {"amount","uvdrag","uvscale","uvrotate","sv","huebar"}:
         path = key[1:]
@@ -3930,14 +4651,7 @@ def _begin_fill_control(context, settings, key):
         return
     g = _owner(settings,path)
     if g:
-        if path[0]=='mask' and grade._material_tint(settings.items[path[1]])==g:
-            try:
-                drag_preview.begin(context,ui,None,path,adjustment='material_tint')
-            except (RuntimeError,ValueError,BufferError,MemoryError,ImportError) as exc:
-                ui.drag_preview=None
-                print('CryptoFiner material preview unavailable:',exc)
-        else:
-            _begin_drag_preview(context,settings,g,path)
+        _begin_drag_preview(context,settings,g,path)
 
 
 def _set_fill_value(settings,path,owner,prop,value):
@@ -3947,19 +4661,16 @@ def _set_fill_value(settings,path,owner,prop,value):
                      and prop in {"opacity","alpha","alpha_a","alpha_b","position","pos_a","pos_b",
                                   "color","color_a","color_b","image_x","image_y","image_scale",
                                   "image_rotation","scale","angle","offset"})
-    preview = state and state.get("control") and state["path"]==path and "released" not in state
+    preview = (state and state.get("control") and "released" not in state and
+               (state["path"]==path or path[0] in {"light","selection"} and state.get("adjustment")=="light"))
     if not preview and not stack_control:
         setattr(owner,prop,value)
         return
     if getattr(owner,prop)==value:
         return
-    was_muted = props.muted
-    props.muted = True
-    try:
+    with props.mute_updates():
         setattr(owner,prop,value)
-    finally:
-        props.muted = was_muted
-    if was_muted:
+    if props.muted:
         return
     scene = settings.id_data
     if preview and state.get('adjustment') is not None and drag_preview.adjust(scene,ui):
@@ -4007,13 +4718,10 @@ def _move_handle(context, settings, key, x, y, snap):
             angle = round(angle / 15.0) * 15.0
         reach = math.hypot(vx, vy)
         cos, sin = math.cos(math.radians(angle)), math.sin(math.radians(angle))
-        props.muted = True
-        try:
+        with props.mute_updates():
             gradient.angle = angle
             base = grade.gradient_line(gradient, box, size)[5]
             gradient.scale = min(max(reach * (2.0 if radial else 1.0) / base * 100.0, 1.0), 1000.0)
-        finally:
-            props.muted = False
         if gradient.kind == "RADIAL" and key == "hstart":
             radius = base * gradient.scale / 200
             centre = (anchor[0] - cos * radius, anchor[1] - sin * radius)
@@ -4022,11 +4730,8 @@ def _move_handle(context, settings, key, x, y, snap):
             centre = (anchor[0] + sign * cos * reach / 2, anchor[1] + sign * sin * reach / 2)
     if centre:
         left, bottom, right, top = box
-        props.muted = True
-        try:
+        with props.mute_updates():
             gradient.offset = (centre[0] / size[0] - (left + right) / 2, centre[1] / size[1] - (bottom + top) / 2)
-        finally:
-            props.muted = False
     if ui.edit==("bg",):_redraw()
     elif not drag_preview.move(context.scene, ui, gradient):
         grade.request_handle(context.scene, ui.edit)
@@ -4117,23 +4822,23 @@ def _selection_texture(name):
 
 
 def _draw_mask(c, context, settings):
-    shown = _shown_mask() if not settings.compare else None
+    shown = _shown_mask()
     # A click sweep owns its original mask independently of hover/drag.
     if getattr(ui,"sweeps",None):
         active=[]
         for sweep in ui.sweeps:
             i=sweep.index
             age=ui.anim.sweep_phase(sweep.start)
-            elapsed=None if sweep.interrupted is None else ui.anim.now()-sweep.interrupted
+            elapsed=None if sweep.interrupted is None else ui.anim.motion_time()-sweep.interrupted
             if (age>=1 or (elapsed is not None and elapsed>=motion.SELECTION_FADE)
                     or sweep.version!=ops.mask_map_version or i>=len(settings.items)
                     or settings.items[i].name!=sweep.name):
                 continue
             active.append(sweep)
-            if not settings.compare and ui.region:
+            if ui.region:
                 _paint_mask(c,context,settings,(i,0.,0.),0.,motion.selection_pose(age,elapsed))
         ui.sweeps=tuple(active)
-    if (ui.press and ui.press[0] not in ("pick","mask","object_tool","mark","eye")) or settings.compare or not ui.region:
+    if (ui.press and ui.press[0] not in ("pick","mask","object_tool","mark","eye")) or not ui.region:
         ui.highlight=None
         return
     old=getattr(ui,"highlight",None)
@@ -4181,22 +4886,103 @@ def _paint_mask(c,context,settings,shown,fade,pose=None):
     _gpu["mask_quad"].draw(shader)
 
 
+def _tag(c,at,text,alpha):
+    """A shared, screen-clamped label for masks and control help."""
+    u=c.u
+    margin=design.HEADER_INSET*u
+    limit=min(design.WIDTH*u,c.width-2*margin)-2*design.PAD*u
+    title,_,detail=text.partition(" · ")
+    title,detail=_notice_lines(c,title,detail,limit)
+    pad=design.PAD*u if detail else margin
+    width=max(_width(title,design.TYPE_VALUE*u),_width(detail,design.TYPE_CAPTION*u))+2*pad
+    height=(design.NOTICE_HEIGHT if detail else design.BUTTON_HEIGHT)*u
+    x=at[0]+margin
+    if x+width>c.width-margin:x=at[0]-width-margin
+    x=max(margin,min(x,c.width-width-margin))
+    y=at[1]+margin
+    if y+height>c.height-margin:y=at[1]-margin-height
+    y=max(margin,min(c.height-height-margin,y-design.SETTING_INSET*u*(1-alpha)))
+    inherited=c.alpha
+    c.alpha*=alpha
+    c.shape(x,y,width,height,PANEL,design.BUTTON_RADIUS*u,edge=EDGE,edge_w=u)
+    _message_text(c,x+pad,y+height/2,title,detail,TEXT)
+    c.alpha=inherited
+
+
 def _name_tag(c, settings):
     """Which mask this is, next to the mouse."""
-    shown = _shown_mask() if not settings.compare else None
+    shown = _shown_mask()
     if (ui.press and ui.press[0]!="pick") or shown is None or shown[0] != ui.over or ui.over >= len(settings.items):
         return
-    name = settings.items[ui.over].name
-    u = c.u
-    width = _width(name,design.TYPE_SMALL*u) + 20 * u
-    height = 24 * u
-    x = min(ui.over_at[0] + 14 * u, c.width - width - 8 * u)
-    y = min(ui.over_at[1] + 14 * u, c.height - height - 8 * u)
-    c.alpha=getattr(ui,"highlight_alpha",0.)
-    y-=3*u*(1-c.alpha)
-    c.shape(x, y, width, height, PANEL, height / 2, edge=EDGE, edge_w=1)
-    c.text(x + 10 * u, y + 8 * u, name, TEXT, design.TYPE_SMALL)
-    c.alpha=1.
+    _tag(c,ui.over_at,settings.items[ui.over].name,getattr(ui,"highlight_alpha",0.))
+
+
+_TIPS={
+    "mark_all":"Mark or clear all objects for Light & Color and Paste Adjustments",
+    "copy_adj":"Copy the active object’s Light & Color and Curves & Levels",
+    "paste_adj":"Paste to marked objects, or to the active object if none are marked",
+    "open_settings":"Interface, render passes, color management and working files",
+    "settings_fold":"Collapse or expand settings",
+    "advanced":"Adjust highlights, reflections and light on this object",
+    "advanced_fold":"Collapse or expand lighting controls",
+    "light_reset":"Reset lighting on this object",
+    "visible":"Show or hide this layer · Drag across rows to change several",
+    "selectlayer":"Click to edit · Drag the grip to reorder",
+    "selection_show":"Click to toggle the mask · Hold for a temporary view",
+    "selection_pick":"Sample the surface color inside this object",
+    "selection_color":"Change the selected color while keeping light and texture",
+    "wheel_reset":"Reset this pass tint to white · Keep intensity and mute",
+    "compare":"Compare with the original · Hold H to hide panels",
+    "open_dir":"Open the last export folder",
+    "clip":"Show clipped highlights and shadows · Shift J",
+    "view":"Display transform · Calculations stay in scene linear",
+    "light_setup":"Capture lighting, glass and emission · Larger EXR files",
+    "uv_pass":"Capture UV coordinates for image fills",
+    "shadow_pass":"Capture shadows for BG Override · Requires a shadow catcher",
+    "mask_size":"Skip masks smaller than this number of visible pixels",
+    "history_count":"Older working renders are removed after the next render",
+    "storage_location":"Store render data and masks separately from exports",
+    "main_drag":"Drag to move · Hold H to hide panels",
+    "curve_field":"Click to type · Drag to adjust · Shift for fine steps",
+}
+
+
+def _control_tip(key,settings):
+    if not key:return
+    kind=key[0]
+    if kind=="graph":return "Click to add · Drag to move · Right-click a point to remove"
+    if kind in {"mask","mark","eye","object_tool"} and 0<=key[1]<len(settings.items):
+        prefix={"mask":"Edit","mark":"Mark for group adjustments","eye":"Show or hide",
+                "object_tool":"Edit top visible fill"}
+        return prefix[kind]+" · "+settings.items[key[1]].name
+    if kind=="selection_swatch":return "Source color · "+_hex(selection_colors.display(key[-1]))
+    if kind in {"slider","slider_number"} and key[-1]=="g_offset":
+        return "Add the same amount to all RGB channels, including shadows"
+    return _light_tip(key,settings) or _TIPS.get(kind)
+
+
+def _tip_tick():
+    now=time.perf_counter()
+    waiting=[]
+    for view in _views.values():
+        due=getattr(view,"tip_due",None)
+        if due is None:continue
+        if due>now:waiting.append(due-now)
+        else:
+            view.tip_due=None
+            _redraw()
+    return min(waiting) if waiting else None
+
+
+def _draw_tip(c):
+    tip=getattr(ui,"tip",None)
+    visible=bool(tip and tip[0]==ui.hover and not ui.press and not ui.entry and not ui.pick and
+                 not ui.inspecting and ui.tip_due is None)
+    if not visible and not getattr(ui,"last_tip",None):return
+    if visible:ui.last_tip=(ui.pointer,tip[1])
+    alpha=ui.anim.visibility("control_tip",visible,motion.MENU,initial=0.)
+    if alpha>0:_tag(c,*ui.last_tip,min(1.,alpha))
+    elif not visible:ui.last_tip=None
 
 
 def _pick_coords(context,x,y):
@@ -4210,6 +4996,10 @@ def _pick_coords(context,x,y):
 def _pick_pixel(context,x,y):
     px,py=_pick_coords(context,x,y)
     pixels=ui.pick["pixels"]
+    if "sample" in ui.pick:
+        mixer,mask=ui.pick["sample"]
+        if mixer.sample(mask,px,py) is not None:return px,py
+        return None
     if 0<=px<pixels.shape[1] and 0<=py<pixels.shape[0] and pixels[py,px,3]>.5/65535:
         return px,py
 
@@ -4222,6 +5012,10 @@ def _picked(context,x,y):
 
 
 def _pick_rgb(pick,px,py):
+    if "sample" in pick:
+        mixer,mask=pick["sample"]
+        source=mixer.sample(mask,px,py)
+        return selection_colors.display(source) if source is not None else None
     pixel=pick["pixels"][py,px]
     if not pick["premul"]:return tuple(map(float,pixel[:3]))
     alpha=float(pixel[3])
@@ -4278,7 +5072,14 @@ def _loupe(c,px,py,x,y,step):
         rows=np.arange(py-4,py+5)
         cols=np.arange(px-4,px+5)
         h,w=pixels.shape[:2]
-        tile=pixels[np.ix_(rows.clip(0,h-1),cols.clip(0,w-1))]
+        if "sample" in pick:
+            tile=np.zeros((9,9,4),np.float32)
+            for iy,row in enumerate(rows):
+                for ix,col in enumerate(cols):
+                    rgb=_pick_rgb(pick,int(col),int(row))
+                    if rgb is not None:tile[iy,ix]=(*rgb,1.)
+        else:
+            tile=pixels[np.ix_(rows.clip(0,h-1),cols.clip(0,w-1))]
         if pick["premul"]:
             alpha=tile[:,:,3:]
             np.divide(tile[:,:,:3],alpha,out=tile[:,:,:3],where=alpha>0.)
@@ -4318,10 +5119,11 @@ def _draw_pick(c, context):
     c.shape(x,y,width,height,PANEL,height/2)
     _loupe(c,px,py,x+8*u,y+8*u,6.5*u)
     if rgb is None:
-        c.text(x+70*u,y+29*u,"Transparent" if inside else "Outside image",MUTED,design.TYPE_VALUE)
+        empty="Pick on this object" if "sample" in ui.pick else "Transparent"
+        c.text(x+70*u,y+29*u,empty if inside else "Outside image",MUTED,design.TYPE_VALUE)
         return
     values="RGB "+" ".join(str(round(float(ch)*255)) for ch in rgb)
-    c.shape(x+70*u,y+35*u,17*u,17*u,(*rgb,1.),8.5*u)
+    _swatch_shape(c,(x+70*u,y+35*u,17*u,17*u),(*rgb,1.))
     c.text(x+93*u,y+39*u,_hex(rgb),TEXT,design.TYPE_VALUE)
     c.text(x+70*u,y+16*u,values,MUTED,design.TYPE_VALUE)
 
@@ -4354,9 +5156,7 @@ def _start_pick(scene, target, *, ready_only=False):
         if direct:
             pixels=drag_preview._viewer_pixels(scene,image)
         else:
-            picture=os.path.join(ops.out_dir(scene.crypto_color),"pick.png")
-            ops._save_render(image,scene,picture,"PNG16",packed=False)
-            pixels=ops._load_display(picture)[::-1]
+            pixels=ops._output_display(scene,image)[::-1]
     except (RuntimeError, KeyError, AttributeError):
         _say("Render first (F12)")
         return
@@ -4373,6 +5173,17 @@ def _take_pick(context, x, y):
     if rgb is None:
         return False
     target=ui.pick["target"]
+    if target[0]=="selection_pick":
+        settings=context.scene.crypto_color
+        session=ops.lighting_for(context.scene)
+        mixer,mask=ui.pick["sample"]
+        source=mixer.sample(mask,*_pick_coords(context,x,y))
+        _stop_pick()
+        if (session and session.mixer is mixer and source is not None
+                and 0<=settings.index<len(settings.items)
+                and target[1:]==(settings.layer,settings.items[settings.index].name)):
+            _select_source(settings.items[settings.index],source)
+        return True
     edit=ui.sheet[3]["target"] if target[0]=="colorwheel" and _wheel_active(ui) else target
     settings=context.scene.crypto_color
     if edit:
@@ -4399,21 +5210,22 @@ def _take_pick(context, x, y):
 
 
 def _reset(scene, owner, names):
-    props.muted = True
-    try:
+    with props.mute_updates():
         for name in names:
-            setattr(owner, name, owner.bl_rna.properties[name].default)
-    finally:
-        props.muted = False
+            prop=owner.bl_rna.properties[name]
+            setattr(owner,name,tuple(prop.default_array) if getattr(prop,"is_array",False) else prop.default)
     grade.request(scene)
     _undo_step()
 
 
+def _clear_background_cache():
+    for key in ("bg_plan", "bg_front", "bg_buffer", "bg_stamp"):
+        _gpu.pop(key, None)
+
+
 def _factory_reset(scene):
     st=scene.crypto_color
-    muted=props.muted
-    props.muted=True
-    try:
+    with props.mute_updates():
         # Only reset edits. Never change which pass, layer or mask generation
         # the editor is attached to, or discard a missing object's saved edits.
         st.layers.clear()
@@ -4430,10 +5242,9 @@ def _factory_reset(scene):
                 if prop.identifier not in sampled:item.property_unset(prop.identifier)
             item.color=item.source
         scene.property_unset("ccb_preview")
-    finally:
-        props.muted=muted
     for v in _views.values():
-        v.preset_base=v.sheet=v.wipe=v.wipe_pixels=None
+        v.preset_base=v.sheet=None
+        _clear_compare(v)
         v.fading_sheet=v.last_sheet=v.highlight=v.swap_state=None
         v.adjustments=None
         v.edit=v.image_move=v.inspector=v.closing_side=v.reveal=None
@@ -4445,14 +5256,79 @@ def _factory_reset(scene):
         v.side_scroll=0
         v.channel="RGB"
         v.unmatched=set()
-    for key in ("bg_stamp","bg_front","bg_buffer","bg_plan","wipe_texture","wipe_version"):_gpu.pop(key,None)
+    _clear_background_cache()
+    _gpu.pop("wipe_texture", None)
+    _gpu.pop("wipe_version", None)
     grade.set_curve(scene,"")
     _redraw()
 
+def _reset_section(context, section, item):
+    scene = context.scene
+    settings = scene.crypto_color
+    place = ("mask", settings.index) if section=="mask_tune" else ("picture",)
+    if section=="gradients":
+        return _act(context,("clearstack","picture"))
+    if section=="background":
+        scene.property_unset("ccb_preview")
+        if ui.edit==("bg",):ui.edit=None
+        _clear_background_cache()
+        _undo_step()
+        _redraw()
+        return
+    if section=="mask_selection":
+        if item is not None:
+            _close_selection_wheel()
+            item.selections.clear()
+            item.selection_index=0
+            _commit_selection(scene)
+        return
+    if section=="mask_levels":
+        if item is not None:
+            grade.set_curve(scene,"",refresh=False,index=settings.index)
+            _reset(scene,item,[spec[0] for spec in LEVEL_SLIDERS])
+        return
+    if section=="levels":grade.set_curve(scene,"")
+    if section=="preferences":
+        _set_scale(context,DEFAULT_SCALE)
+        for name,value in (("animation_speed","1"),("compare_magnet",True),("show_tooltips",True),("reduce_motion",False)):
+            _set_preference(context,name,value)
+        return
+    if section=="render_passes":
+        if ops.rendering() or ops.reading:return
+        # A section reset must never disable passes configured by the artist.
+        settings.light_pass=False
+        settings.property_unset("min_pixels")
+        ui.custom_mask_size=False
+        _select_mask_source(context,"CryptoObject")
+        _undo_step()
+        return
+    if section=="storage":
+        if ops.rendering() or ops.reading:return
+        settings.property_unset("out_dir")
+        settings.property_unset("previous_count")
+        ui.storage_confirm=False
+        _undo_step()
+        return
+    if section in ("effects","color_management"):
+        if section=="color_management":
+            ui.clip=False
+            ui.clip_codes=ui.clip_seen=ui.clip_timer=None
+            if not _changed(settings,CONFIG_FIELDS):return
+        for name in FX_FIELDS if section=="effects" else CONFIG_FIELDS:
+            settings.property_unset(name)
+        grade.request(scene)
+        _undo_step()
+        return
+    group=_marked(settings) if place[0]=="mask" else ()
+    if group:
+        if _batch_adjust(settings,((obj,k,obj.bl_rna.properties[k].default) for obj in group
+                                    for k,*_ in SECTION_SLIDERS[section])):_undo_step()
+    else:_reset(scene,_owner(settings,place),[spec[0] for spec in SECTION_SLIDERS[section]])
+
+
 def _reset_mask(scene, item):
     """Back to how the render came: its colour and nothing on it. The list stays."""
-    props.muted = True
-    try:
+    with props.mute_updates():
         item.color = item.source
         item.recipe = ""
         item.fill_type = "SOLID"
@@ -4468,13 +5344,15 @@ def _reset_mask(scene, item):
             state.image_move=state.edit=None
             state.stop="color_a"
             state.scroll=0
-        item.feather=2.0
+        item.selections.clear()
+        item.selection_index=0
+        item.property_unset("feather")
+        for field in (*grade.LIGHT_FIELDS,"curves","level_black","level_white","level_middle"):
+            item.property_unset(field)
         item.stack_mode="PASS"
         item.stack_opacity=100
         ui.edit = None
         item.grad1.enabled = item.grad2.enabled = False
-    finally:
-        props.muted = False
     _reset(scene, item, ("fill", "keep_light", "exposure", "highlights", "shadows", "hue", "saturation", "temperature","contrast","tint"))
 
 
@@ -4483,6 +5361,15 @@ def _select_mask(settings, index, resume=False):
     ui.image_move=None
     _close_inspector()
     chosen=settings.items[index]
+    ui.selection_mask=None
+    _close_selection_wheel()
+    if ui.advanced and ui.advanced!=(settings.layer,chosen.name):
+        # Both canvas picks and row clicks arrive here. Keep window position
+        # and visibility, but never direct a colour edit to the previous mask.
+        if _wheel_active(ui) and ui.sheet[0][1:2]==("light_color",):
+            _retire_sheet()
+        ui.advanced=(settings.layer,chosen.name)
+        ui.hover=None
     # A canvas pick changes the inspector target, not the main panel.
     if resume and chosen.layers:
         n=max(0,min(chosen.layer_index,len(chosen.layers)-1))
@@ -4529,7 +5416,8 @@ def _panel_size(context):
 def _panel_scale(context, width, height):
     # The two cards need a gap and space for Blender's navigation gizmos.
     span=WIDTH+70
-    # Header 158, largest footer 168, margins 28, scroll viewport 98.
+    # Leave a scroll viewport below the header and above the pinned actions.
+    minimum_height=design.EDITOR_HEAD+design.FOOTER_HEIGHT+design.OPTION_GAP+design.ACTION_OFFSET+28+98
     scale=_scale_percent(context)/100
     minimum=min(.85,scale)*min(.8,context.preferences.system.ui_scale)
     if ui.inspector:
@@ -4540,20 +5428,20 @@ def _panel_scale(context, width, height):
         else:
             span+=WIDTH+8
     margin=12 if ui.size_hidden else 0
-    if width<span*minimum+margin or height<452*minimum+margin:
+    if width<span*minimum+margin or height<minimum_height*minimum+margin:
         return None
-    return min(scale*min(context.preferences.system.ui_scale,max(1.,height/812)),width/span,height/452)
+    return min(scale*min(context.preferences.system.ui_scale,max(1.,height/812)),width/span,height/minimum_height)
 
 
 def _panel_ready(context):
     # Events can arrive after a resize but before the first new draw.
     frame=ui.presented
-    return (frame is not None and ui.anim.frame_time is None and not ui.size_hidden
+    return (frame is not None and ui.anim.frame_time is None and not ui.size_hidden and not getattr(ui,"inspecting",False)
             and frame.generation==ui.anim.generation and frame.drawn_size==_panel_size(context))
 
 
-_PRESENTED_FIELDS=("hits","notice_boxes","overlay_scale","box","side_box","sheet_box","sheet_hits",
-                   "side_hits","handle_hits","uv_hit","tab_limits","closing_sheet_box",
+_PRESENTED_FIELDS=("hits","notice_boxes","overlay_scale","box","side_box","advanced_box","sheet_box","sheet_hits",
+                   "side_hits","advanced_hits","settings_box","settings_hits","settings_scroll_max","advanced_width","handle_hits","uv_hit","tab_limits","closing_sheet_box",
                    "tab_visual","line","drawn_size","size_hidden","wipe_zone","button_keys",
                    "scroll_max","side_scroll_max","sheet_scroll_max","sheet_row_height")
 PresentedFrame=namedtuple("PresentedFrame",("generation","at",*_PRESENTED_FIELDS))
@@ -4565,6 +5453,9 @@ def draw(context):
     _here(context)
     view=ui
     previous=view.presented
+    prefs=_preferences(context)
+    view.anim.reduced=prefs.reduce_motion
+    view.anim.set_speed(prefs.animation_speed)
     view.anim.begin()
     presented=False
     try:
@@ -4594,15 +5485,21 @@ def draw(context):
         view.anim.finish(presented)
 
 
+def _retire_hits(span):
+    if not span:return
+    start,end=span
+    ui.hits=ui.hits[:start]+ui.hits[end:]
+    # Removing a lower window shifts every hit span above it.
+    for name in ("side_hits","advanced_hits","settings_hits","sheet_hits"):
+        later=getattr(ui,name,None)
+        if later and later[0]>=end:
+            a,b=later
+            setattr(ui,name,(a-(end-start),b-(end-start)))
+
+
 def _retire_editor_hits():
-    # Remove in reverse paint order so the earlier indices remain valid.
-    for span in (ui.side_hits,ui.handle_hits):
-        if span:
-            start,end=span
-            ui.hits=ui.hits[:start]+ui.hits[end:]
-            if ui.sheet_hits:
-                a,b=ui.sheet_hits
-                ui.sheet_hits=(a-(end-start),b-(end-start))
+    _retire_hits(ui.side_hits)
+    _retire_hits(ui.handle_hits)
     ui.side_hits=ui.handle_hits=ui.line=ui.uv_hit=None
 
 
@@ -4636,8 +5533,17 @@ def _dismiss_empty_tool(context,x,y):
 
 def _set_section_open(section,opened):
     ui.open[section]=opened
+    if section=="storage":
+        ui.storage_confirm=False
+        if opened:ui.storage_stamp=None
+    if section=="mask_selection" and not opened:
+        ui.selection_mask=None
+        _close_selection_wheel()
     _ease((ui.region,"reveal",section),float(opened))
-    ui.reveal=section if opened else None
+    if section in {"preferences","render_passes","color_management","storage"}:
+        ui.settings_reveal=section if opened else None
+    else:
+        ui.reveal=section if opened else None
 
 
 def _inspect(settings,path):
@@ -4651,7 +5557,7 @@ def _inspect(settings,path):
     ui.upload_error=None
     if not ui.inspector:
         ui.side_folded=False
-        ui.anim.visibility("inspector",True,motion.INSPECTOR,restart=not getattr(ui,"closing_side",None))
+        _show_inspector("inspector",getattr(ui,"closing_side",None))
     ui.closing_side=None
     ui.inspector=path
     if path[0]=="mask":
@@ -4792,24 +5698,52 @@ def _coast_offset(distance,velocity,duration,t):
 
 
 def _place_window(key,x,y,w,h,u):
-    left=x+w-WIDTH*u
+    # Folding trims the left edge. Store the expanded origin relative to
+    # the fixed right edge, including Edit Lighting's font-dependent width.
+    full_width=WIDTH*u
+    if key==("advanced_drag",):
+        full_width=getattr(ui,"advanced_width",None) or w
+    left=x+w-full_width
     if key==("main_drag",):ui.main_position=(left,y+h)
     elif key==("side_drag",):ui.side_position=(left,y+h)
+    elif key==("advanced_drag",):ui.advanced_position=(left,y+h)
+    elif key==("settings_drag",):ui.settings_position=(left,y+h)
     elif _wheel_active(ui):ui.sheet[3]["position"]=(left,y+h-design.PICKER_HEIGHT*u)
+
+
+def _window_position(key):
+    if key==("main_drag",):return getattr(ui,"main_position",None)
+    if key==("side_drag",):return getattr(ui,"side_position",None)
+    if key==("advanced_drag",):return getattr(ui,"advanced_position",None)
+    if key==("settings_drag",):return ui.settings_position
+    if _wheel_active(ui):return ui.sheet[3].get("position")
+
+
+def _visible_windows(exclude=None):
+    """Snapshot neighbours once. Only the newly opened tool uses this list."""
+    return tuple(box for key,box in (("main",ui.box), ("inspector",ui.side_box),
+                                     ("advanced",ui.advanced_box),("settings",ui.settings_box)) if box and key != exclude)
+
+
+def _inspector_at(x,y):
+    boxes={"advanced":ui.advanced_box,"inspector":ui.side_box,"settings":ui.settings_box}
+    return next((boxes[key] for key in reversed(ui.tool_order) if _inside(boxes[key],x,y)),None)
 
 
 def _window_release(area,key):
     wheel=key==("wheel_drag",)
     state=ui.sheet[3] if wheel else None
-    box=ui.sheet_box if wheel else ui.box if key==("main_drag",) else ui.side_box
+    box=(ui.sheet_box if wheel else ui.box if key==("main_drag",)
+         else ui.advanced_box if key==("advanced_drag",)
+         else ui.settings_box if key==("settings_drag",) else ui.side_box)
     if not box:return
     if len(ui.window_samples)<2:
         if wheel and "position" in state:ui.color_position=state["position"]
         return
     _,_,w,h,u=ui.press_data
     x,y=ui.window_samples[-1][1:]
-    now=ui.anim.now()
-    vx,vy=_throw_velocity(ui.window_samples,now,u)
+    vx,vy=_throw_velocity(ui.window_samples,ui.anim.now(),u)
+    now=ui.anim.motion_time()
     rx,ry,duration=_throw_path(vx,vy)
     tx,ty=_window_bounds(area,u,x+rx,y+ry,w,h)
     _place_window(key,tx,ty,w,h,u)
@@ -4821,17 +5755,39 @@ def _window_release(area,key):
     ui.window_flights[key]=(dx,dy,now,duration,x-tx,y-ty,vx,vy)
 
 
+def _free_window(c,x,y,w,h,slots):
+    """Pack against destinations, never against last frame's moving edges."""
+    gap=8*c.u
+    def overlap(a,b):
+        return sum(max(0.,min(a+w+gap,l+width+gap)-max(a,l))*
+                   max(0.,min(b+h+gap,t+height+gap)-max(b,t))
+                   for l,t,width,height in slots)
+    if overlap(x,y)<.001:return x,y
+    xs,ys=[x],[y]
+    for l,t,width,height in slots:
+        xs.extend((l-w-gap,l+width+gap))
+        ys.extend((t-h-gap,t+height+gap))
+    # Prefer the nearest open space. At minimum panel size even a second
+    # row may not fit, so keep the controls onscreen and minimize overlap.
+    def cost(point):
+        a,b=point
+        return round(overlap(a,b),3),(a-x)**2+(b-y)**2
+    return min((_window_bounds(c,c.u,a,b,w,h) for b in ys for a in xs),key=cost)
+
+
 def _window_pose(c,key,x,y,w,h):
     # Capture the resting origin so re-grabbing a moving tool never adds
     # the spring offset to the next drag. Content and hits move together.
     u=c.u
     x,y=_window_bounds(c,u,x,y,w,h)
-    target=(x,y,w,h,u)
     gesture=getattr(ui,"gesture",None)
     flights=getattr(ui,"window_flights",None)
     flight=flights and flights.get(key)
+    held=gesture and gesture.key==key and gesture.held
+    if held and len(ui.window_samples)==1:x,y=ui.window_samples[0][1:]
+    target=(x,y,w,h,u)
     if flight:
-        now=ui.anim.now()
+        now=ui.anim.motion_time()
         dx,dy,start,duration,ox,oy,vx,vy=flight
         t=max(0.,(now-start)/duration) if duration else 1.
         dx.sample(now)
@@ -4843,9 +5799,9 @@ def _window_pose(c,key,x,y,w,h):
             del ui.window_flights[key]
         else:
             x,y=_window_bounds(c,u,x+dx.x+remaining_x,y+dy.x+remaining_y,w,h)
-            ui.anim.request(now+motion.WAKE_INTERVAL,sampled=True)
+            ui.anim.request(ui.anim.now()+motion.WAKE_INTERVAL,sampled=True)
         target=(x,y,w,h,u)
-    elif gesture and gesture.key==key and gesture.held:
+    elif held:
         dx,dy=_window_trail(ui.window_samples,ui.anim.now(),u)
         x,y=_window_bounds(c,u,x-dx,y-dy,w,h)
     return (x,y,w,h),x,target
@@ -4855,7 +5811,7 @@ def _surface(c,x,y,w,h,radius):
     c.shape(x,y,w,h,PANEL,radius,edge=EDGE,edge_w=1)
 
 
-def _tool_fold(name,folded,title,actions,u,opening=1.):
+def _tool_fold(name,folded,title,actions,u,opening=1.,width=None):
     phase=ui.anim.track(name,float(folded),motion.INSPECTOR_OPEN)
     if opening!=1.:phase=1.-opening*(1.-phase)
     if phase==0.:return 0.,0.,0.
@@ -4863,7 +5819,7 @@ def _tool_fold(name,folded,title,actions,u,opening=1.):
     if title is None:return height,0.,0.  # Fixed-width tab strip.
     # Follow the notice arc in both directions at native font size.
     reserve=design.TITLE_INSET+20+design.ACTION_OFFSET+(actions-1)*design.TOOL_ACTION_STEP
-    travel=max(0.,(WIDTH-reserve)*u-_width(title,design.TYPE_TITLE*u))
+    travel=max(0.,(WIDTH*u if width is None else width)-reserve*u-_width(title,design.TYPE_TITLE*u))
     cap=design.HEADER_HEIGHT*u
     if phase<.5:
         # Preserve the spring's return through the full-size endpoint.
@@ -4934,35 +5890,404 @@ def _tool_shell(c,box,x,target,title,drag,close,fold):
     c.hit(("background",),*box)
     head=design.TOOL_HEADER_HEIGHT*u
     c.hit(drag,x,y+h-head,w,head,target)
+    lighting=drag==("advanced_drag",)
     wheel=drag==("wheel_drag",)
-    _tool_header(c,x,y+h,w,title,close,actions=3 if wheel else 2)
-    left=x+w-(design.ACTION_OFFSET+design.TOOL_ACTION_STEP)*u
-    _circle_action(c,("wheel_fold" if wheel else "side_fold",),left,y+h-design.ACTION_OFFSET*u,
-                   "subtract",20,fold)
+    _tool_header(c,x,y+h,w,title,close,actions=4 if lighting else 3 if wheel else 2)
+    step=design.TOOL_ACTION_STEP*u
+    left=x+w-design.ACTION_OFFSET*u-step
+    action_y=y+h-design.ACTION_OFFSET*u
+    fold_key=drag[0].removesuffix("_drag")+"_fold"
+    _circle_action(c,(fold_key,),left,action_y,"subtract",20,fold)
+    if lighting:
+        target,available,on,changed=c.light_actions
+        _circle_action(c,("light_toggle",*target),left-step,action_y,"eye",24,
+                       enabled=available,active=not on,alternate="eye_closed")
+        reset=("light_reset",*target)
+        _circle_action(c,reset,left-2*step,action_y,"update",24,
+                       enabled=available and _reset_visible(reset,changed))
     if wheel:
-        if title=="Add Color":
+        pick_x=left-step
+        reset=_wheel_active(ui) and ui.sheet[0][1:2]==("light_color",)
+        if title=="Add Color" or reset:
             # Use available header space, not a fold threshold. An opening
             # spring crosses that threshold repeatedly during its rebound.
-            bx=left-124*u
+            label="Reset" if reset else "Add"
+            width=_width(label,design.TYPE_CAPTION*u)+2*design.PAD*u
+            bx=pick_x-(step-design.ACTION_HEIGHT*u)-width
             gap=bx-x-design.TITLE_INSET*u-_width(title,design.TYPE_TITLE*u)
-            alpha=motion.smooth_unit(gap/(16*u))
+            alpha=motion.smooth_unit(gap/(design.HEADER_INSET*u))
             if alpha>0.:
-                add=("wheel_add",)
+                action=("wheel_reset",) if reset else ("wheel_add",)
                 inherited=c.alpha
                 c.alpha*=alpha
-                _action_atom(c,add,bx,y+h-52*u,64*u,"Add",
-                             _hover(c,add,TEXT,TEXT_DOWN),ON_WHITE,compact=True,hit=alpha>.8)
+                fill=_hover(c,action,PILL) if reset else _hover(c,action,TEXT,TEXT_DOWN)
+                _action_atom(c,action,bx,action_y,width,label,fill,TEXT if reset else ON_WHITE,hit=alpha>.8)
                 c.alpha=inherited
-        _pipette(c,left+(design.ACTION_RADIUS+10-design.TOOL_ACTION_STEP)*u,
-                 y+h-(design.ACTION_OFFSET-design.ACTION_RADIUS+12)*u,("wheel_pick",),header=True)
+        _circle_action(c,("wheel_pick",),pick_x,action_y,"dropper",design.ICON_ACTION,
+                       active=ui.pick is not None)
 
 
 def _tool_header(c,x,top,w,title,close,*,actions=1):
     u=c.u
-    label_width=w-(90+(actions-1)*design.TOOL_ACTION_STEP)*u
+    label_width=w-(design.TITLE_INSET+design.ACTION_OFFSET+8+(actions-1)*design.TOOL_ACTION_STEP)*u
     c.text(x+design.TITLE_INSET*u,top-41*u,c.fit(title,max(0,label_width),design.TYPE_TITLE),TEXT,design.TYPE_TITLE)
     left=x+w-design.ACTION_OFFSET*u
     _circle_action(c,close,left,top-design.ACTION_OFFSET*u,"close",24)
+
+
+_LIGHT_LABELS = (("glossy_direct","Highlights"),("glossy_indirect","Reflections"),
+                 ("diffuse_direct","Direct Light"),("diffuse_indirect","Bounce"),
+                 ("transmission_direct","Glass Direct"),("transmission_indirect","Glass Indirect"),
+                 ("emission","Emission"))
+
+
+def _show_inspector(channel,closing):
+    # Reopening an exiting window must preserve both position and velocity.
+    ui.tool_order=tuple(key for key in ui.tool_order if key!=channel)+(channel,)
+    if not closing:
+        if not hasattr(ui,"opening_slots"):ui.opening_slots={}
+        ui.opening_slots[channel]=dict(neighbours=_visible_windows(channel))
+        ui.anim.reset_track((channel,"height"))
+    ui.anim.visibility(channel,True,motion.INSPECTOR,restart=not closing)
+
+
+def _inspector_progress(channel,visible):
+    progress=ui.anim.visibility(channel,visible,motion.INSPECTOR,initial=float(visible))
+    if not visible and not ui.anim.moving(channel):
+        ui.anim.discard((ui.region,"tool_fade",channel))
+        ui.anim.reset_track((channel,"height"))
+        getattr(ui,"opening_slots",{}).pop(channel,None)
+        return None
+    return progress
+
+
+def _inspector_window(c,channel,title,origin,w,full_h,progress,closing,*,folded=False,revealing=False):
+    """Shared floating header, reveal, body clipping and retiring hit lifetime."""
+    advanced=channel=="advanced"
+    prefix="side" if channel=="inspector" else channel
+    drag,close=(prefix+"_drag",),("close_"+channel,)
+    u=c.u
+    fold,trim,bend=_tool_fold(prefix+"_fold",folded,title,
+                              4 if advanced else 2,u,progress,w)
+    x0,t0=origin
+    placement=getattr(ui,"opening_slots",{}).get(channel)
+    if placement and placement["neighbours"] and _window_position(drag) is None:
+        # Pack only on first open. Growing the body must not choose a different
+        # column or change the user's saved position.
+        if "offset" not in placement:
+            left,bottom=_free_window(c,x0,t0-full_h,w,full_h,placement["neighbours"])
+            placement["offset"]=((left-x0)/u,(bottom+full_h-t0)/u)
+        dx,dy=placement["offset"]
+        x0+=dx*u
+        t0+=dy*u
+    # The same spring as tab changes, independent for each inspector. Animate
+    # the clip and the hit viewport together, keeping the controls at native size.
+    if revealing:
+        # A disclosure already supplies the animated height, including reversals.
+        ui.anim.reset_track((channel,"height"))
+        extent=full_h/u
+    else:
+        extent=ui.anim.track((channel,"height"),full_h/u,motion.INSPECTOR_OPEN)
+    full_h=max(design.HEADER_HEIGHT*u,min(extent*u,c.height-16*u))
+    t0,h=_fold_geometry(c,t0,full_h,fold)
+    box,x,rest=_window_pose(c,drag,x0+trim,t0-h-bend,w-trim,h)
+    bottom=box[1]
+    head=design.TOOL_HEADER_HEIGHT*u
+    c.px,c.pw=x-trim,w
+    c.x0,c.x1=c.px+design.TITLE_INSET*u,c.px+w-design.TITLE_INSET*u
+    before=len(ui.hits)
+    c.alpha*=_tool_alpha(channel,progress,closing)
+    visible=_tool_window(c,box,x,rest,title,drag,close,fold,progress)
+    body_start=len(ui.hits)
+    try:
+        if fold>=.65 or not visible:return
+        c.alpha*=_body_visibility(fold)
+        c.y=bottom+h-head
+        c.clip=(bottom,c.y)
+        gpu.state.scissor_test_set(True)
+        try:
+            gpu.state.scissor_set(int(x),int(bottom),int(box[2]),max(1,int(h-head)))
+            yield None
+        finally:
+            gpu.state.scissor_test_set(False)
+            c.clip=None
+        if folded:del ui.hits[body_start:]
+    finally:
+        if closing or not visible:
+            del ui.hits[before:]
+            visible=None
+        span=(before,len(ui.hits)) if len(ui.hits)>before else None
+        if advanced:
+            ui.advanced_width=w
+        setattr(ui,prefix+"_box",visible)
+        setattr(ui,prefix+"_hits",span)
+
+
+def _light_tip(key,settings=None):
+    if not key:return None
+    if key[0]=="light_toggle":
+        item=_owner(settings,("light",*key[1:3])) if settings is not None else None
+        return "Hide lighting edits" if getattr(item,"light_enabled",True) else "Show lighting edits"
+    if key[0]=="light_list":
+        if ui.all_passes==key[1:]:return "Show main passes and your adjustments"
+        return "Show all passes · Includes faint light and shared edges"
+    if key[0] in {"slider","slider_number"} and key[1:2]==("light",):
+        k=key[-1].removeprefix("light_")
+    elif key[0] in {"light_solo","light_color"}:
+        k=key[-1]
+    else:return None
+    if k not in grade.LIGHT_PASSES:return None
+    source=" × ".join(filter(None,grade.LIGHT_PASSES[k]))
+    if key[0]=="light_solo":
+        item=_owner(settings,("light",*key[1:3])) if settings is not None else None
+        action="unmute" if getattr(item,"light_muted_"+k,False) else "mute"
+        return f"Click to {action} · Hold to solo and drag across passes"
+    if key[0]=="light_color":return f"{source} · White keeps the original color"
+    return f"{source} · 0% off · 100% original · 200% double"
+
+
+class _PassGesture:
+    """Capture one visible stack. Only a short release on its anchor edits the grade."""
+    def __init__(self,view,scene,key):
+        self.anchor=key
+        self.scene=scene.session_uid
+        item=_owner(scene.crypto_color,("light",*key[1:3]))
+        self.owner=item.as_pointer() if item is not None else None
+        self.due=time.perf_counter()+motion.HOLD_DELAY
+        self.solo=False
+        # Capture centers once. Like the layer checkboxes, follow Y even when
+        # the mouse drifts horizontally, and skip passes absent on this object.
+        self.rows=tuple((y+h/2,k) for k,_,y,_,h,data in view.hits
+                        if k[:-1]==key[:-1] and data==view.press_data)
+
+    def move(self,view,y):
+        if not self.rows:return
+        _,key=min(self.rows,key=lambda row:abs(row[0]-y))
+        if key!=self.anchor:self.solo=True
+        if key!=view.press:
+            view.press=view.hover=key
+
+    def valid(self,view,scene):
+        if (scene.session_uid!=self.scene or self.anchor[1:3]!=view.advanced
+                or view.size_hidden or ops.rendering() or ops.reading
+                or view.press_version!=ops.mask_map_version):return False
+        session=ops.lighting_for(scene)
+        if session is None or view.press_data!=(ops.mask_map_version,id(session)):return False
+        item=_owner(scene.crypto_color,("light",*view.advanced))
+        return item is not None and item.as_pointer()==self.owner
+
+    def release(self,context,key,cancel):
+        scene=context.scene
+        if (cancel or self.solo or key!=self.anchor or time.perf_counter()>=self.due
+                or not scene.is_editable or not self.valid(ui,scene) or _find(*ui.mouse)[0]!=key):
+            return
+        item=_owner(scene.crypto_color,("light",*ui.advanced))
+        prop="light_muted_"+key[-1]
+        setattr(item,prop,not getattr(item,prop))
+        _kick_bubble(key)
+        _undo_step()
+
+
+def _pass_hold_tick():
+    # Wake a stationary press without redrawing continuously during the delay.
+    now=time.perf_counter()
+    waiting=[]
+    for view in _views.values():
+        gesture=view.pass_gesture
+        if not gesture or gesture.solo or view.press!=gesture.anchor:continue
+        if gesture.due>now:
+            waiting.append(gesture.due-now)
+        else:
+            gesture.solo=True
+            _redraw()
+    return min(waiting) if waiting else None
+
+
+def _solo_pass(settings,session):
+    key=ui.press
+    if (not key or key[0]!="light_solo" or key[1:3]!=ui.advanced or session is None
+            or ui.press_data!=(ops.mask_map_version,id(session)) or ops.reading
+            or key[1]!=session.layer or key[2] not in session.names):
+        return None
+    index=session.names.index(key[2])
+    k=key[3]
+    if k not in session.profiles[index].available:return None
+    item=_owner(settings,("light",*ui.advanced))
+    if item is None:return None
+    gain=(1.,)*3
+    if item.enabled and item.light_enabled:
+        scale=getattr(item,"light_"+k)/100.
+        gain=tuple(scale*grade._linear(v) for v in getattr(item,"light_color_"+k))
+    return index,k,gain
+
+
+def _draw_light_solo(c,context,settings):
+    # The press owns this diagnostic. Never write into a grade, Viewer or
+    # replay texture, even when Compare or another overlay was already on.
+    ui.solo_status=None
+    gesture=ui.pass_gesture
+    if (not gesture or not gesture.solo or not ui.press or ui.press[0]!="light_solo"
+            or not gesture.valid(ui,context.scene)):return False
+    session=ops.lighting_for(context.scene)
+    held=_solo_pass(settings,session)
+    if not held:return False
+    if context.space_data.image!=ops.viewer_image():
+        ui.solo_status="Open Viewer for Solo"
+        return False
+    index,k,gain=held
+    from . import light_preview
+    try:
+        light_preview.draw_solo(_gpu,session,ops.mask_map_version,index,k,gain,
+                                context.scene,_frame_on_screen(context),(c.width,c.height))
+    except (RuntimeError,ValueError,BufferError,MemoryError,ImportError) as exc:
+        ui.solo_status="Solo unavailable"
+        if getattr(ui,"solo_error",None)!=str(exc):
+            print("CryptoFiner Solo unavailable:",exc)
+            ui.solo_error=str(exc)
+        return False
+    ui.solo_status=dict(_LIGHT_LABELS)[k]+"  ·  Solo"
+    if not any(gain):ui.solo_status+="  ·  0%"
+    ui.uv_hit=ui.image_move=None
+    return True
+
+
+def _draw_advanced(c,settings,px,top):
+    # Follow explicit mask selections. Tabs, empty clicks and the fill editor
+    # do not change this window's target or close it.
+    target=ui.advanced or ui.closing_advanced
+    if not target:return
+    progress=_inspector_progress("advanced",bool(ui.advanced))
+    if progress is None:
+        ui.closing_advanced=None
+        return
+    path=("light",*target)
+    item=_owner(settings,path)
+    session=_frame_lighting(c,settings.id_data)
+    rows=[]
+    more=False
+    message=_light_notice(settings,session)
+    if not message and (item is None or item.name not in session.names):
+        message=("Object Unavailable","Select an object in this mask set")
+    if not message:
+        profile=session.profiles[session.names.index(item.name)]
+        keys=profile.visible(item,ui.all_passes==target)
+        more=profile.main!=profile.available
+        rows=[(k,label) for k,label in _LIGHT_LABELS if k in keys]
+        if not rows:
+            message=(("No Main Passes","Show all passes to see faint or shared light") if more
+                     else ("No Light Contribution","Select another object to edit its lighting"))
+    u=c.u
+    # Grow only if the active Blender font makes the longest pass label wider.
+    widest=max(_width(label,design.TYPE_BODY*u) for _,label in _LIGHT_LABELS)
+    w=design.LIGHT_WIDTH*u+max(0.,widest-99*u)
+    available=bool(rows)
+    c.light_actions=(target,available,not available or item.light_enabled,
+                     available and _changed(item,grade.LIGHT_FIELDS[1:]))
+    body=len(rows)*design.SLIDER_STEP-design.OPTION_GAP if rows else design.ACTION_HEIGHT
+    h=(design.HEADER_HEIGHT+design.LIGHT_SCOPE+body+design.HEADER_INSET)*u
+    origin=ui.advanced_position or (px-w-8*u,top)
+    for _ in _inspector_window(c,"advanced","Edit Lighting",origin,w,h,progress,ui.closing_advanced,
+                               folded=ui.advanced_folded):
+        _gap(c,design.HEADER_HEIGHT-design.TOOL_HEADER_HEIGHT+design.LIGHT_SCOPE)
+        _advanced_body(c,target,path,item,rows,message,session,more)
+
+
+def _advanced_body(c,target,path,item,rows,message,session,more):
+    u=c.u
+    status="Hidden" if item and not item.enabled else ""
+    if rows and getattr(ui,"solo_status",None):status=ui.solo_status
+    name_width=c.x1-c.x0
+    baseline=c.y+21*u
+    if more and not getattr(ui,"solo_status",None):
+        key=("light_list",*target)
+        label="Return To Main Passes" if ui.all_passes==target else "Show All Passes"
+        space=_width(label,design.TYPE_BODY*u)+design.HEADER_INSET*u
+        _text_button(c,key,c.x1,baseline,label,right=True)
+        c.hit(key,c.x1-space,c.y+8*u,space,design.SLIDER_STEP*u)
+        name_width-=space
+    if status:
+        right=c.x0+name_width
+        state=c.fit(status,name_width-72*u,design.TYPE_VALUE)
+        name_width-=_width(state,design.TYPE_VALUE*u)+12*u
+        c.text(right,baseline,state,MUTED,design.TYPE_VALUE,right=True)
+    c.text(c.x0,baseline-u,c.fit(target[1],name_width,design.TYPE_TITLE),TEXT,design.TYPE_TITLE)
+    if message:
+        _inline(c,*message)
+        return
+    _gap(c,-design.OPTION_GAP)
+    left,right=c.x0,c.x1
+    enabled=item.light_enabled
+    first=len(ui.hits)
+    soloing=bool(ui.pass_gesture and ui.pass_gesture.solo and ui.press and ui.press[0]=="light_solo")
+    for k,label in rows:
+        solo=("light_solo",*target,k)
+        audible=ui.press==solo if soloing else not getattr(item,"light_muted_"+k)
+        t=_ease((ui.region,"checked",solo),float(audible))
+        inherited=c.alpha
+        c.alpha*=(.5+.5*min(1.,max(0.,t))) if enabled else .4
+        c.x0,c.x1=left+26*u,right-28*u
+        _slider(c,path,("light_"+k,label,0.,400.,"%.1f%%"))
+        c.x0,c.x1=left,right
+        swatch=("light_color",*target,k)
+        rgb=tuple(getattr(item,"light_color_"+k))
+        cy=c.y+design.SLIDER_HEIGHT*u/2
+        _color_chip(c,swatch,rgb,left,cy-9*u,18*u,selected=_field_open(swatch))
+        c.hit(swatch,left-4*u,c.y,26*u,design.SLIDER_HEIGHT*u)
+        c.alpha=inherited if enabled else inherited*.4
+        ink=_hover(c,solo,MUTED,TEXT)
+        _indicator_pair(c,solo,right-10*u,cy,design.ICON_ACTION,
+                        "radio_empty","radio_filled",t,ink,active_ink=ACCENT_HOT if soloing else ink)
+        c.hit(solo,right-24*u,c.y,28*u,design.SLIDER_HEIGHT*u,(ops.mask_map_version,id(session)))
+        c.alpha=inherited
+    if not enabled:
+        del ui.hits[first:]
+
+
+def _open_settings():
+    if not ui.settings_open:
+        _show_inspector("settings",ui.closing_settings)
+        ui.storage_stamp=None
+        ui.settings_open=True
+        ui.closing_settings=False
+    else:
+        ui.tool_order=tuple(key for key in ui.tool_order if key!="settings")+("settings",)
+    ui.settings_folded=False
+
+
+def _draw_settings(c,settings,context,px,top):
+    progress=_inspector_progress("settings",ui.settings_open)
+    if progress is None:
+        ui.closing_settings=False
+        return
+    u=c.u
+    w=WIDTH*u
+    origin=ui.settings_position or (px-w-design.GROUP_INSET*u,top)
+    c.sections={}
+    c.in_motion=False
+    c.px,c.pw=origin[0],w
+    c.x0,c.x1=c.px+design.TITLE_INSET*u,c.px+w-design.TITLE_INSET*u
+    c.y=0.
+    c.dry=True
+    _editor_settings(c,settings,context)
+    c.finish_measure()
+    # Storage's expanded body supplies its own bottom inset.
+    full=-c.y+design.OPTION_GAP*u*(1.-c.ranges["storage"][0])
+    head=design.TOOL_HEADER_HEIGHT*u
+    height=min(full+head,c.height-design.HEADER_INSET*u)
+    ui.settings_room=max(1.,height-head)
+    ui.settings_scroll_max=max(0.,full-ui.settings_room)
+    offset=ui.settings_scroll
+    focus=ui.settings_reveal
+    if focus in c.sections:
+        start=c.sections[focus]
+        end=next((z for z in c.sections.values() if z>start),full)
+        offset=min(start,max(offset,end-ui.settings_room))
+        if not c.in_motion and c.ranges[focus][0]>=1:ui.settings_reveal=None
+    ui.settings_scroll=min(max(0.,offset),ui.settings_scroll_max)
+    for _ in _inspector_window(c,"settings","Settings",origin,w,height,progress,ui.closing_settings,
+                               folded=ui.settings_folded,revealing=c.in_motion):
+        c.y+=_scroll_offset("settings",ui.settings_scroll,ui.settings_scroll_max,None)
+        _editor_settings(c,settings,context)
 
 
 def _draw_inspector(c,settings,px,top):
@@ -4974,10 +6299,8 @@ def _draw_inspector(c,settings,px,top):
         not global_layer and path[1]!=settings.index)):
         _close_inspector()
         closing=ui.closing_side
-    target=float(bool(ui.inspector))
-    progress=ui.anim.visibility("inspector",bool(target),motion.INSPECTOR,initial=target)
-    if not target and not ui.anim.moving("inspector"):
-        ui.anim.discard((ui.region,"tool_fade","inspector"))
+    progress=_inspector_progress("inspector",bool(ui.inspector))
+    if progress is None:
         ui.closing_side=None
         return
     g=_owner(settings,path)
@@ -4989,58 +6312,30 @@ def _draw_inspector(c,settings,px,top):
     w=WIDTH*u
     # The measurement pass uses local widths only.
     layout_x=max(8*u,px-8*u-w)
-    before=len(ui.hits)
     if closing:ui.side_scroll=closing[1]
     c.px,c.pw=layout_x,w
-    c.x0,c.x1=layout_x+24*u,layout_x+w-24*u
+    c.x0,c.x1=layout_x+design.TITLE_INSET*u,layout_x+w-design.TITLE_INSET*u
     c.y=0
     c.dry=True
     _gradient(c,settings,path[:-1],path[-1],0)
     c.finish_measure()
-    # Body starts 7 px below the header. Match the 16 px lateral inset at the foot.
-    full=-c.y+(7+design.HEADER_INSET)*u
+    # Keep one bottom gutter, including when the last row is a warning.
+    full=-c.y+(design.GROUP_INSET+design.HEADER_INSET)*u
     head=design.TOOL_HEADER_HEIGHT*u
     full_h=min(full+head,top-12*u)
-    folded=getattr(ui,"side_folded",False)
-    title=_layer_name(g)
-    fold,trim,bend=_tool_fold("side_fold",folded,title,2,u,progress)
-    origin=getattr(ui,"side_position",None)
-    x0,t0=origin if origin is not None else (layout_x,top)
-    t0,h=_fold_geometry(c,t0,full_h,fold)
-    ui.side_box,layout_x,rest=_window_pose(c,("side_drag",),x0+trim,t0-h-bend,w-trim,h)
-    x,bottom,visible_w,_=ui.side_box
-    top=bottom+h
-    c.px=layout_x-trim
-    c.x0,c.x1=c.px+24*u,c.px+w-24*u
-    room=max(1,full_h-head)
-    ui.side_room=room
-    ui.side_scroll_max=max(0,full-room)
+    origin=getattr(ui,"side_position",None) or (layout_x,top)
+    ui.side_room=max(1,full_h-head)
+    ui.side_scroll_max=max(0,full-ui.side_room)
     ui.side_scroll=min(max(ui.side_scroll,0),ui.side_scroll_max)
-    c.alpha*=_tool_alpha("inspector",progress,closing)
-    ui.side_box=_tool_window(c,ui.side_box,layout_x,rest,title,("side_drag",),("close_inspector",),fold,progress)
-    body_start=len(ui.hits)
-    c.y=top-head-7*u+_scroll_offset("side",ui.side_scroll,ui.side_scroll_max,path)
-    c.clip=(bottom,top-head)
-    gpu.state.scissor_test_set(True)
-    try:
-        if fold>=.65:return
-        c.alpha*=_body_visibility(fold)
-        gpu.state.scissor_set(int(x),int(bottom),int(visible_w),max(1,int(h-head)))
+    for _ in _inspector_window(c,"inspector",_layer_name(g),origin,w,full_h,progress,closing,
+                               folded=getattr(ui,"side_folded",False)):
+        c.y+=_scroll_offset("side",ui.side_scroll,ui.side_scroll_max,path)-design.GROUP_INSET*u
         _gradient(c,settings,path[:-1],path[-1],0)
-        if folded:del ui.hits[body_start:]
-    finally:
-        gpu.state.scissor_test_set(False)
-        c.clip=None
-        if closing or not ui.side_box:
-            del ui.hits[before:]
-            ui.side_box=None
-        elif len(ui.hits)>before:
-            ui.side_hits=(before,len(ui.hits))
-        if closing:
-            ui.side_scroll=0
+    if closing:ui.side_scroll=0
 
 
 def _menu(key,title,items,selected=None,*,opening=None,anchor=None):
+    ui.image_cursor=None
     if anchor is None:
         choices=[h[1:5] for h in ui.hits if h[0]==key]
         anchor=next((b for b in choices if _inside(b,*ui.pointer)),choices[-1] if choices else ui.box)
@@ -5065,23 +6360,43 @@ def _menu(key,title,items,selected=None,*,opening=None,anchor=None):
     if _blend_key(key):ui.sheet_scroll=-1
 
 
-def _wheel_open(settings,key,target,adding=False):
-    path,prop=target
-    owner=_owner(settings,path)
-    if owner is None:return
-    rgb=tuple(getattr(owner,prop))
-    ui.target=target
-    alpha_prop={"color_a":"alpha_a","color_b":"alpha_b","color":"alpha"}.get(prop)
-    if prop=="color_a" and getattr(owner,"paint",None)=="SOLID":
-        alpha_prop="opacity" if hasattr(owner,"opacity") else None
-    alpha=getattr(owner,alpha_prop) if alpha_prop else None
+def _wheel_open(settings,key,target,adding=False,*,refresh=False):
+    current=ui.sheet[3] if _wheel_active(ui) else None
+    if current is not None and not refresh:
+        if adding and ui.sheet[0]==("colorwheel",)+key:return
+        if not adding and current["target"]==target:return
+    if adding and target is None:
+        rgb,alpha=getattr(ui,"palette_retry",((1.,1.,1.),None))
+        alpha_prop=None
+    else:
+        path,prop=target
+        owner=_owner(settings,path)
+        if owner is None:return
+        rgb=tuple(getattr(owner,prop))
+        ui.target=target
+        alpha_prop={"color_a":"alpha_a","color_b":"alpha_b","color":"alpha"}.get(prop)
+        if prop=="color_a" and getattr(owner,"paint",None)=="SOLID":
+            alpha_prop="opacity" if hasattr(owner,"opacity") else None
+        alpha=getattr(owner,alpha_prop) if alpha_prop else None
+    title="Add Color" if adding else "Color"
     state=dict(target=None if adding else target,rgb=rgb,hsv=colorsys.rgb_to_hsv(*rgb),
-               mode=getattr(ui,"color_mode","HSV"),alpha=alpha,alpha_prop=alpha_prop,
-               initial=(rgb,alpha),options=False)
+               alpha=alpha,alpha_prop=alpha_prop,initial=(rgb,alpha),options=False)
+    if current is not None:
+        # Keep the original anchor, placement, mode and running springs. Only
+        # the edited property and its controls change, even between windows.
+        current.update(state)
+        ui.sheet=(("colorwheel",)+key,title,ui.sheet[2],current,ui.sheet[4])
+        ui.last_sheet=ui.sheet
+        _redraw()
+        return
+    state.update(fixed=_visible_windows(),mode=getattr(ui,"color_mode","HSV"))
     ui.anim.channels.pop("wheel_fold",None)
     if getattr(ui,"color_position",None) is not None:
         state["position"]=ui.color_position
-    _menu(key,"Add Color" if adding else "Color",[],state,opening=motion.INSPECTOR_OPEN)
+    _menu(key,title,[],state,opening=motion.INSPECTOR_OPEN)
+    ax,ay,aw,ah=ui.sheet[4]
+    cx,cy=ax+aw/2,ay+ah/2
+    state["source"]=_inspector_at(cx,cy) or (ui.box if _inside(ui.box,cx,cy) else ui.sheet[4])
     ui.sheet=(("colorwheel",)+key,*ui.sheet[1:])
     ui.hover=None
     _redraw()
@@ -5135,10 +6450,44 @@ def _wheel_channel(settings,state,i,value):
         _wheel_write(settings,state,rgb,(h,*colorsys.rgb_to_hsv(*rgb)[1:]))
 
 
-def _wheel_add(settings,state):
-    if state["target"] is None and _edit_palette(settings,"add",rgb=state["rgb"],alpha=state["alpha"]):
-        _undo_step()
-        _redraw()
+def _wheel_action(scene, key):
+    settings = scene.crypto_color
+    kind = key[0]
+    state=ui.sheet[3]
+    if kind=="wheel_reset":
+        if ui.sheet[0][1:2]!=("light_color",) or not state["target"]:return
+        path,prop=state["target"]
+        if path[0]!="light" or path[1:]!=ui.advanced or prop!="light_color_"+ui.sheet[0][-1]:return
+        owner=_owner(settings,path)
+        if owner is None:return
+        default=tuple(owner.bl_rna.properties[prop].default_array)
+        state["rgb"]=tuple(getattr(owner,prop))
+        changed=state["rgb"]!=default
+        _wheel_write(settings,state,default)
+        if changed:_undo_step()
+    elif kind=="wheel_add":
+        if state["target"] is None and _edit_palette(settings,"add",rgb=state["rgb"],alpha=state["alpha"]):
+            _undo_step()
+            _redraw()
+    elif kind=="wheel_fold":
+        state["folded"]=not state.get("folded",False)
+        state["options"]=False
+    elif kind=="wheel_mode":
+        state["options"]=not state["options"]
+    elif kind=="wheel_type":
+        ui.color_mode=state["mode"]=key[1]
+        state["options"]=False
+    elif kind=="wheel_pick":
+        if ui.pick is not None:_stop_pick()
+        else:_activate_pick(scene,("colorwheel",))
+    elif kind=="wheel_hex":
+        _entry(_hex(state["rgb"]),"wheel",(state,None),key)
+    elif kind=="wheel_channel":
+        i=key[1]
+        mode=state["mode"]
+        limit=_wheel_limit(mode,i)
+        value=state["alpha"] if i==3 else _wheel_channels(state)[i]*limit
+        _entry(str(round(value,2)),"wheel",(state,i),key)
 
 
 def _wheel_move(settings,key,x,y):
@@ -5159,15 +6508,26 @@ def _wheel_active(view):
     return bool(view.sheet and view.sheet[0][0]=="colorwheel")
 
 
-def _wheel_draw(c,title,state,anchor):
-    ax,ay,aw,ah=anchor
-    u=c.u
+def _wheel_slot(c,state,anchor):
+    """Reserve the final footprint from the trigger's window, not the swatch."""
+    u=min(c.u,c.width/(WIDTH+16),c.height/(design.PICKER_HEIGHT+16))
     w,full=WIDTH*u,design.PICKER_HEIGHT*u
-    x=ax-w-10*u if ax>w+18*u else ax+aw+10*u
-    x,y=state.get("position",(x,ay+ah/2-full/2))
+    ax,_,aw,_=state.get("source",anchor)
+    _,ay,_,ah=anchor
+    x=ax-w-8*u if ax>=w+16*u else ax+aw+8*u
+    position=state.get("position")
+    if position is not None:x,y=position
+    else:
+        x,y=_window_bounds(c,u,x,ay+ah/2-full/2,w,full)
+        if state.get("fixed"):x,y=_free_window(c,x,y,w,full,state["fixed"])
+    return x,y,w,full
+
+
+def _wheel_draw(c,title,state,anchor):
+    u=c.u
+    x,y,w,full=_wheel_slot(c,state,anchor)
     folded=state.get("folded",False)
     fold,trim,bend=_tool_fold("wheel_fold",folded,title,3,u,ui.menu_progress)
-    if "position" not in state:x,y=_window_bounds(c,u,x,y,w,full)
     top,h=_fold_geometry(c,y+full,full,fold)
     ui.sheet_box,x,rest=_window_pose(c,("wheel_drag",),x+trim,top-h-bend,w-trim,h)
     bottom=ui.sheet_box[1]
@@ -5202,7 +6562,8 @@ def _wheel_body(c,state,x,y):
         offset=(px-cx,py-cy)
         key=("wheel",part)
         box=_grip_box(c,key,px-d/2,py-d/2,d,d,owner=key)
-        c.shape(*box,(*rgb,1.),min(box[2:])/2,edge=(1.,1.,1.,1.),edge_w=2*u)
+        focus=_ease((ui.region,"checked",key),float(ui.press==key))
+        _swatch_shape(c,box,(*rgb,1.),focus,handle=True)
         data=(cx,cy,span-12*u if part=="v" else span,px,py,d/2,offset)
         # Keep the exposed part of the grip clickable at full saturation.
         if part=="hs":c.hit(key,px-d/2,py-d/2,d,d,data)
@@ -5256,7 +6617,7 @@ def _field_default(kind,target):
     spec=owner.bl_rna.properties[prop]
     if kind=="hex":return _hex(spec.default_array)
     value=spec.default
-    if kind=="level":return "%.2f"%value if prop=="level_middle" else str(round(value*2.55))
+    if kind=="level":return _level_text(prop, value)
     if kind=="number":return "%.*f"%(_digits(fmt[0]),_display(prop,value))
     return str(value)
 
@@ -5337,18 +6698,18 @@ def _input_box(hit,u):
     if key[0]=="selectlayer":
         x+=56*u;y+=23*u;w-=210*u;h=24*u
     elif key[0]=="amount":
-        y+=3*u;h-=6*u;size=design.TYPE_CAPTION
+        y+=4*u;h-=8*u;size=design.TYPE_BODY
     elif key[0]=="slider_number":size=design.TYPE_VALUE
-    elif key[0] in ("stophex","number","glarehex"):
+    elif key[0] in ("stophex","number"):
         size=design.TYPE_SMALL
-    elif key[0]=="area_px":y+=3*u;h-=6*u
     return (x,y,w,h),size
 
 
 def _draw_entry(c,e):
     if not e["confirm"]:
         key=e["key"]
-        hit=next((hit for hit in reversed(ui.hits) if hit[0]==key),None)
+        hit=next((hit for hit in reversed(ui.hits) if hit[0]==key and
+                  not (key[0]=="selectlayer" and hit[-1] and hit[-1][-1]=="grip")),None)
         if hit is None:
             ui.entry=None
             return
@@ -5361,16 +6722,16 @@ def _draw_entry(c,e):
             if e["error"]:
                 x,y,_,h=e["box"]
                 title,hint=notices.validation(e["error"])
-                width=min(320*u,c.width-8*u)
+                width=min(design.WIDTH*u,c.width-8*u)
                 left=max(4*u,min(x,c.width-width-4*u))
-                bottom=y-60*u if y>64*u else y+h+4*u
-                c.shape(left,bottom,width,56*u,PANEL,16*u)
-                for text,offset,ink in ((title,32,ERROR),(hint,12,NOTICE_DETAIL)):
-                    c.text(left+12*u,bottom+offset*u,c.fit(text,width-24*u,design.TYPE_CAPTION),ink,design.TYPE_CAPTION)
+                height=design.HEADER_HEIGHT*u
+                bottom=y-height-4*u if y>height+8*u else y+h+4*u
+                c.shape(left,bottom,width,height,PANEL,design.SIDE_RADIUS*u)
+                _inline_row(c,left,bottom+design.HEADER_INSET*u,width,title,hint,glyph="error")
         finally:c.u=old
         return
     u=c.u
-    w,h=328*u,184*u
+    w,h=328*u,(212 if e["error"] else 184)*u
     x=min(max(8*u,e["at"][0]-w/2),c.width-w-8*u)
     y=min(max(8*u,e["at"][1]-h/2),c.height-h-8*u)
     closing=e is ui.exiting
@@ -5391,7 +6752,8 @@ def _draw_entry(c,e):
     x,y=mx+(mw-w)/2,my+(mh-h)/2
     c.text(x+18*u,y+h-30*u,"Replace preset?",TEXT,design.TYPE_BODY)
     _draw_input(c,e,(x+16*u,y+h-84*u,w-32*u,38*u))
-    c.text(x+16*u,y+69*u,c.fit(e["error"],w-32*u,design.TYPE_CAPTION),ERROR,design.TYPE_CAPTION)
+    if e["error"]:
+        _inline_row(c,x,y+72*u,w,*notices.validation(e["error"]),glyph="error")
     for i,label in enumerate(("Cancel","Replace")):
         name="OK" if i else "Cancel"
         bx=x+(16+152*i)*u
@@ -5405,6 +6767,7 @@ def _draw_entry(c,e):
 def _entry_step_spec(e,view):
     """Keep the editor in display units, including 8-bit Levels."""
     kind=e["kind"]
+    if kind=="curve_field":return _curve_step_spec(e)
     if kind=="wheel":
         state,i=e["target"]
         if i is None:return None
@@ -5421,9 +6784,7 @@ def _entry_step_spec(e,view):
 
 
 def _entry_step_text(text,prop,limits,direction,fine,coarse):
-    try:value=float(text.strip().rstrip("%°").replace(",",".").replace("−","-"))
-    except ValueError:raise ValueError("Enter a number")
-    if not math.isfinite(value):raise ValueError("Enter a finite number")
+    value = _entry_number(text.strip().rstrip("%°"))
     if prop=="min_pixels" and not value.is_integer():raise ValueError("Enter a positive integer")
     value=_nudge_value(prop,value,limits,direction,fine,coarse)
     value=min(limits[1],max(limits[0],value))
@@ -5438,7 +6799,9 @@ def _preview_entry_step(context,view,e,direction,fine,coarse):
     value=float(text)
     settings=context.scene.crypto_color
     kind=e["kind"]
-    if kind=="wheel":
+    if kind=="curve_field":
+        _curve_preview(context.scene,e,value)
+    elif kind=="wheel":
         state,i=e["target"]
         if "before_step" not in e:
             e["before_step"]=(state["rgb"],state["hsv"],state["alpha"])
@@ -5468,6 +6831,9 @@ def _end_entry_steps(view,e,restore):
     before=e.pop("before_step",None)
     if before is None:return
     scene=e["step_scene"]
+    if e["kind"]=="curve_field":
+        if restore:_curve_restore(scene,before)
+        return
     settings=scene.crypto_color
     if e["kind"]=="wheel":
         state,i=e["target"]
@@ -5581,8 +6947,7 @@ class CCB_OT_edit_field(bpy.types.Operator):
                     state,i=e["target"]
                     if not _wheel_active(v) or v.sheet[3] is not state:raise ValueError("Picker closed")
                     if i is None:
-                        if not re.fullmatch(r"#?[0-9a-fA-F]{6}",value):raise ValueError("Enter six HEX digits")
-                        _wheel_write(context.scene.crypto_color,state,hexc(value.lstrip("#"))[:3])
+                        _wheel_write(context.scene.crypto_color,state,_entry_hex(value))
                     else:
                         mode=state["mode"]
                         limit=_wheel_limit(mode,i)
@@ -5590,6 +6955,8 @@ class CCB_OT_edit_field(bpy.types.Operator):
                         if not 0<=n<=limit:raise ValueError(f"Enter 0 to {limit}")
                         _wheel_channel(context.scene.crypto_color,state,i,n/limit)
                     if state["target"]:_undo_step()
+                elif e["kind"]=="curve_field":
+                    _curve_commit(context.scene,e,value)
                 elif e["kind"]=="preset":
                     from . import presets
                     if not value:raise ValueError("Enter a preset name")
@@ -5605,9 +6972,7 @@ class CCB_OT_edit_field(bpy.types.Operator):
                     owner=_owner(context.scene.crypto_color,path)
                     if owner is None:raise ValueError("Layer unavailable")
                     if e["kind"]=="hex":
-                        if not re.fullmatch(r"#?[0-9a-fA-F]{6}",value):
-                            raise ValueError("Enter six HEX digits")
-                        value=hexc(value.lstrip("#"))[:3]
+                        value=_entry_hex(value)
                     if e["kind"]=="pixels":
                         if not value.isdecimal() or not 1<=int(value)<=2147483647:raise ValueError("Enter a positive integer")
                         value=int(value)
@@ -5616,9 +6981,7 @@ class CCB_OT_edit_field(bpy.types.Operator):
                         if not math.isfinite(value):raise ValueError("Enter a finite number")
                         if prop!="level_middle":value=value*100/255.
                     if e["kind"]=="number":
-                        try:value=float(value.rstrip("%°").replace(",",".").replace("−","-"))
-                        except ValueError:raise ValueError("Enter a number")
-                        if not math.isfinite(value):raise ValueError("Enter a finite number")
+                        value = _entry_number(value.rstrip("%°"))
                         _set_slider(context.scene.crypto_color,("slider",)+path+(prop,),_snap(value,fmt[0]))
                     else:setattr(owner,prop,value)
                     _undo_step()
@@ -5686,6 +7049,7 @@ def _release_image_choices(view):
     view.image_rows=view.image_choices=view.image_cursor=None
     view.image_requested=set()
     view.image_wait={}
+    view.image_choice=None
 
 
 def _open_image_picker(settings,key):
@@ -5735,15 +7099,70 @@ def _image_key(context,key):
         elif key=="END":index=len(items)-1
         else:index=max(0,min(len(items)-1,index+(1 if key=="DOWN_ARROW" else -1)))
         ui.image_cursor=index
+        ui.hover=("option",index)
         ui.sheet_scroll=max(index-count+1,min(index,ui.sheet_scroll))
         ui.wheel_menu=None
         if ui.scroll_position and ui.scroll_position.key[2]=="menu":ui.scroll_position=None
     context.area.tag_redraw()
 
 
+class CCB_OT_inspect(bpy.types.Operator):
+    """Temporarily clear this Viewer without changing any editor's layout."""
+    bl_idname="crypto_color.inspect"
+    bl_label="Hold to Hide Panels"
+    bl_options={"INTERNAL"}
+
+    @classmethod
+    def poll(cls,context):
+        if not context.area or context.area.type!="IMAGE_EDITOR":return False
+        if not context.region or context.region.type!="WINDOW" or not CCB_GGT_panel.poll(context):return False
+        view=_views.get(context.region.as_pointer())
+        return bool(view and view.box and not (view.inspecting or view.press or view.entry or view.pick
+                    or view.size_hidden or _preset_confirmation(view)))
+
+    def invoke(self,context,event):
+        self.view=_views[context.region.as_pointer()]
+        self.view.inspecting=True
+        self.view.tip=self.view.hover=self.view.over=None
+        context.window_manager.modal_handler_add(self)
+        context.area.tag_redraw()
+        return {"RUNNING_MODAL"}
+
+    def cancel(self,context):
+        self.view.inspecting=False
+        _redraw()
+
+    def modal(self,context,event):
+        if ((event.type=="H" and event.value=="RELEASE") or event.type in {"ESC","WINDOW_DEACTIVATE","RIGHTMOUSE"}
+                or not context.region or _views.get(context.region.as_pointer()) is not self.view
+                or not CCB_GGT_panel.poll(context)):
+            self.cancel(context)
+            return {"FINISHED"}
+        return {"RUNNING_MODAL"}
+
+
+class CCB_OT_clipping(bpy.types.Operator):
+    bl_idname="crypto_color.toggle_clipping"
+    bl_label="Toggle Clipping"
+    bl_options={"INTERNAL"}
+
+    @classmethod
+    def poll(cls,context):
+        if not CCB_OT_inspect.poll(context):return False
+        view=_views[context.region.as_pointer()]
+        return not view.sheet and grade.is_on(context.scene)
+
+    def invoke(self,context,event):
+        if event.is_repeat:return {"CANCELLED"}
+        _here(context)
+        _toggle_clip(context.scene)
+        context.area.tag_redraw()
+        return {"FINISHED"}
+
+
 class CCB_OT_image_key(bpy.types.Operator):
     bl_idname="crypto_color.image_key"
-    bl_label="Navigate Image Picker"
+    bl_label="Navigate Menu"
     bl_options={"INTERNAL"}
 
     @classmethod
@@ -5751,12 +7170,28 @@ class CCB_OT_image_key(bpy.types.Operator):
         if not context.area or context.area.type!="IMAGE_EDITOR":return False
         if not context.region or context.region.type!="WINDOW":return False
         view=_views.get(context.region.as_pointer())
-        return bool(view and view.sheet and view.sheet[0][0]=="image" and not view.press and not view.entry)
+        return bool(view and view.sheet and view.sheet[0][0]!="colorwheel" and view.sheet[2]
+                    and not view.press and not view.entry and not view.inspecting and not _preset_confirmation(view))
 
     def invoke(self,context,event):
         _here(context)
         _image_key(context,event.type)
         return {"FINISHED"}
+
+
+def _wait_image_preview(image,requested):
+    """Let Blender decode a cold file without taking its image lock in input."""
+    if image.source!="FILE":return False
+    uid=image.session_uid
+    if uid in _pending_images or bpy.app.is_job_running("RENDER_PREVIEW"):
+        return True
+    if uid in requested or image.has_data:return False
+    preview=image.preview
+    if preview and (preview.is_image_custom or any(preview.image_size)):return False
+    requested.add(uid)
+    _pending_images[uid]=image
+    _schedule(_start_image_previews,.001)
+    return True
 
 
 def _start_image_previews():
@@ -5806,10 +7241,8 @@ def _image_option(c,image,x,y,ready,visible,radius):
             now=ui.anim.now()
             waiting=ui.image_wait
             deadline=waiting.setdefault(uid,now+5.)
-            if not busy and uid not in ui.image_requested and not c.dry and ui.sheet:
-                ui.image_requested.add(uid)
-                _pending_images[uid]=image
-                _schedule(_start_image_previews,.001)
+            if not busy and not c.dry and ui.sheet:
+                _wait_image_preview(image,ui.image_requested)
             c.shape(x,y,size,size,TRACK,radius)
             if now<deadline and ui.sheet:
                 _wake_region(now+motion.WAKE_INTERVAL)
@@ -5856,9 +7289,11 @@ def _option_cell(c,k,x,y,w,label,checked=False,*,hot=PILL_ON,continuous=False,
     pad=(design.OPTION_DENSE_INSET if wheel else design.OPTION_INSET)*u
     h=(design.OPTION_DENSE_HEIGHT if wheel else design.OPTION_HEIGHT)*u
     base=PANEL if leading else PILL
-    fill=_hover(c,k,ROW if checked else base,hot)
+    focused=k==("option",getattr(ui,"image_cursor",None))
+    fill=hot if focused else _hover(c,k,ROW if checked else base,hot)
     if not leading or fill!=PANEL:
-        c.shape(x+pad,y,w-2*pad,h,fill,design.MENU_RADIUS_SMALL*u-pad)
+        c.shape(x+pad,y,w-2*pad,h,fill,design.MENU_RADIUS_SMALL*u-pad,
+                edge=TEXT if focused else None,edge_w=u)
     if leading:
         if checked:_icon(c,"check",x+21*u,y+h/2,design.ICON_SMALL)
         c.text(x+34*u,y+12*u,c.fit(label,w-52*u),ink)
@@ -5888,7 +7323,7 @@ def _draw_sheet_content(c,settings):
             _wheel_draw(c,title,selected,anchor)
         finally:c.u=scale
         return
-    if key[0] in ("bg_type","looks","recipes","choice","inspector_choice","more","preview","channel","view","matte_type","interface_scale","gcolor","gpick"):
+    if key[0] in ("bg_type","looks","recipes","choice","inspector_choice","more","mask_size","history_count","storage_location","channel","view","matte_type","interface_scale","animation_speed","gcolor","gpick"):
         _choice_menu(c,key,anchor,items,selected)
     elif key[0]=="addlayer":
         _add_menu(c,key,anchor,items)
@@ -5901,6 +7336,9 @@ def _menu_rows(c,key,top,row,count,total):
     ui.menu_room=row*count
     ui.sheet_row_height=row
     limit=ui.sheet_scroll_max=total-count
+    cursor=getattr(ui,"image_cursor",None)
+    if cursor is not None:
+        ui.sheet_scroll=max(cursor-count+1,min(cursor,ui.sheet_scroll))
     ui.sheet_scroll=max(0,min(limit,ui.sheet_scroll))
     offset=_scroll_offset("menu",ui.sheet_scroll,limit,key)
     return _visible_rows(c,top,row,count,total,offset)
@@ -5944,8 +7382,10 @@ def _choice_menu(c,key,anchor,items,selected):
 def _add_menu(c,key,anchor,items):
     u=c.u
     ax,ay,aw,ah=anchor
-    w=aw
-    h=(12+design.OPTION_STEP*len(items))*u
+    w=min(aw,c.width-16*u)
+    row=design.OPTION_STEP*u
+    count=min(len(items),max(1,int((c.height-28*u)/row)))
+    h=12*u+row*count
     x=ax
     y=ay+ah+4*u
     if y+h>c.height-8*u:y=max(8*u,ay-h-4*u)
@@ -5953,10 +7393,13 @@ def _add_menu(c,key,anchor,items):
         w=min(178*u,c.width-16*u)
         x=ax+6*u if ax+6*u+w<=c.width-8*u else max(8*u,ax-w-6*u)
         y=ay-h-6*u if ay>=h+14*u else min(c.height-h-8*u,ay+6*u)
+    x=max(8*u,min(x,c.width-w-8*u))
+    y=max(8*u,min(y,c.height-h-8*u))
     _menu_frame(c,x,y,w,h,anchor,key)
-    for i,(_,name) in enumerate(items):
+    for i,edge in _menu_rows(c,key,y+h-4*u,row,count,len(items)):
+        name=items[i][1]
         k=("option",i)
-        yy=y+h-(4+design.OPTION_STEP*(i+1))*u
+        yy=edge-row
         _option_cell(c,k,x,yy,w,name,hot=ROW)
 
 
@@ -5984,8 +7427,6 @@ def _browser_menu(c,key,anchor,items,selected,title):
         c.hit(("dismiss",),x+w-40*u,y+h-36*u,40*u,36*u)
         c.shape(x+10*u,y+h-36*u,w-20*u,1,LINE)
     if images:
-        if ui.image_cursor is not None and ui.wheel_menu is None:
-            ui.sheet_scroll=max(ui.image_cursor-count+1,min(ui.image_cursor,ui.sheet_scroll))
         ready=getattr(ui,"image_rows",None) or ()
         visible=set()
         c.image_started=False
@@ -5996,7 +7437,8 @@ def _browser_menu(c,key,anchor,items,selected,title):
         checked=value==selected and (not images or value is not None)
         if images:
             ink=TRACK if ui.image_cursor==i else _hover(c,k,ROW if checked else PANEL,TRACK)
-            if ink!=PANEL:c.shape(x+8*u,yy,w-16*u,48*u,ink,radius-8*u)
+            if ink!=PANEL:c.shape(x+8*u,yy,w-16*u,48*u,ink,radius-8*u,
+                                  edge=TEXT if ui.image_cursor==i else None,edge_w=u)
             if value is None:
                 _icon(c,"upload",x+32*u,yy+24*u,design.ICON_ACTION,ink=MUTED)
             else:
@@ -6019,14 +7461,34 @@ def _clear_sheet_hits():
 
 def _retire_sheet():
     _clear_sheet_hits()
+    ui.image_cursor=None
     ui.preset_confirm=None
     ui.sheet=ui.sheet_box=ui.hover=ui.blend_shown=None
 
 
 def _dispatch(context,index):
-    from . import presets
     key,title,items,selected,anchor=ui.sheet
     value=items[index][0]
+    if key[0]=="image" and value is not None:
+        image=_picker_image(value)
+        if image and image.session_uid not in (ui.image_rows or ()) and _wait_image_preview(image,ui.image_requested):
+            # Keep the sheet cancelable. A new pick, a different scene or
+            # even reopening the same menu must invalidate the old click.
+            origin,sheet,scene=ui,ui.sheet,context.scene.session_uid
+            owner=_owner(context.scene.crypto_color,key[1:])
+            if owner is None:return
+            target=owner.as_pointer()
+            choice=origin.image_choice=object()
+            def waiting():
+                if origin.sheet is not sheet or origin.image_choice is not choice:return None
+                return _wait_image_preview(image,origin.image_requested)
+            def select():
+                if bpy.context.scene.session_uid!=scene:return
+                current=_owner(bpy.context.scene.crypto_color,key[1:])
+                if current and current.as_pointer()==target and _picker_image(value)==image:
+                    _dispatch(bpy.context,index)
+            _later(select,wait_for_image=waiting)
+            return
     shown=getattr(ui,"blend_shown",None)
     _retire_sheet()
     kind=key[0]
@@ -6037,21 +7499,32 @@ def _dispatch(context,index):
             _redraw()
     elif kind=="interface_scale":
         _set_scale(context,value)
+    elif kind=="animation_speed":
+        _set_preference(context,kind,value)
     elif kind=="matte_type":
-        if settings.layer!=value:
-            settings.layer=value
-            _close_inspector()
-            if not getattr(grade.view_layer(context.scene,context.view_layer),PASS_PROPS[value]):
-                # Changing the selected matte never changes a user's pass flags.
-                _redraw()
-            elif ops.has_render(context.scene):_later(bpy.ops.crypto_color.read_masks)
-            else:_say("Press F12 to refresh the masks.")
+        if not ops.reading and not ops.rendering():_select_mask_source(context,value)
+    elif kind=="mask_size":
+        ui.custom_mask_size=value is None
+        if value is not None and settings.min_pixels!=value:
+            settings.min_pixels=value
+            _undo_step()
+        ui.settings_reveal="render_passes"
+    elif kind=="history_count":
+        if settings.previous_count!=value:
+            settings.previous_count=value
+            _undo_step()
+    elif kind=="storage_location":
+        if ops.reading or ops.rendering():return
+        if value=="custom":_act(context,("browse_dir",))
+        else:
+            settings.property_unset("out_dir")
+            ui.storage_confirm=False
+            _undo_step()
     elif kind=="bg_type":
         _close_inspector()
         context.scene.ccb_preview.paint=value
         _redraw()
     elif kind=="channel":ui.channel=value
-    elif kind=="preview":settings.compare=value
     elif kind=="addlayer":
         ui.layer_base=key[1:]
         _later(lambda:bpy.ops.crypto_color.choose(value=value,add=True))
@@ -6140,11 +7613,13 @@ def _focus_preview(view):
 def _preview_can_warm(context,view):
     global _preview_focus_region
     if getattr(view,"pending_actions",None):return False
-    if context.space_data.image!=ops.viewer_image():return False
-    if _preview_focus_region is None:
-        _preview_focus_region=view.region
+    viewer=ops.viewer_image()
+    if viewer is None or context.space_data.image!=viewer:return False
     live={region.as_pointer() for window in context.window_manager.windows for area in window.screen.areas
-          if area.type=="IMAGE_EDITOR" for region in area.regions if region.type=="WINDOW"}
+          if area.type=="IMAGE_EDITOR" and area.spaces.active.image==viewer
+          for region in area.regions if region.type=="WINDOW"}
+    if _preview_focus_region not in live:
+        _preview_focus_region=view.region
     for region in live:
         other=_views.get(region)
         if other is None:continue
@@ -6169,6 +7644,16 @@ def _preview_can_warm(context,view):
 
 
 def _warm_after_layout(context):
+    if (ui.press and ui.press[0] in {"graph","curve_field"} and getattr(ui,"curve_scene",None)
+            and ui.curve_retry_until and ui.curve_retry_until!=getattr(ui,"curve_primed",None)
+            and not ui.drag_preview and grade.busy()
+            and ui.curve_scene==(context.scene.name,context.scene.session_uid)):
+        ui.curve_primed=ui.curve_retry_until
+        try:
+            if drag_preview.prime_curve_light(context.scene,ui.curve_owner,_gpu):
+                ui.curve_primed=None
+        except (RuntimeError,ValueError,ImportError,MemoryError,BufferError) as exc:
+            print("CryptoFiner curve preparation unavailable:",exc)
     if ui.press or getattr(ui,"drag_preview",None) or not grade.is_on(context.scene):
         return
     if not _preview_can_warm(context,ui):
@@ -6258,7 +7743,7 @@ def _draw_blend(context,c):
     if bridge and not grade.busy():
         ui.blend_bridge=bridge=None
     if not (_blend_menu(ui) or bridge):return
-    if (scene.crypto_color.compare or ops.rendering()
+    if (ops.rendering()
             or context.space_data.image!=ops.viewer_image() or context.space_data.display_channels!="COLOR_ALPHA"):
         ui.blend_bridge=None
         return
@@ -6270,8 +7755,9 @@ def _draw_blend(context,c):
     else:
         if grade.busy() or getattr(ui,"blend_failed",False):return
         key,_,items,selected,_=ui.sheet
-        if not ui.hover or ui.hover[0]!="option" or not 0<=ui.hover[1]<len(items):return
-        value=items[ui.hover[1]][0]
+        focus=("option",ui.image_cursor) if ui.image_cursor is not None else ui.hover
+        if not focus or focus[0]!="option" or not 0<=focus[1]<len(items):return
+        value=items[focus[1]][0]
         if value==selected:return
         path=key[2:]
         fill=_owner(scene.crypto_color,path)
@@ -6310,10 +7796,10 @@ def _draw_panel(context):
     ui.size_hidden=u is None
     if ui.size_hidden:
         ui.hits=[]
-        ui.side_hits=ui.handle_hits=ui.sheet_hits=None
+        ui.side_hits=ui.advanced_hits=ui.settings_hits=ui.handle_hits=ui.sheet_hits=None
         ui.button_keys=set()
         ui.anim.hovered.clear()
-        ui.box=ui.side_box=ui.sheet_box=ui.uv_hit=None
+        ui.box=ui.side_box=ui.advanced_box=ui.settings_box=ui.sheet_box=ui.uv_hit=None
         ui.hover=ui.over=None
         ui.sheet=ui.last_sheet=ui.fading_sheet=None
         if getattr(ui,"image_choices",None) is not None:_release_image_choices(ui)
@@ -6330,19 +7816,94 @@ def _draw_panel(context):
     top = region.height - EDITOR_MARGIN * u
     ui.hits = []
     ui.notice_boxes=[]
-    ui.side_box=ui.sheet_box=ui.sheet_hits=ui.closing_sheet_box=None
-    ui.side_hits=ui.handle_hits=None
+    ui.side_box=ui.advanced_box=ui.settings_box=ui.sheet_box=ui.sheet_hits=ui.closing_sheet_box=None
+    ui.side_hits=ui.advanced_hits=ui.settings_hits=ui.handle_hits=None
     c.dry = False
     _canvas_overlays(c,context,settings)
-    _panel_stack(c,context,settings,right,top)
+    c.chrome=min(1.,max(0.,ui.anim.visibility("panels",not ui.inspecting,motion.INSPECTOR,initial=1.)))
+    if c.chrome>0:
+        _panel_stack(c,context,settings,right,top)
+        _draw_tip(c)
+    if ui.inspecting:ui.hits=[]
     ui.button_keys=c.button_keys
     ui.anim.hovered.intersection_update(c.button_keys)
     _warm_after_layout(context)
     gpu.state.blend_set("NONE")
 
 
+def _selection_mask_path():
+    latched=getattr(ui,"selection_mask",None)
+    if ui.press and ui.press[0]=="selection_show":
+        held=("selection",*ui.press[1:])
+        return None if held==latched else held
+    return latched
+
+
+def _show_selection_mask(c,context,settings):
+    """Transient mask inspection. Never write the mask into a Viewer or export."""
+    path=_selection_mask_path()
+    if not path:return
+    rule=_owner(settings,path)
+    session=_frame_lighting(c,context.scene)
+    if (ui.tab!="mask" or rule is None or session is None or ui.folded
+            or context.space_data.image!=ops.viewer_image()):
+        ui.selection_mask=None
+        return
+    coverage,(ys,xs)=session.masks[settings.index]
+    h,w=session.mixer.base.shape[:2]
+    tag=(ops.mask_map_version,settings.index,path[2],id(session))
+    cached=_gpu.get("selection_coverage")
+    if cached is None or cached[0]!=tag:
+        window=slice(h-ys.stop,h-ys.start),xs
+        data=session.mixer.diffuse("Diffuse Color",window)
+        selection_colors.straighten(data[...,:3],data[...,3])
+        data[...,3]=np.where(data[...,3]>selection_colors.MIN_ALPHA,coverage[::-1],0.)
+        cached=_gpu["selection_coverage"]=(tag,drag_preview._texture(data))
+    if "selection_mask_shader" not in _gpu:
+        info=gpu.types.GPUShaderCreateInfo()
+        info.push_constant("VEC2","canvas")
+        info.push_constant("VEC4","rect")
+        info.push_constant("VEC4","windowRect")
+        info.push_constant("VEC3","swatch")
+        info.push_constant("VEC2","limits")
+        info.sampler(0,"FLOAT_2D","albedo")
+        info.vertex_in(0,"VEC2","pos")
+        info.fragment_out(0,"VEC4","frag")
+        info.vertex_source("""
+            void main(){gl_Position=vec4((rect.xy+pos*rect.zw)/canvas*2.-1.,0.,1.);}
+        """)
+        info.fragment_source("""
+            void main(){
+                vec2 uv=(gl_FragCoord.xy-rect.xy)/rect.zw;
+                vec2 p=uv*windowRect.xy-windowRect.zw;
+                float maskValue=0.;
+                if(all(greaterThanEqual(p,vec2(0.))) && all(lessThan(p,vec2(textureSize(albedo,0))))){
+                    vec4 a=texelFetch(albedo,ivec2(p),0);
+                    float d=distance(sqrt(max(a.rgb,vec3(0.))),sqrt(swatch));
+                    maskValue=a.a*clamp((limits.x+limits.y-d)/limits.y,0.,1.);
+                }
+                frag=vec4(vec3(maskValue),1.);
+            }
+        """)
+        shader=gpu.shader.create_from_info(info)
+        batch=batch_for_shader(shader,"TRIS",{"pos":((0,0),(1,0),(1,1),(0,0),(1,1),(0,1))})
+        _gpu["selection_mask_shader"]=shader,batch
+    shader,batch=_gpu["selection_mask_shader"]
+    x,y,x1,y1=_frame_on_screen(context)
+    shader.bind()
+    shader.uniform_float("canvas",(c.width,c.height))
+    shader.uniform_float("rect",(x,y,x1-x,y1-y))
+    shader.uniform_float("windowRect",(w,h,xs.start,h-ys.stop))
+    shader.uniform_float("swatch",tuple(rule.source_color))
+    shader.uniform_float("limits",selection_colors.bounds(rule))
+    shader.uniform_sampler("albedo",cached[1])
+    batch.draw(shader)
+    return True
+
+
 def _canvas_overlays(c,context,settings):
     u=c.u
+    if _draw_light_solo(c,context,settings):return
     drawn = None
     preview = getattr(ui, "drag_preview", None)
     if preview and preview["current"] is not None:
@@ -6368,8 +7929,10 @@ def _canvas_overlays(c,context,settings):
                 ui.drag_preview = None
     if drawn is None:drawn=_draw_blend(context,c)
     _draw_background(c, context, drawn)
-    _draw_wipe(c, context)
+    ui.uv_hit=ui.image_move=None
+    _draw_wipe(c,context)
     if drawn is None:_draw_clip(c, context)
+    if _show_selection_mask(c,context,settings) or ui.inspecting:return
     ui.image_move=ui.inspector if _uv_frame(context,settings,ui.inspector) is not None else None
     ui.uv_hit=None
     if ui.image_move and (not ui.folded or ui.inspector):
@@ -6460,7 +8023,7 @@ def _panel_stack(c,context,settings,right,top):
     else:
         _expanded_panel(c,context,settings,right,top,fold,compact_h,phase)
     if ops.owners_of(context.scene) is not None:_name_tag(c,settings)
-    _floating_tools(c,settings,right-WIDTH*u,top)
+    _floating_tools(c,settings,right-WIDTH*u,top,context)
     _resolve_notices(cards,u)
     _draw_pick(c,context)
 
@@ -6481,21 +8044,29 @@ def _expanded_panel(c,context,settings,right,top,fold,compact_h,phase):
     height_key=(ui.region,"height")
     c.y = 0.0
     _footer(c, settings)
+    # A nested reveal starts on the next frame. Its first measurement
+    # still has the old height even though the section itself is open.
+    pending_detail = any(key[-1] == "selection_detail" for key, _ in c.pending_reveals)
     c.finish_measure()
     foot = -c.y
     rendering=ops.rendering()
-    head=(158+(design.NOTICE_HEIGHT+8)*rendering)*u
+    head=(design.EDITOR_HEAD+design.INLINE_STEP*rendering)*u
     # Limit the main card independently of the render size. Leave room
     # for the last control to scroll clear of the floating action.
-    inset=(16+4*min(1.,max(0.,(foot/u-112)/56)))*u
+    # Section headers already include their closing padding. Keep clearance
+    # before the pinned action row without adding a second bottom gutter.
+    inset=(12*min(1.,max(0.,c.progress)) if c.apply else design.HEADER_INSET if ui.tab!="picture" else 0)*u
     # Interpolate the complete card on tab changes. A moving section or
     # footer already owns its height, including its exact final frame.
-    limit=min(top,(780+112+12)*u)
+    # Keep the original Objects controls visible below the additional action
+    # when the editor has enough height. Shorter editors still scroll.
+    extra=design.ACTION_HEIGHT+14 if ui.tab=="mask" and settings.items and not ui.no_active else 0
+    limit=min(top,(780+design.FOOTER_HEIGHT+design.OPTION_GAP+12+extra)*u)
     wanted=min(full+inset+foot,max(foot+inset,limit-12*u-head))
     moving=c.in_motion or (0<c.progress<1)
     if moving and not ui.anim.resizing:
         ui.resize_origin=ui.box[3] if ui.box else head+wanted
-        ui.resize_started=ui.anim.now()
+        ui.resize_started=ui.anim.motion_time()
     extent=max(0.,ui.anim.panel_extent(height_key,wanted,u,moving)-inset-foot)
     at_target=abs(wanted-extent-inset-foot)<.25
     # A long tab is already limited by wanted. Feeding its full content here
@@ -6506,16 +8077,22 @@ def _expanded_panel(c,context,settings,right,top,fold,compact_h,phase):
     if excess>0. and not moving:
         extent+=6*u*math.tanh(excess/(6*u))-excess
     height,room,_,sw,sh=native.layout(u,ceiling,extent+inset,foot,head,ui.scroll,fold)
+    bounce=0.
     if moving:
         duration=motion.REVEAL_TIME if c.in_motion else motion.ACTION_TIME
-        resize_phase=(ui.anim.now()-ui.resize_started)/duration
+        resize_phase=(ui.anim.motion_time()-ui.resize_started)/duration
         bounce=motion.height_pulse(height-ui.resize_origin,resize_phase,u)
         height+=bounce
-        room=max(3.,room+bounce)
-    # The native layout returns float32. A subpixel rounding residue must
-    # never enable elastic scrolling on a body drawn without clipping.
+    # Decorative shell travel must never create overflow. Ramp the gutter
+    # with real overflow so the first clipped pixel cannot light up a full fade.
     overflow=full+inset-room
-    scroll_max=overflow if overflow>.1 else 0.
+    if overflow<=.1:overflow=0.
+    action=min(1.,max(0.,c.progress))
+    gutter=(1.-action)*min(design.HEADER_INSET*u,room*.25)
+    edge=min(gutter,overflow)
+    # The lower scissor takes space away from a scrolling body. Let the
+    # final row clear it with the same padding it has in an uncut panel.
+    scroll_max=overflow+edge
     ui.main_room=room
     ui.scroll_max=scroll_max
     ui.scroll=min(scroll_max,max(0.,ui.scroll))
@@ -6525,23 +8102,27 @@ def _expanded_panel(c,context,settings,right,top,fold,compact_h,phase):
         end=next((z for z in c.sections.values() if z>start),full)
         target=max(0.,min(start,max(ui.scroll,end+inset+8*u-room)))
         ui.scroll=min(target,scroll_max)
-        if not c.in_motion and c.ranges[focus][0]>=1 and at_target:ui.reveal=None
+        if (not c.in_motion and c.ranges[focus][0]>=1 and at_target
+                and not (focus=="mask_selection" and pending_detail)):
+            ui.reveal=None
     px,top=_main_frame(c,right,top,height,phase)
     opacity=_body_visibility(fold)
-    main_h=ui.box[3]-112*u*opacity
+    # The card and tray share one spring. Opacity must never change their travel.
+    tray=(design.FOOTER_HEIGHT+design.OPTION_GAP)*u
+    main_h=ui.box[3]-tray*(1.-fold)
     y=ui.box[1]
     c.shape(px,top-main_h,w,main_h,PANEL,min(main_h,compact_h)/2)
     c.y=top
     first=len(ui.hits)
     _header(c,settings,compact=not opacity)
     if not opacity:return
-    if rendering:_render_notice(c,top-head+8*u)
+    if rendering:
+        _gap(c,design.GROUP_INSET)
+        _inline(c,*notices.RENDER,glyph="render")
     top-=head
     # Keep one shared fade anchored to the scissor edge. The floating
     # actions already reserve their full height below this edge.
-    action=min(1.,max(0.,c.progress))
-    edge=(1.-action)*min(16*u,room*.25)
-    lower=y+foot+edge
+    lower=y+(foot+bounce)*(1.-fold)+max(edge,gutter*fold)
     clip = bool(fold) or scroll_max>0
     if clip:
         gpu.state.scissor_test_set(True)
@@ -6557,7 +8138,8 @@ def _expanded_panel(c,context,settings,right,top,fold,compact_h,phase):
         if speed:
             ui.scroll=max(0.,min(scroll_max,ui.scroll+speed*420*u*dt))
             _wake_region(now+.03)
-    c.y = top+_scroll_offset("main",ui.scroll,scroll_max,ui.tab)
+    offset=_scroll_offset("main",ui.scroll,scroll_max,ui.tab)
+    c.y = top+offset
     c.clip=(lower,top) if clip else None
     _content(c, settings, context)
     c.clip = None
@@ -6568,19 +8150,23 @@ def _expanded_panel(c,context,settings,right,top,fold,compact_h,phase):
         depth=(18+22*action)*u
         # A non-scrolling panel must enter its fade continuously as it
         # contracts. Ongoing fades follow the body through both directions.
-        amount=max(action,1. if scroll_max>0 else motion.smooth_unit(fold/.12))
+        remaining=motion.smooth_unit((scroll_max-offset)/depth) if scroll_max>0 else 0.
+        amount=max(action,remaining,motion.smooth_unit(fold/.12))
         c.alpha=amount*opacity
         c.shape(px+8*u,lower-2*u,w-16*u,min(depth,max(0.,top-lower+2*u)),PANEL,dash=-3)
         c.alpha=1.
 
     c.y = y + foot
     c.alpha=opacity
+    anchor=c.anchor
+    c.anchor,c.squeeze=y,fold
     _footer(c, settings)
+    c.anchor,c.squeeze=anchor,0.
     c.alpha=1.
     if fold:ui.hits[first:]=[hit for hit in ui.hits[first:] if hit[0][0] in {"tab","fold"}]
 
 
-def _floating_tools(c,settings,px,top):
+def _floating_tools(c,settings,px,top,context=None):
     u=c.u
     if ui.press and ui.press[0]=="selectlayer" and ui.press_moved:
         target=_drop_base(settings,ui.press)
@@ -6590,14 +8176,22 @@ def _floating_tools(c,settings,px,top):
             ty-=45*u
             c.shape(*_flex(c,ui.press,tx-68*u,ty,136*u,32*u),FILLED,16*u)
             c.text(tx,ty+11*u,label,TEXT,design.TYPE_CAPTION,center=True)
-    _draw_inspector(c,settings,px,top)
-    c.alpha=1.
+    # The last tool opened is painted last and owns the first hit in overlaps.
+    for channel in ui.tool_order:
+        if channel=="settings":
+            if ui.settings_open or ui.closing_settings:
+                _draw_settings(c,settings,context,px,top)
+        elif channel=="advanced":
+            _draw_advanced(c,settings,px,top)
+        else:
+            _draw_inspector(c,settings,px,top)
+        c.alpha=1.
     if ui.sheet:
         start=len(ui.hits)
         _draw_sheet(c,settings)
         if _preset_confirmation(ui):_draw_preset_confirmation(c)
         ui.sheet_hits=(start,len(ui.hits))
-        if _blend_menu(ui) and ui.hover and not ui.press and _inside(ui.sheet_box,*ui.pointer):
+        if _blend_menu(ui) and ui.image_cursor is None and ui.hover and not ui.press and _inside(ui.sheet_box,*ui.pointer):
             # Wheel scrolling can change the row beneath a stationary pointer.
             current=_find(*ui.pointer)[0]
             if current!=ui.hover:
@@ -6626,7 +8220,7 @@ def _redraw(context=None):
                 area.tag_redraw()
 
 
-def _later(fn,*,wait_for_grade=False,action=None):
+def _later(fn,*,wait_for_grade=False,action=None,wait_for_image=None):
     """Operators can't run from inside the gizmo's own handling of a click."""
     window, area, region = bpy.context.window, bpy.context.area, bpy.context.region
     origin=ui
@@ -6635,7 +8229,7 @@ def _later(fn,*,wait_for_grade=False,action=None):
         origin.pending_actions = {*getattr(origin,"pending_actions",()), action}
         if action == "copy_image":
             if getattr(origin, "copy_start", None) is None:
-                origin.copy_start = origin.anim.now()
+                origin.copy_start = origin.anim.motion_time()
             origin.copy_end = None
         area.tag_redraw()
     scene_id=bpy.context.scene.as_pointer() if action else None
@@ -6645,6 +8239,17 @@ def _later(fn,*,wait_for_grade=False,action=None):
     def run():
         global ui
         nonlocal copy_job
+        if wait_for_image:
+            try:
+                pending=wait_for_image()
+                if pending is None:return None
+                if pending:
+                    if time.perf_counter()<deadline:return .02
+                    ui=origin
+                    _say("Image still loading","Try again shortly.",error=True)
+                    return None
+            except ReferenceError:
+                return None
         if copy_job and copy_job[0].is_alive():
             _request_redraw(origin,origin.anim.now()+motion.WAKE_INTERVAL)
             return .012
@@ -6682,24 +8287,11 @@ def _undo_step():
     _later(lambda: bpy.ops.ed.undo_push(message="CryptoFiner"))
 
 
-FEEDBACK={
-"A01":("Compare enabled","Drag the divider to compare."),
-"A03":("Image copied to clipboard",""),
-"A04":("Could not copy image","Check clipboard access and retry."),
-"A05":("Image saved",""),
-"A06":("Could not save image","Choose a writable folder and retry."),
-"A07":("Sent to Photoshop",""),
-"A08":("Photoshop unavailable","Open Photoshop and try again."),
-"G09":("Preset applied",""),"G10":("Preset modified","Use Save As to keep a copy."),
-"G13":("Global and object effects reset",""),"G15":("Preset saved",""),
-"O07":("Adjustments applied",""),"O08":("Auto Match","All objects matched."),
-"O09":("Auto Match","Some objects matched."),"O10":("Auto Match","No matching objects."),
-"L04":("Effects cleared",""),"L15":("Object reset","")}
-
-
 def _feedback(code,message=None,detail=None):
-    text,hint=FEEDBACK[code]
-    _say(message or text,hint if detail is None else detail,code in {"A04","A06","A08"},code)
+    title, _, icon, _ = notices.EVENTS[code]
+    if code == "O09" and detail is None:
+        detail = "Some objects matched."
+    _say(message or title, detail or "", icon == "error", code)
 
 def _say(text,detail="",error=False,code=""):
     v=ui
@@ -6846,9 +8438,11 @@ def _notice_action(context,key):
     action=key[1]
     if action=="retry":
         action=key[2]
+    if action=="objects":
+        return _act(context,("tab",1))
     if ops.rendering() or ops.reading:
         return
-    if action in {"copy_image","save","compare","render_now","passes","match"}:
+    if action in {"copy_image","save","compare","render_now","passes","match","light_setup"}:
         _act(context,(action,))
     elif action=="add_mesh":
         bpy.ops.wm.call_menu(name="VIEW3D_MT_mesh_add")
@@ -6865,7 +8459,7 @@ def _notice_action(context,key):
         _act(context,("tab",1))
         ui.reveal="objects"
     elif action=="pick":
-        _later(lambda:bpy.ops.crypto_color.add_swatch("INVOKE_DEFAULT"))
+        _wheel_open(scene.crypto_color,key,None,adding=True)
     elif action=="read_masks":
         _later(bpy.ops.crypto_color.read_masks)
     elif action=="settings":
@@ -6896,14 +8490,150 @@ def _notice_action(context,key):
             _redraw()
 
 
+def _layer_action(scene, key):
+    settings = scene.crypto_color
+    base=key[2:]
+    owner=_owner(settings,base)
+    i=min(max(owner.layer_index,0),len(owner.layers)-1)
+    if i<0:return
+    action=key[1]
+    if action=="rename":
+        ui.target=(base+("layer:%d"%i,),"label")
+        _entry(owner.layers[i].label or owner.layers[i].paint.title(),"name",ui.target,("selectlayer",)+ui.target[0])
+        return
+    with props.mute_updates():
+        if action=="delete":
+            previous=drag_preview.before_delete(scene,owner,i)
+            layer=owner.layers[i]
+            removed=(base[1] if base[0]=="mask" else -1,i,layer.paint,layer.image.name if layer.image else "")
+            owner.layers.remove(i)
+            drag_preview.after_delete(scene,owner,previous)
+            i=max(0,i-1)
+        elif action=="copy":
+            data=ops.gradient_values(owner.layers[i])
+            data["label"]=(data["label"] or data["paint"].title())+" copy"
+            ops._set_gradient(owner.layers.add(),data)
+            i+=1
+            owner.layers.move(len(owner.layers)-1,i)
+        else:
+            dest=max(0,min(i+(1 if action=="up" else -1),len(owner.layers)-1))
+            owner.layers.move(i,dest)
+            i=dest
+        owner.layer_index=i
+    if action=="delete":_close_inspector()
+    else:_inspect(settings,base+("layer:%d"%i,))
+    ui.stop="color_a"
+    grade.request(scene,("delete",removed) if action=="delete" else None)
+    _undo_step()
+
+
+def _select_mask_source(context,value):
+    settings=context.scene.crypto_color
+    if settings.layer==value:return
+    settings.layer=value
+    _close_inspector()
+    if not getattr(grade.view_layer(context.scene,context.view_layer),PASS_PROPS[value]):
+        # Changing the selected matte never changes a user's pass flags.
+        _redraw()
+    elif ops.has_render(context.scene):_later(bpy.ops.crypto_color.read_masks)
+    else:_say("Press F12 to refresh the masks.")
+
+
+def _toggle_pass(context,kind):
+    scene=context.scene
+    if ops.rendering() or ops.reading:return
+    layer=grade.view_layer(scene,context.view_layer)
+    if kind=="uv_pass":
+        layer.use_pass_uv=not layer.use_pass_uv
+        layer.update_render_passes()
+    elif scene.render.engine!="CYCLES":return
+    elif kind=="shadow_pass":
+        if not scene.crypto_color.light_pass:return
+        cycles=layer.cycles
+        cycles.use_pass_shadow_catcher=not cycles.use_pass_shadow_catcher
+        layer.update_render_passes()
+    else:
+        settings=scene.crypto_color
+        settings.light_pass=not settings.light_pass
+    _undo_step()
+    _redraw()
+
+
+def _storage_action(settings,kind):
+    if ops.reading or ops.rendering():return
+    stamp=(settings.id_data.session_uid,ops.working_root(settings),ops.read_count,ops.working_owner(settings))
+    snapshot=ui.storage_snapshot
+    if ui.storage_stamp!=stamp or kind=="refresh_storage":
+        _scan_storage(ui,stamp)
+    elif kind=="confirm_cleanup" and ui.storage_confirm and snapshot:
+        _scan_storage(ui,stamp,snapshot[1])
+    else:
+        ui.storage_confirm=bool(kind=="clear_unused" and snapshot and snapshot[1])
+        ui.settings_reveal="storage"
+    _redraw()
+
+
 def _act(context, key):
     """A click finished on `key`."""
     scene = context.scene
     settings = scene.crypto_color
     kind = key[0]
+    if kind=="light_solo":return
     item = None
     if settings.index < len(settings.items):
         item = settings.items[settings.index]
+    if kind.startswith("selection_"):
+        if item is not None and key[1:3]==(settings.layer,item.name):
+            _selection_action(context,settings,item,key)
+        return
+    if kind=="open_settings":
+        _open_settings()
+        return
+    if kind=="close_settings":
+        if ui.settings_open:
+            _retire_hits(ui.settings_hits)
+            ui.settings_box=ui.settings_hits=ui.settings_reveal=None
+            ui.settings_open=ui.storage_confirm=False
+            ui.closing_settings=True
+            ui.anim.visibility("settings",False,motion.INSPECTOR)
+        return
+    if kind=="settings_fold":
+        ui.settings_folded=not ui.settings_folded
+        ui.hover=ui.tip=None
+        return
+    if kind=="advanced":
+        if item is not None and key[1:]==(settings.layer,item.name):
+            if not ui.advanced:_show_inspector("advanced",ui.closing_advanced)
+            ui.closing_advanced=None
+            ui.advanced=key[1:]
+        return
+    if kind=="close_advanced":
+        if ui.advanced:
+            _retire_hits(ui.advanced_hits)
+            ui.closing_advanced=ui.advanced
+            ui.advanced=ui.advanced_box=ui.advanced_hits=None
+            ui.advanced_folded=False
+            ui.anim.visibility("advanced",False,motion.INSPECTOR)
+        return
+    if kind=="light_list":
+        if ui.advanced==key[1:]:
+            ui.all_passes=None if ui.all_passes==ui.advanced else ui.advanced
+            ui.hover=ui.tip=None
+        return
+    if kind in {"light_setup","uv_pass","shadow_pass"}:
+        _toggle_pass(context,kind)
+        return
+    if kind in {"light_reset","light_toggle","light_color"}:
+        path=("light",*key[1:3])
+        target=_owner(settings,path)
+        if target is None or ui.advanced!=key[1:3]:return
+        if kind=="light_reset":_reset(scene,target,grade.LIGHT_FIELDS)
+        elif kind=="light_toggle":
+            if _wheel_active(ui) and ui.sheet[0][1:2]==("light_color",):_retire_sheet()
+            target.light_enabled=not target.light_enabled
+            _undo_step()
+        else:_wheel_open(settings,key,(path,"light_color_"+key[3]))
+        return
     if kind=="notice_action":
         return _notice_action(context,key)
     if (kind=="bg_enable" or key==("section","background") or (len(key)>1 and key[1]=="bg")) and ui.inspector:
@@ -6915,10 +8645,7 @@ def _act(context, key):
     if kind=="bg_enable":
         scene.ccb_preview.enabled=not scene.ccb_preview.enabled
         if not scene.ccb_preview.enabled:
-            _gpu.pop("bg_plan",None)
-            _gpu.pop("bg_front",None)
-            _gpu.pop("bg_buffer",None)
-            _gpu.pop("bg_stamp",None)
+            _clear_background_cache()
         _redraw()
         return
     if kind=="bg_type":
@@ -6928,8 +8655,9 @@ def _act(context, key):
         _menu(key,"Channel",[(q,q) for q in ("RGB","Red","Green","Blue")],ui.channel)
         return
     if kind=="level":
-        val=getattr(settings,key[1])
-        _entry("%.2f"%val if key[1]=="level_middle" else str(round(val*2.55)),"level",(("picture",),key[1]),key)
+        path=key[1:-1] or ("picture",)
+        val=getattr(_owner(settings,path),key[-1])
+        _entry(_level_text(key[-1], val),"level",(path,key[-1]),key)
         return
     if kind=="area_px":
         _entry(str(settings.min_pixels),"pixels",(("picture",),"min_pixels"),key)
@@ -6938,19 +8666,43 @@ def _act(context, key):
         _later(bpy.ops.crypto_color.open_folder)
         return
     if kind in {"dir_text","browse_dir"}:
-        _later(lambda:bpy.ops.crypto_color.browse_output("INVOKE_DEFAULT"))
+        if not ops.rendering() and not ops.reading:
+            _later(lambda:bpy.ops.crypto_color.browse_output("INVOKE_DEFAULT"))
         return
-    if kind=="compare_magnet":
-        _set_compare_magnet(context,not _compare_magnet(context))
+    if kind in {"compare_magnet","show_tooltips","reduce_motion"}:
+        _set_preference(context,kind,not getattr(_preferences(context),kind))
+        return
+    if kind=="mask_size":
+        selected=settings.min_pixels if settings.min_pixels in MASK_SIZES and not ui.custom_mask_size else None
+        _menu(key,"Minimum Mask Size",[*MASK_SIZES.items(),(None,"Custom")],selected)
+        return
+    if kind=="history_count":
+        _menu(key,"Keep Previous Renders",[(n,str(n)) for n in range(3)],settings.previous_count)
+        return
+    if kind=="storage_location":
+        default=settings.bl_rna.properties["out_dir"].default
+        label="Project Folder" if bpy.data.filepath else "Temporary"
+        _menu(key,"Working Files",[("project",label),("custom","Custom…")],
+              "project" if settings.out_dir==default else "custom")
+        return
+    if kind=="open_working":
+        _later(bpy.ops.crypto_color.open_working_folder)
+        return
+    if kind in {"refresh_storage","clear_unused","cancel_cleanup","confirm_cleanup"}:
+        _storage_action(settings,kind)
+        return
+    if kind=="filter_masks":
+        _open_settings()
+        _set_section_open("render_passes",True)
         return
     if kind=="interface_scale":
         _menu(key,"Interface Scale",[(v,f"{v}%") for v in SCALE_OPTIONS],_scale_percent(context))
         return
-    if kind=="matte_type":
-        _menu(key,"Cryptomatte",[(e.identifier,e.name) for e in settings.bl_rna.properties["layer"].enum_items],settings.layer)
+    if kind=="animation_speed":
+        _menu(key,"Animation Speed",SPEED_OPTIONS,_preferences(context).animation_speed)
         return
-    if kind=="preview":
-        _menu(key,"Preview",[(False,"Live"),(True,"Original")],settings.compare)
+    if kind=="matte_type":
+        _menu(key,"Mask Source",[(e.identifier,e.name) for e in settings.bl_rna.properties["layer"].enum_items],settings.layer)
         return
     if kind=="resetall":
         _factory_reset(scene)
@@ -6965,9 +8717,7 @@ def _act(context, key):
         index=key[2] if key[1]=="mask" else -1
         removed=tuple((index,i,g.paint,g.image.name if g.image else "")
                       for i,g in reversed(list(enumerate(owner.layers))))
-        muted=props.muted
-        props.muted=True
-        try:
+        with props.mute_updates():
             owner.layers.clear()
             owner.layer_index=0
             owner.stack_mode="PASS"
@@ -6976,37 +8726,19 @@ def _act(context, key):
             if key[1]=="mask":
                 owner.fill=0
                 owner.recipe=""
-        finally:props.muted=muted
         grade.request(scene,("delete",*removed) if removed else None)
         _undo_step()
+        return
+    if kind=="advanced_fold":
+        if _wheel_active(ui) and ui.sheet[0][1:2]==("light_color",):_retire_sheet()
+        ui.advanced_folded=not ui.advanced_folded
+        ui.hover=ui.tip=None
         return
     if kind=="side_fold":
         ui.side_folded=not getattr(ui,"side_folded",False)
         return
     if kind.startswith("wheel_") and _wheel_active(ui):
-        state=ui.sheet[3]
-        if kind=="wheel_add":
-            _wheel_add(settings,state)
-        elif kind=="wheel_fold":
-            state["folded"]=not state.get("folded",False)
-            state["options"]=False
-        elif kind=="wheel_mode":
-            state["options"]=not state["options"]
-        elif kind=="wheel_type":
-            ui.color_mode=state["mode"]=key[1]
-            state["options"]=False
-        elif kind=="wheel_pick":
-            if ui.pick is not None:_stop_pick()
-            else:_activate_pick(scene,("colorwheel",))
-        elif kind=="wheel_hex":
-            _entry(_hex(state["rgb"]),"wheel",(state,None),key)
-        elif kind=="wheel_channel":
-            i=key[1]
-            mode=state["mode"]
-            limit=_wheel_limit(mode,i)
-            value=state["alpha"] if i==3 else _wheel_channels(state)[i]*limit
-            _entry(str(round(value,2)),"wheel",(state,i),key)
-        return
+        return _wheel_action(scene, key)
     if kind=="dismiss":
         _retire_sheet()
         return
@@ -7076,9 +8808,8 @@ def _act(context, key):
     elif kind=="reset_image":
         g=_owner(settings,key[1:])
         if g:
-            props.muted=True
-            try:g.image_x,g.image_y,g.image_scale,g.image_rotation=0.,0.,100.,0.
-            finally:props.muted=False
+            with props.mute_updates():
+                g.image_x,g.image_y,g.image_scale,g.image_rotation=0.,0.,100.,0.
             grade.request(scene)
             _undo_step()
     elif kind in {"choice","inspector_choice"}:
@@ -7087,10 +8818,6 @@ def _act(context, key):
         if owner:
             prop=owner.bl_rna.properties[key[1]]
             _menu(key,prop.name,_choices(prop),getattr(owner,key[1]))
-    elif kind=="tint":
-        g=_owner(settings,key[1:])
-        g.tint_source=not g.tint_source
-        _undo_step()
     elif kind=="solidpick":
         _wheel_open(settings,key,(key[1:],"color_a"))
     elif kind=="image":
@@ -7115,42 +8842,7 @@ def _act(context, key):
             _inspect(settings,key[1:])
             ui.stop="color_a"
     elif kind=="layerop":
-        base=key[2:]
-        owner=_owner(settings,base)
-        i=min(max(owner.layer_index,0),len(owner.layers)-1)
-        if i<0:return
-        action=key[1]
-        if action=="rename":
-            ui.target=(base+("layer:%d"%i,),"label")
-            _entry(owner.layers[i].label or owner.layers[i].paint.title(),"name",ui.target,("selectlayer",)+ui.target[0])
-            return
-        props.muted=True
-        try:
-            if action=="delete":
-                previous=drag_preview.before_delete(scene,owner,i)
-                layer=owner.layers[i]
-                removed=(base[1] if base[0]=="mask" else -1,i,layer.paint,layer.image.name if layer.image else "")
-                owner.layers.remove(i)
-                drag_preview.after_delete(scene,owner,previous)
-                i=max(0,i-1)
-            elif action=="copy":
-                data=ops.gradient_values(owner.layers[i])
-                data["label"]=(data["label"] or data["paint"].title())+" copy"
-                ops._set_gradient(owner.layers.add(),data)
-                i+=1
-                owner.layers.move(len(owner.layers)-1,i)
-            else:
-                dest=max(0,min(i+(1 if action=="up" else -1),len(owner.layers)-1))
-                owner.layers.move(i,dest)
-                i=dest
-            owner.layer_index=i
-        finally:
-            props.muted=False
-        if action=="delete":_close_inspector()
-        else:_inspect(settings,base+("layer:%d"%i,))
-        ui.stop="color_a"
-        grade.request(scene,("delete",removed) if action=="delete" else None)
-        _undo_step()
+        _layer_action(scene, key)
     elif kind == "fold":
         ui.folded = not ui.folded
         ui.anim.track("main_fold",float(ui.folded),motion.INSPECTOR_OPEN)
@@ -7168,57 +8860,24 @@ def _act(context, key):
         _set_section_open(key[1],not ui.open.get(key[1],False))
         if context.area:context.area.tag_redraw()
     elif kind == "reset":
-        place = ("mask", settings.index) if key[1]=="mask_tune" else ("picture",)
-        section=key[1]
-        if section=="gradients":
-            return _act(context,("clearstack","picture"))
-        if section=="background":
-            scene.property_unset("ccb_preview")
-            if ui.edit==("bg",):ui.edit=None
-            for name in ("bg_buffer","bg_stamp","bg_front","bg_plan"):_gpu.pop(name,None)
-            _undo_step()
-            _redraw()
-            return
-        if section=="levels":grade.set_curve(scene,"")
-        if section in ("effects","settings"):
-            if section=="settings":
-                ui.clip=False
-                ui.clip_codes=None
-                _set_scale(context,DEFAULT_SCALE)
-                if not _compare_magnet(context):_set_compare_magnet(context,True)
-                if not _changed(settings,CONFIG_FIELDS):return
-            if section=="settings":ui.wipe=ui.wipe_pixels=None
-            for name in FX_FIELDS if section=="effects" else CONFIG_FIELDS:
-                settings.property_unset(name)
-            grade.request(scene)
-            _undo_step()
-            return
-        group=_marked(settings) if place[0]=="mask" else ()
-        if group:
-            if _batch_adjust(settings,((obj,k,obj.bl_rna.properties[k].default) for obj in group
-                                        for k,*_ in SECTION_SLIDERS[section])):_undo_step()
-        else:_reset(scene,_owner(settings,place),[spec[0] for spec in SECTION_SLIDERS[section]])
+        return _reset_section(context, key[1], item)
     elif kind == "clip":
         _toggle_clip(scene)
-    elif kind == "glare":
+    elif kind in {"glare","vignette_enabled"}:
         # Reuse the full frame across the switch and the first slider grab.
         # A cold switch must never allocate a new full-resolution replay here.
-        drag_preview.begin(context,ui,None,("picture",),adjustment="glare",ready_only=True)
+        drag_preview.begin(context,ui,None,("picture",),adjustment=kind,ready_only=True)
         if ui.drag_preview:
-            muted=props.muted
-            props.muted=True
-            try:settings.glare = not settings.glare
-            finally:props.muted=muted
+            with props.mute_updates():
+                setattr(settings,kind,not getattr(settings,kind))
             if drag_preview.adjust(scene,ui):
                 drag_preview.finish(scene,ui)
             else:
                 ui.drag_preview=None
                 grade.request(scene)
         else:
-            settings.glare = not settings.glare
+            setattr(settings,kind,not getattr(settings,kind))
         _undo_step()
-    elif kind=="glarehex":
-        _entry(_hex(settings.glare_tint),"hex",(("picture",),"glare_tint"),key)
     elif kind=="glarepick":
         _wheel_open(settings,key,(("picture",),"glare_tint"))
     elif kind == "resetmask" and item:
@@ -7281,12 +8940,17 @@ def _act(context, key):
             stop.position = 100.0 - stop.position
         _undo_step()
     elif kind == "gcolor":
-        place, color, _alpha = _palette_target(settings,key[1:-1])
+        path=key[1:-1]
+        place, color, _alpha = _palette_target(settings,path)
         owner=_owner(settings,place)
         setattr(owner,color,_colors(settings)[key[-1]])
         palette=settings.id_data.ccb_palette
         if palette.custom and palette.colors[key[-1]].alpha>=0:
             setattr(owner,_alpha,palette.colors[key[-1]].alpha)
+        if _wheel_active(ui):
+            fill=_owner(settings,path)
+            trigger=("solidpick",*path) if fill.paint=="SOLID" else ("stopcolor",*path,_chosen(fill))
+            _wheel_open(settings,trigger,(place,color),refresh=True)
         _undo_step()
     elif kind == "gpick":
         path,prop,_=_palette_target(settings,key[1:])
@@ -7302,7 +8966,6 @@ def _act(context, key):
     elif kind == "view":
         _menu(key,"View transform",[(e.identifier,e.name) for e in settings.bl_rna.properties["grade_view"].enum_items],settings.grade_view)
     elif kind == "compare":
-        if settings.compare:settings.compare=False
         if ui.wipe is not None or (ops.preview_source is not None and ops.owners_of(scene) is not None):
             _toggle_wipe(scene)
         else:
@@ -7361,16 +9024,13 @@ def _stored(prop,value):
 def _batch_adjust(settings,changes):
     # Apply one RNA transaction per pointer event. Let the compositor coalesce
     # consecutive updates rather than scheduling a render per object.
-    muted=props.muted
-    props.muted=True
     changed=False
-    try:
+    with props.mute_updates():
         for obj,prop,value in changes:
             if abs(getattr(obj,prop)-value)>1.e-7:
                 setattr(obj,prop,value)
                 changed=True
-    finally:props.muted=muted
-    if changed and not muted and not drag_preview.adjust(settings.id_data,ui):grade.request(settings.id_data)
+    if changed and not props.muted and not drag_preview.adjust(settings.id_data,ui):grade.request(settings.id_data)
     return changed
 
 
@@ -7446,7 +9106,7 @@ def _drag_slider(settings,key,x,fine):
         ui.slider_t+=(x-previous)/tw*(FINE if fine else 1.)
         ui.gesture.resist((ui.slider_t-min(1.,max(0.,ui.slider_t)))*tw)
         ui.gesture.edge_x=max(-1.,min(1.,2*ui.slider_t-1))
-        value=_ununit(ui.slider_t,low,high,d,fine)
+        value=_ununit(ui.slider_t,low,high,d,fine,dragging=True)
         # A typed value may lie past the track, it doesn't jump back at the first move.
         low, high = min(low, ui.press_value), max(high, ui.press_value)
         _set_slider(settings, key, min(max(_snap(value, fmt), low), high))
@@ -7490,8 +9150,8 @@ def _scrub_number(key):
 def _begin_panel_edit(context, key):
     # A default or legacy scene may have no compositor yet. Drawing the
     # editor must never change scene data or touch a running render.
-    if not key or key[0] in WINDOW_DRAGS or key[0] in {"side_fold","wheel_fold","fold","passes","install_update","dismiss_version","render_now","notice_action","section",
-                              "open_dir","tophotoshop","copy_image","save","compare"}:
+    if not key or key[0] in WINDOW_DRAGS or key[0] in {"advanced_fold","side_fold","wheel_fold","settings_fold","open_settings","close_settings","filter_masks","fold","passes","install_update","dismiss_version","render_now","notice_action","section",
+                              "open_dir","tophotoshop","copy_image","save","compare","selection_show","light_solo"}:
         return True
     scene=context.scene
     if grade.is_on(scene):
@@ -7505,7 +9165,7 @@ def _begin_panel_edit(context, key):
 
 def _key_slider(key):
     if key[0]=="amount":return ("slider",)+key[1:]+("opacity",)
-    if key[0]=="level":return ("slider","picture",key[1])
+    if key[0]=="level":return ("slider",)+(key[1:-1] or ("picture",))+(key[-1],)
     return ("slider",)+key[1:]
 
 
@@ -7520,7 +9180,7 @@ def _key_limits(key,data):
 
 def _nudge_value(prop,value,limits,direction,fine,coarse):
     low,high,digits=limits
-    step={"exposure":.1,"gamma":.05,"level_middle":.05,"offset":.01,
+    step={"exposure":.1,"gamma":.05,"level_middle":.05,"offset":.01,"curve_field":.01,
           "hue":.01,"feather":.1,"glare_threshold":.01}.get(prop.removeprefix("g_"),1.)
     quantum=10**-digits
     if fine:step=max(quantum,round(step*.1/quantum)*quantum)
@@ -7659,6 +9319,7 @@ class CCB_GT_panel(bpy.types.Gizmo):
         _here(context)
         if not _panel_ready(context):return -1
         x, y = location
+        if ui.pointer!=(x,y):ui.image_cursor=None
         if (ui.wipe is not None and ui.pointer!=(x,y) and
                 (_inside(ui.wipe_zone,x,y) or _inside(ui.wipe_zone,*ui.pointer))):
             context.area.tag_redraw()
@@ -7670,6 +9331,7 @@ class CCB_GT_panel(bpy.types.Gizmo):
             ui.over = ui.hover = None
             return 0
         key, data = _find(x, y)
+        if ui.image_cursor is not None and ui.sheet:key=("option",ui.image_cursor)
         if key == ("hline",):
             ui.line_t = data
             context.area.tag_redraw()
@@ -7686,9 +9348,19 @@ class CCB_GT_panel(bpy.types.Gizmo):
         if drop:
             if abs(x-drop[0])+abs(y-drop[1])>3:ui.drop_at=None
             elif key and key[0] in ("selectlayer","amount","choice","visible","more"):key=None
-        if key != ui.hover:
+        # A graph spans many pointer positions under a single hit key. Only
+        # offer help at rest, and retire it as soon as the user starts aiming.
+        moved_on_graph=(key==ui.hover==("graph",) and not ui.press and
+                        math.dist(ui.pointer,ui.graph_rest)>3*ui.overlay_scale)
+        if key != ui.hover or moved_on_graph:
             ui.hover = key
-            context.area.tag_redraw()
+            if key==("graph",):ui.graph_rest=ui.pointer
+            tip=_control_tip(key,context.scene.crypto_color) if not ui.press and _preferences(context).show_tooltips else None
+            waiting=getattr(ui,"tip_due",None) is not None
+            ui.tip=(key,tip) if tip else None
+            ui.tip_due=time.perf_counter()+motion.TIP_DELAY if tip else None
+            if tip:_schedule(_tip_tick,motion.TIP_DELAY)
+            if not (moved_on_graph and waiting):context.area.tag_redraw()
         elif key and key[0]=="wheel" and not ui.press:
             # The entire pad shares the grip key. Wake the spring only when
             # the pointer crosses the resting grip bounds used by _grip_box.
@@ -7715,7 +9387,7 @@ class CCB_GT_panel(bpy.types.Gizmo):
             ui.press = None
             context.area.tag_redraw()
             return {"RUNNING_MODAL"}
-        if ui.pick is not None and (_find(x,y)[0] or ("",))[0] not in {"pipette","wheel_pick"}:
+        if ui.pick is not None and (_find(x,y)[0] or ("",))[0] not in {"pipette","wheel_pick","selection_pick"}:
             _stop_pick()
         if _wheel_active(ui) and ui.sheet[3]["options"] and _find(x,y)[0] not in {
                 ("fold",),("wheel_mode",),("wheel_type","RGB"),("wheel_type","HSV"),("wheel_type","HSL")}:
@@ -7732,7 +9404,10 @@ class CCB_GT_panel(bpy.types.Gizmo):
         if ui.sheet and not _inside(ui.sheet_box,x,y) and _find(x,y)[0]!=("fold",):
             if _wheel_active(ui):
                 hit=_find(x,y)[0]
-                if hit not in {("side_drag",),("main_drag",),("side_fold",)} and not (hit and hit[0]=="pipette"):
+                if not hit or hit[0] not in {
+                        *WINDOW_DRAGS,"advanced_fold","side_fold","settings_fold","pipette",
+                        "light_color","selection_color","selection_swatch","glarepick","solidpick",
+                        "stopcolor","gcolor","gpick","gpoint","hstart","hend","hstop"}:
                     _retire_sheet()
                     ui.press=None
                     ui.stop_click=None,0,0,0
@@ -7770,10 +9445,15 @@ class CCB_GT_panel(bpy.types.Gizmo):
         ui.drop_at=None
         ui.press_version = ops.mask_map_version
         ui.press, ui.press_data, ui.mouse = key, data, (x, y)
+        ui.pass_gesture=None
+        if key and key[0]=="light_solo":
+            ui.pass_gesture=_PassGesture(ui,context.scene,key)
+            _schedule(_pass_hold_tick,motion.HOLD_DELAY)
+        if key and key[0]=="selection_show":ui.mask_pressed_at=time.perf_counter()
         if key and key[0]=="wheel":
             ui.pointer=ui.mouse
             ui.hover=key
-        ui.reset_latch=({h[0][1] for h in ui.hits if h[0][0]=="reset"}
+        ui.reset_latch=({h[0] for h in ui.hits if h[0][0] in {"reset","light_reset"}}
                         if key and key[0] in DRAG_KEYS else None)
         ui.press_at_xy=(x,y)
         if key and ("thumb",)+key in ui.button_keys:
@@ -7788,7 +9468,8 @@ class CCB_GT_panel(bpy.types.Gizmo):
         if key and key[0] in SWITCH_KEYS and data is not None:
             ui.switch_drag=(data[0],data[0],False)
             _kick_bubble(key,motion.SWITCH_GRAB_KICK,preset=motion.SWITCH_IMPULSE)
-        if key and (key[0] in {"gpoint","hstart","hend","hstop","gcolor","gpick","stopcolor","stoprow","amount"}
+        if key and (key[0] in {"gpoint","hstart","hend","hstop","gcolor","gpick","stopcolor","stoprow","amount",
+                               "selection_swatch","light_color"}
                     or _scrub_number(key)):
             _kick_bubble(key,42.)
         if key and key[0]=="tab":
@@ -7809,20 +9490,18 @@ class CCB_GT_panel(bpy.types.Gizmo):
             last,at,lx,ly=getattr(ui,"stop_click",(None,0,0,0))
             now=time.monotonic()
             ui.stop_click=(token,now,x,y)
-            if token==last and now-at<0.36 and abs(x-lx)+abs(y-ly)<10:
+            if _wheel_active(ui):
+                _wheel_open(settings,key,_point(path,which)[:2])
+            elif token==last and now-at<0.36 and abs(x-lx)+abs(y-ly)<10:
                 ui.stop_click=(None,0,0,0)
                 ui.press=None
                 ui.stop=which
                 _wheel_open(settings,key,_point(path,which)[:2])
                 return {"RUNNING_MODAL"}
         if key==("graph",):
-            try:
-                if not (_control_modifier(event) or event.alt):
-                    drag_preview.begin(context,ui,None,('picture',),adjustment='curves')
-            except (RuntimeError,ValueError,BufferError,MemoryError,ImportError) as exc:
-                ui.drag_preview=None
-                print('CryptoFiner curve preview unavailable:',exc)
-            if not _change_curve(context.scene,data,x,y,True,_control_modifier(event) or event.alt):ui.press=None
+            remove=_control_modifier(event) or event.alt
+            if not remove:_curve_begin_preview(context,data[5] if len(data)>5 else None)
+            if not _change_curve(context.scene,data,x,y,True,remove):ui.press=None
             context.area.tag_redraw()
             return {"RUNNING_MODAL"}
         # Separate hover identities still address the same preview property.
@@ -7833,9 +9512,7 @@ class CCB_GT_panel(bpy.types.Gizmo):
             _begin_drag_preview(context,settings,_owner(settings,path),path)
         else:_begin_fill_control(context,settings,control)
         if key and key[0] in WINDOW_DRAGS:
-            ui.press_value=(getattr(ui,"main_position",None) if key==("main_drag",) else
-                            getattr(ui,"side_position",None) if key==("side_drag",)
-                            else ui.sheet[3].get("position"))
+            ui.press_value=_window_position(key)
             if not hasattr(ui,"window_flights"):ui.window_flights={}
             if ui.window_flights.pop(key,None) is not None:_place_window(key,*data)
             ui.window_samples=[(ui.anim.now(),data[0],data[1])]
@@ -7862,8 +9539,10 @@ class CCB_GT_panel(bpy.types.Gizmo):
             ui.press_moved=False
             ui.uv_layer=g.as_pointer()
             ui.press_value=(g.image_x,g.image_y) if key[0]=="uvdrag" else (g.image_scale,g.image_rotation)
+        elif key and key[0]=="curve_field":
+            _curve_press(context.scene,key)
         elif key and (key[0]=="level" or _scrub_number(key)):
-            ui.scrub_owner=("picture",) if key[0]=="level" else key[1:-1]
+            ui.scrub_owner=key[1:-1] or ("picture",)
             ui.press_value=getattr(_owner(settings,ui.scrub_owner),key[-1])
             ui.press_moved=False
         elif key and key[0]=="amount":
@@ -7937,10 +9616,22 @@ class CCB_GT_panel(bpy.types.Gizmo):
 
     def modal(self, context, event, tweak):
         _here(context)
-        if ui.size_hidden:return {"CANCELLED"}
+        if ui.size_hidden:
+            if ui.pass_gesture:ui.press=ui.pass_gesture=ui.solo_status=None
+            return {"CANCELLED"}
         settings = context.scene.crypto_color
         x, y = event.mouse_region_x, event.mouse_region_y
         key = ui.press
+        if key and key[0] in {"light_solo","selection_show"} and event.type in {"ESC","WINDOW_DEACTIVATE","RIGHTMOUSE"}:
+            ui.press=ui.pass_gesture=ui.solo_status=None
+            context.area.tag_redraw()
+            return {"CANCELLED"}
+        if key and key[0]=="light_solo":
+            if ui.pass_gesture and event.type in {"MOUSEMOVE","INBETWEEN_MOUSEMOVE"}:
+                ui.pass_gesture.move(ui,y)
+            ui.mouse=(x,y)
+            context.area.tag_redraw()
+            return {"RUNNING_MODAL"}
         if key and key[0] in DRAG_KEYS and getattr(ui,"gesture",None) and (x,y)!=ui.mouse:
             ui.gesture.sample(key,x,y)
         if key and key[0]=="graph":
@@ -7964,9 +9655,10 @@ class CCB_GT_panel(bpy.types.Gizmo):
         elif key and key[0] in WINDOW_DRAGS:
             left,bottom,w,h,u=ui.press_data
             tx,ty=_window_bounds(context.region,u,left+x-ui.press_at_xy[0],bottom+y-ui.press_at_xy[1],w,h)
-            ui.window_samples.append((ui.anim.now(),tx,ty))
-            if len(ui.window_samples)>96:del ui.window_samples[:16]
-            _place_window(key,tx,ty,w,h,u)
+            if (tx,ty)!=ui.window_samples[-1][1:]:
+                ui.window_samples.append((ui.anim.now(),tx,ty))
+                if len(ui.window_samples)>96:del ui.window_samples[:16]
+                _place_window(key,tx,ty,w,h,u)
         elif key and key[0]=="wheel_channel" and _wheel_active(ui):
             dx=x-ui.press_at_xy[0]
             ui.press_moved|=abs(dx)>2
@@ -7979,6 +9671,8 @@ class CCB_GT_panel(bpy.types.Gizmo):
         elif key and key[0]=="wheel":_wheel_move(settings,key,x,y)
         elif key and key[0] in ("uvscale","uvrotate","uvdrag"):
             _move_uv(context,settings,key,x,y)
+        elif key and key[0]=="curve_field":
+            _curve_drag(context,key,x,event.shift)
         elif key and (key[0]=="level" or _scrub_number(key)):
             dx=x-ui.press_at_xy[0]
             ui.press_moved|=abs(dx)>2
@@ -8008,7 +9702,8 @@ class CCB_GT_panel(bpy.types.Gizmo):
             if ui.tab_moved:
                 ui.anim.aim_tab(_tab_position(x),dragging=True)
         elif key and key[0]=="selectlayer":
-            if abs(y-ui.press_at_xy[1])>max(3.,ui.press_data[1]*.07):ui.press_moved=True
+            if ui.press_data[-1]=="grip" and abs(y-ui.press_at_xy[1])>max(3.,ui.press_data[1]*.07):
+                ui.press_moved=True
             if ui.press_moved:
                 slot=_drag_target(y)
                 ui.gesture.resist(x-ui.press_at_xy[0],(slot-max(0,min(ui.drag_count-1,slot)))*ui.press_data[1])
@@ -8040,11 +9735,17 @@ class CCB_GT_panel(bpy.types.Gizmo):
     def exit(self, context, cancel):
         _here(context)
         key, ui.press = ui.press, None
+        gesture,ui.pass_gesture=ui.pass_gesture,None
+        if gesture:
+            ui.solo_status=None
+            gesture.release(context,key,cancel)
+            context.area.tag_redraw()
+            return
         drag,ui.row_drag=ui.row_drag,None
         switch_drag=getattr(ui,"switch_drag",None)
         ui.switch_drag=None
         state = getattr(ui,"drag_preview",None)
-        if state and state.get("control") and "released" not in state and key!=("graph",):
+        if state and state.get("control") and "released" not in state and (not key or key[0] not in {"graph","curve_field","light_solo","selection_show"}):
             if cancel:
                 if state['current'] is None:drag_preview.finish(context.scene,ui,request=False)
                 else:ui.drag_preview = None
@@ -8063,6 +9764,10 @@ class CCB_GT_panel(bpy.types.Gizmo):
             ui.gesture.sample(key,*ui.mouse,release=True)
         if key is None:
             return
+        if key[0]=="light_solo" or (key[0]=="selection_show" and
+                (cancel or time.perf_counter()-ui.mask_pressed_at>=motion.HOLD_DELAY)):
+            context.area.tag_redraw()
+            return
         if not cancel and ("thumb",)+key in ui.anim.hovered:
             _kick_bubble(("thumb",)+key,54.)
         if key[0]=="tab":
@@ -8078,28 +9783,13 @@ class CCB_GT_panel(bpy.types.Gizmo):
         _here(context)
         settings = context.scene.crypto_color
         if key==("graph",):
-            pending=ui.curve_scene
-            ui.curve_scene=None
-            if cancel:
-                if ui.curve_fallback:
-                    grade.set_curve(context.scene,ui.press_value)
-                    settings.curves=ui.curve_stored
-                ui.drag_preview=None
-            else:
-                value=json.dumps(ui.curve_data)
-                # A release can precede the timer. Bridge with the final pose,
-                # never a stale preview while the compositor catches up.
-                if pending and ui.drag_preview:
-                    drag_preview.adjust(context.scene,ui,curve=value)
-                if value!=ui.press_value or ui.curve_fallback:
-                    grade.set_curve(context.scene,value)
-                drag_preview.finish(context.scene,ui,request=False)
-                if value!=ui.press_value:_undo_step()
-            ui.curve_data=None
-            ui.curve_stored=None
-        elif key in {("side_drag",),("main_drag",)}:
+            _finish_curve(context.scene,cancel)
+            if cancel:ui.curve_selection=ui.curve_previous
+        elif key and key[0] in WINDOW_DRAGS and key!=("wheel_drag",):
             if cancel:
                 if key==("main_drag",):ui.main_position=ui.press_value
+                elif key==("advanced_drag",):ui.advanced_position=ui.press_value
+                elif key==("settings_drag",):ui.settings_position=ui.press_value
                 else:ui.side_position=ui.press_value
             else:_window_release(context.region,key)
         elif key==("wheel_drag",) and _wheel_active(ui):
@@ -8124,6 +9814,8 @@ class CCB_GT_panel(bpy.types.Gizmo):
                     if not cancel:_undo_step()
                     elif drag_uv:g.image_x,g.image_y=ui.press_value
                     else:g.image_scale,g.image_rotation=ui.press_value
+        elif key[0]=="curve_field":
+            _curve_release(context.scene,key,cancel)
         elif getattr(ui,"press_moved",False) and (key[0]=="level" or _scrub_number(key)):
             if cancel:setattr(_owner(settings,ui.scrub_owner),key[-1],ui.press_value)
             else:_undo_step()
@@ -8200,6 +9892,10 @@ class CCB_GT_panel(bpy.types.Gizmo):
             if owner is not None:
                 ui.slider_focus=key
                 ui.slider_owner=(context.scene.session_uid,owner.as_pointer(),ops.mask_map_version)
+        # A release can be the last UI event. Also wake when the compositor
+        # coalesces this request without sending another completion callback.
+        if ui.drag_preview and "released" in ui.drag_preview:
+            _schedule(_preview_idle_tick,.025)
         context.area.tag_redraw()
 
 
@@ -8226,7 +9922,7 @@ class CCB_GGT_panel(bpy.types.GizmoGroup):
         gizmo.use_draw_modal = True
 
 
-_SCROLL_FIELDS={"main":"scroll","side":"side_scroll","menu":"sheet_scroll","objects":"list_top"}
+_SCROLL_FIELDS={"main":"scroll","side":"side_scroll","settings":"settings_scroll","menu":"sheet_scroll","objects":"list_top"}
 
 
 def _scroll_target(channel,scope,current,limit,step,pixels,row=1.):
@@ -8234,7 +9930,7 @@ def _scroll_target(channel,scope,current,limit,step,pixels,row=1.):
     if native.ScrollView.api and not ui.press and limit>0:
         pos=ui.scroll_position
         if (not pos or pos.key!=key or pos.limit!=limit or pos.row!=row or pos.target!=current):
-            room={"main":ui.main_room,"side":ui.side_room,"menu":ui.menu_room,
+            room={"main":ui.main_room,"side":ui.side_room,"settings":ui.settings_room,"menu":ui.menu_room,
                   "objects":MASK_ROWS*row}[channel]
             pos=native.ScrollView(key,current,limit,row,max(1.,room))
         if pos.route():
@@ -8252,7 +9948,8 @@ def _scroll_offset(channel,target,limit,scope):
     key=(ui.region,"wheel",channel,scope)
     pos=ui.scroll_position
     if pos and pos.key==key:
-        if pos.target!=target or pos.limit!=limit or ui.press or ui.reveal:
+        reveal=ui.settings_reveal if channel=="settings" else ui.reveal
+        if pos.target!=target or pos.limit!=limit or ui.press or reveal:
             ui.scroll_position=None
         else:
             # Draw and hit-test the exact clip bounds, including elastic travel.
@@ -8327,20 +10024,27 @@ class CCB_OT_panel_scroll(bpy.types.Operator):
         pixels=self.pan_pixels
         if ui.sheet and _inside(ui.sheet_box,*ui.pointer):
             if _preset_confirmation(ui) or not ui.sheet_scroll_max:return _scroll_blocked()
-            if ui.sheet[0][0]=="image":ui.image_cursor=None
+            ui.image_cursor=None
             ui.sheet_scroll=_scroll_target("menu",ui.sheet[0],ui.sheet_scroll,ui.sheet_scroll_max,
                                           self.step*3,pixels,ui.sheet_row_height or 1)
         elif ui.sheet and not _wheel_active(ui):
             return _scroll_blocked()
-        elif _inside(ui.side_box,*ui.pointer):
-            if getattr(ui,"side_folded",False) or not ui.side_scroll_max:return _scroll_blocked()
-            ui.side_scroll=_scroll_target("side",ui.inspector,ui.side_scroll,ui.side_scroll_max,
-                                         self.step*42*ui.overlay_scale,pixels)
+        elif (tool:=_inspector_at(*ui.pointer)):
+            if tool is ui.advanced_box:return _scroll_blocked()
+            if tool is ui.settings_box:
+                if ui.settings_folded or not ui.settings_scroll_max:return _scroll_blocked()
+                ui.settings_reveal=None
+                ui.settings_scroll=_scroll_target("settings",None,ui.settings_scroll,ui.settings_scroll_max,
+                                                  self.step*42*ui.overlay_scale,pixels)
+            else:
+                if getattr(ui,"side_folded",False) or not ui.side_scroll_max:return _scroll_blocked()
+                ui.side_scroll=_scroll_target("side",ui.inspector,ui.side_scroll,ui.side_scroll_max,
+                                             self.step*42*ui.overlay_scale,pixels)
         elif ui.folded:return _scroll_blocked()
         elif (ui.tab=="mask" and len(context.scene.crypto_color.items)>MASK_ROWS
               and (hit:=_find(*ui.pointer)[0]) and hit[0] in ("mask", "mark", "eye", "object_tool", "list")):
             ui.list_top=_scroll_target("objects","mask",ui.list_top,len(context.scene.crypto_color.items)-MASK_ROWS,
-                                      self.step,pixels,40*ui.overlay_scale)
+                                      self.step,pixels,design.OBJECT_STEP*ui.overlay_scale)
         elif ui.scroll_max:
             ui.reveal=None
             ui.scroll=_scroll_target("main",ui.tab,ui.scroll,ui.scroll_max,self.step*40*ui.overlay_scale,pixels)
@@ -8354,12 +10058,6 @@ def _selected(context):
     return settings.items[settings.index] if settings.index < len(settings.items) else None
 
 
-def _target(context):
-    """The property group and colour the open dialog works on."""
-    path, prop = ui.target
-    return _owner(context.scene.crypto_color, path), prop
-
-
 class CCB_OT_enter_hex(bpy.types.Operator):
     bl_idname = "crypto_color.enter_hex"
     bl_label = "Mask Color"
@@ -8369,23 +10067,24 @@ class CCB_OT_enter_hex(bpy.types.Operator):
     value: bpy.props.StringProperty(name="Hex", description="Example: #FF0032")
 
     def invoke(self, context, event):
-        owner, prop = _target(context)
-        if owner is None:
-            return {"CANCELLED"}
-        self.value = _hex(getattr(owner, prop))
-        title = "Bloom Tint" if prop == "glare_tint" else self.bl_label
-        return context.window_manager.invoke_props_dialog(self, width=220, title=title)
-
-    def draw(self, context):
-        self.layout.activate_init = True  # the hex can be typed right away
-        self.layout.prop(self, "value")
+        if not context.region or not context.area or context.area.type!="IMAGE_EDITOR":return {"CANCELLED"}
+        _here(context)
+        if not _wheel_active(ui) or ui.entry:return {"CANCELLED"}
+        _act(context,("wheel_hex",))
+        return {"FINISHED"}
 
     def execute(self, context):
         code = self.value.strip().lstrip("#")
-        owner, prop = _target(context)
+        target=getattr(ui,"target",None)
+        if not target or len(target)!=2:return {"CANCELLED"}
+        path,prop=target
+        owner=_owner(context.scene.crypto_color,path)
+        field=owner.bl_rna.properties.get(prop) if owner is not None else None
+        if not field or field.subtype not in {"COLOR","COLOR_GAMMA"} or field.array_length!=3:
+            return {"CANCELLED"}
         try:
             rgb = ops.hex_color(code)
-            if owner is None or len(code) != 6:
+            if len(code) != 6:
                 raise ValueError
         except ValueError:
             self.report({"ERROR"}, "Enter six hexadecimal digits, e.g. #FF0032")
@@ -8414,7 +10113,11 @@ class CCB_OT_add_swatch(bpy.types.Operator):
                                         min=0,max=1,options={"SKIP_SAVE"})
 
     def invoke(self,context,event):
-        return context.window_manager.invoke_props_dialog(self)
+        if not context.area or context.area.type!="IMAGE_EDITOR" or not context.region:return {"CANCELLED"}
+        _here(context)
+        if not ui.box:return {"CANCELLED"}
+        _wheel_open(context.scene.crypto_color,("gpick",),None,adding=True)
+        return {"FINISHED"}
 
     def execute(self,context):
         if not _edit_palette(context.scene.crypto_color,"add",rgb=tuple(self.color)):
@@ -8425,7 +10128,7 @@ class CCB_OT_add_swatch(bpy.types.Operator):
 
 class CCB_OT_swatch_menu(bpy.types.Operator):
     bl_idname="crypto_color.swatch_menu"
-    bl_label="Palette Actions"
+    bl_label="Curve and Palette Actions"
     bl_options={"INTERNAL"}
 
     @classmethod
@@ -8437,7 +10140,11 @@ class CCB_OT_swatch_menu(bpy.types.Operator):
         if not _panel_ready(context) or ui.press or ui.sheet or ui.entry or ui.pick is not None:
             return {"PASS_THROUGH"}
         x,y=event.mouse_region_x,event.mouse_region_y
-        key,_=_find(x,y)
+        key,data=_find(x,y)
+        if key==("graph",):
+            _change_curve(context.scene,data,x,y,begin=True,remove=True)
+            context.area.tag_redraw()
+            return {"FINISHED"}
         if not key or key[0] not in {"gcolor","gpick"}:return {"PASS_THROUGH"}
         items=[("remove","Remove Color")] if key[0]=="gcolor" else []
         if context.scene.ccb_palette.custom:items.append(("restore","Reset Palette"))
@@ -8524,8 +10231,7 @@ class CCB_OT_choose(bpy.types.Operator):
             base=ui.layer_base
             owner=_owner(settings,base)
             if owner is None:return {"CANCELLED"}
-            props.muted=True
-            try:
+            with props.mute_updates():
                 g=owner.layers.add()
                 g.paint=self.value
                 g.enabled=True
@@ -8533,8 +10239,6 @@ class CCB_OT_choose(bpy.types.Operator):
                 g.mode="NORMAL"
                 owner.layer_index=len(owner.layers)-1
                 path=base+("layer:%d"%owner.layer_index,)
-            finally:
-                props.muted=False
             _inspect(settings,path)
             if base[0]=="mask":ui.scroll=0
         else:
@@ -8546,12 +10250,8 @@ class CCB_OT_choose(bpy.types.Operator):
                 return {"CANCELLED"}
             if prop == "paint" and path[0] != "bg":
                 # The request below synchronizes this change after _inspect.
-                was_muted = props.muted
-                props.muted = True
-                try:
+                with props.mute_updates():
                     owner.paint = self.value
-                finally:
-                    props.muted = was_muted
             else:
                 setattr(owner,prop,self.value)
             if prop=="fill_type":
@@ -8591,20 +10291,76 @@ class CCB_OT_choose_camera(bpy.types.Operator):
         return {"FINISHED"}
 
 
+def _format_items(prop,formats=None):
+    items=bpy.types.ImageFormatSettings.bl_rna.properties[prop].enum_items
+    names=formats if formats is not None else items.keys()
+    return [(key,items[key].name,items[key].description) for key in names if key in items]
+
+
+_IMAGE_FORMATS=_format_items("file_format",ops.EXPORT_EXTENSIONS)
+_IMAGE_MODES=(("BW","BW","Grayscale",1),("RGB","RGB","Color",2),("RGBA","RGBA","Color with alpha",3))
+_IMAGE_DEPTHS=(("8","8","8 bits per channel",8),("16","16","16 bits per channel",16))
+_EXR_DEPTHS=(("16","Float (Half)","16-bit floating point",16),("32","Float (Full)","32-bit floating point",32))
+_TIFF_CODECS=_format_items("tiff_codec")
+_EXR_CODECS=_format_items("exr_codec",("NONE","ZIP","PIZ","ZIPS","RLE"))
+
+
 class CCB_OT_save_as(bpy.types.Operator):
-    """Choose one PNG without redirecting the project's mask or PSD folder."""
+    """Use Blender's file browser without editing the project's Render Output."""
     bl_idname="crypto_color.save_as"
-    bl_label="Save PNG"
+    bl_label="Save As Image"
     filepath:bpy.props.StringProperty(subtype="FILE_PATH",options={"SKIP_SAVE"})
-    filter_glob:bpy.props.StringProperty(default="*.png",options={"HIDDEN"})
+    filter_image:bpy.props.BoolProperty(default=True,options={"HIDDEN"})
     check_existing:bpy.props.BoolProperty(default=True,options={"HIDDEN"})
+    hide_props_region:bpy.props.BoolProperty(default=False,options={"HIDDEN"})
+
+    def _format_changed(self,context):
+        self.color_depth="32" if self.file_format in ops.LINEAR_FORMATS else (
+            "16" if self.file_format in {"TIFF","PNG"} else "8")
+        self.color_mode="RGB" if self.file_format in {"JPEG","HDR","BMP"} else "RGBA"
+
+    def _depths(self,context):
+        if self.file_format=="OPEN_EXR":return _EXR_DEPTHS
+        if self.file_format=="HDR":return _EXR_DEPTHS[1:]
+        if self.file_format in {"PNG","TIFF"}:return _IMAGE_DEPTHS
+        return _IMAGE_DEPTHS[:1]
+
+    def _modes(self,context):
+        return _IMAGE_MODES[:2] if self.file_format in {"JPEG","HDR","BMP"} else _IMAGE_MODES
+
+    file_format:bpy.props.EnumProperty(name="File Format",items=_IMAGE_FORMATS,default="PNG",
+                                        update=_format_changed,options={"SKIP_SAVE"})
+    color_mode:bpy.props.EnumProperty(name="Color",items=_modes,default=3,options={"SKIP_SAVE"})
+    color_depth:bpy.props.EnumProperty(name="Color Depth",items=_depths,default=16,options={"SKIP_SAVE"})
+    compression:bpy.props.IntProperty(name="Compression",default=10,min=0,max=100,subtype="PERCENTAGE")
+    quality:bpy.props.IntProperty(name="Quality",default=95,min=0,max=100,subtype="PERCENTAGE")
+    tiff_codec:bpy.props.EnumProperty(name="Compression",items=_TIFF_CODECS,default="DEFLATE")
+    exr_codec:bpy.props.EnumProperty(name="Codec",items=_EXR_CODECS,default="ZIP")
+    omit_background:bpy.props.BoolProperty(name="Save without BG Override",default=False,options={"SKIP_SAVE"})
+
+    def draw(self,context):
+        layout=self.layout
+        layout.use_property_split=True
+        layout.use_property_decorate=False
+        layout.prop(self,"file_format")
+        layout.prop(self,"color_mode",expand=True)
+        if len(self._depths(context))>1:
+            layout.prop(self,"color_depth",expand=True)
+        setting={"PNG":"compression","JPEG":"quality","WEBP":"quality",
+                 "TIFF":"tiff_codec","OPEN_EXR":"exr_codec"}.get(self.file_format)
+        if setting:layout.prop(self,setting)
+        if self.file_format in ops.LINEAR_FORMATS:
+            layout.label(text="Scene-linear image",icon="INFO")
+            if output.active(context.scene):
+                layout.label(text="BG Override uses display colors")
+                layout.prop(self,"omit_background")
 
     def invoke(self,context,event):
-        folder=bpy.path.abspath(context.scene.crypto_color.out_dir)
-        if not os.path.isdir(folder):
-            folder=os.path.dirname(bpy.data.filepath) or os.path.expanduser("~")
-        stem=os.path.splitext(bpy.path.basename(bpy.data.filepath))[0] or "render"
-        self.filepath=os.path.join(folder,stem+time.strftime("_%H%M%S.png"))
+        self.filepath=ops._graded_path(context.scene)
+        try:
+            os.makedirs(os.path.dirname(self.filepath),exist_ok=True)
+        except OSError:
+            self.filepath=os.path.join(os.path.expanduser("~"),os.path.basename(self.filepath))
         self.origin=ui
         self.source=(context.scene.session_uid,ops.read_count)
         context.window_manager.fileselect_add(self)
@@ -8612,7 +10368,7 @@ class CCB_OT_save_as(bpy.types.Operator):
 
     def check(self,context):
         if not self.filepath or not os.path.basename(self.filepath):return False
-        path=bpy.path.ensure_ext(self.filepath,".png")
+        path=ops.export_path(self.filepath,self.file_format)
         if path==self.filepath:return False
         self.filepath=path
         return True
@@ -8630,29 +10386,47 @@ class CCB_OT_save_as(bpy.types.Operator):
                 _say("Preview still updating","Try again shortly.",error=True,code="save")
                 return {"CANCELLED"}
             try:
-                if "FINISHED" in bpy.ops.crypto_color.save_graded(filepath=self.filepath):
-                    _feedback("A05",detail=os.path.basename(ops.last_saved))
-                    return {"FINISHED"}
-            except (RuntimeError,OSError):
-                pass
-            _feedback("A06")
-            return {"CANCELLED"}
+                path=ops.save_graded(context.scene,self.filepath,self)
+            except (RuntimeError,OSError,TypeError,ValueError,MemoryError) as error:
+                _feedback("A06",detail=str(error) or None)
+                return {"CANCELLED"}
+            _feedback("A05",detail=os.path.basename(path))
+            return {"FINISHED"}
         finally:
             ui=previous
 
 
+class CCB_OT_open_working_folder(bpy.types.Operator):
+    bl_idname="crypto_color.open_working_folder"
+    bl_label="Open Working Folder"
+    bl_options={"INTERNAL"}
+
+    def execute(self,context):
+        folder=ops.working_root(context.scene.crypto_color)
+        try:
+            os.makedirs(folder,exist_ok=True)
+            return bpy.ops.wm.path_open(filepath=folder)
+        except (OSError,RuntimeError) as error:
+            self.report({"ERROR"},str(error))
+            return {"CANCELLED"}
+
+
 class CCB_OT_browse_output(bpy.types.Operator):
     bl_idname="crypto_color.browse_output"
-    bl_label="Choose Output Directory"
+    bl_label="Choose Working Folder"
     directory:bpy.props.StringProperty(subtype="DIR_PATH")
     filter_folder:bpy.props.BoolProperty(default=True,options={"HIDDEN"})
     def invoke(self,context,event):
-        self.directory=bpy.path.abspath(context.scene.crypto_color.out_dir)
+        self.directory=ops.working_root(context.scene.crypto_color)
+        self.scene_id=context.scene.session_uid
         context.window_manager.fileselect_add(self)
         return {"RUNNING_MODAL"}
     def execute(self,context):
-        if not self.directory:return {"CANCELLED"}
+        if (not self.directory or ops.rendering() or ops.reading
+                or getattr(self,"scene_id",context.scene.session_uid)!=context.scene.session_uid):
+            return {"CANCELLED"}
         context.scene.crypto_color.out_dir=self.directory
+        _undo_step()
         _redraw()
         return {"FINISHED"}
 
@@ -8679,7 +10453,7 @@ class CCB_OT_load_image(bpy.types.Operator):
             g.image=candidate
             ui.upload_error=None
             _inspect(context.scene.crypto_color,getattr(self,"target_path",ui.target[0]))
-        except (RuntimeError,ValueError,OSError) as err:
+        except (RuntimeError,ValueError,OSError):
             ui.upload_error=getattr(self,"target_path",ui.target[0])
             _redraw()
             return {"CANCELLED"}
@@ -8688,29 +10462,37 @@ class CCB_OT_load_image(bpy.types.Operator):
 
 
 classes = (CCB_OT_slider_key,CCB_Swatch,CCB_Palette,CCB_OT_add_swatch,CCB_OT_swatch_menu,CCB_PreviewColor,CCB_PreviewBG,CCB_OT_choose_camera,CCB_OT_save_as,CCB_OT_browse_output,CCB_OT_edit_field,CCB_OT_load_image,CCB_OT_choose,CCB_GT_panel, CCB_GGT_panel, CCB_OT_panel_scroll, CCB_OT_enter_hex,
-           CCB_OT_stop_remove, CCB_OT_pick_cancel, CCB_OT_apply_to_marked, CCB_OT_image_key)
+           CCB_OT_stop_remove, CCB_OT_pick_cancel, CCB_OT_apply_to_marked, CCB_OT_image_key,CCB_OT_inspect,
+           CCB_OT_clipping,CCB_OT_open_working_folder)
+
+
+def _clear_mask_textures():
+    # Keep reusable programs, discard textures and keys tied to the old render.
+    for key in ("mask_texture", "mask_version", "selection_masks", "selection_coverage", "light_inputs"):
+        _gpu.pop(key, None)
 
 
 @persistent
 def _on_load(*_):
     """What the panel remembers is about the file before."""
     global _preview_focus_region
-    _gpu.pop("selection_masks",None)
+    _clear_mask_textures()
     ui.sweeps=()
     _preview_focus_region=None
     ui.slider_focus=None
-    ui.edit = ui.over = ui.hover = ui.press = ui.pick = ui.clip_codes = ui.wipe = ui.wipe_pixels = None
+    ui.edit = ui.over = ui.hover = ui.press = ui.pick = ui.clip_codes = None
+    ui.pass_gesture=ui.solo_status=None
+    _clear_compare(ui)
     ui.clip = False
+    ui.custom_mask_size=ui.storage_confirm=False
+    ui.storage_request=ui.storage_stamp=ui.storage_snapshot=None
     _sleep_animation()
     ui.scroll_position=None
     if native.ScrollView.api:native.ScrollView.api.cf_scroll_clear()
     ui.anim.reset()
     ui.row_springs={}
     ui.button_keys=set()
-    _gpu.pop("bg_plan",None)
-    _gpu.pop("bg_front",None)
-    _gpu.pop("bg_buffer",None)
-    _gpu.pop("bg_stamp",None)
+    _clear_background_cache()
     ui.uv_frame=None
     ui.tab = "picture"
     ui.drag_preview = None
@@ -8725,6 +10507,11 @@ def _on_load(*_):
     ui.drawn_size=None
     ui.presented=None
     _close_inspector()
+    ui.advanced=ui.closing_advanced=ui.advanced_box=ui.advanced_hits=None
+    ui.advanced_folded=False
+    ui.settings_open=ui.closing_settings=ui.settings_folded=False
+    ui.settings_box=ui.settings_hits=ui.settings_reveal=None
+    ui.settings_scroll=ui.settings_scroll_max=0.
     ui.closing_side=ui.highlight=ui.last_sheet=ui.fading_sheet=ui.swap_state=None
     ui.entry=ui.exiting=ui.gesture=ui.adjustments=None
     ui.sheet=ui.blend_bridge=ui.blend_shown=None
@@ -8765,6 +10552,8 @@ def register():
     keyconfig = bpy.context.window_manager.keyconfigs.addon
     if keyconfig:  # there is none without a window
         keymap = keyconfig.keymaps.new(name="Image", space_type="IMAGE_EDITOR")
+        _keys.append((keymap,keymap.keymap_items.new("crypto_color.inspect","H","PRESS",head=True)))
+        _keys.append((keymap,keymap.keymap_items.new("crypto_color.toggle_clipping","J","PRESS",shift=True,head=True)))
         # Frames runs before Image. Poll restricts this override to the focused editor.
         frames=keyconfig.keymaps.new(name="Frames")
         for key in ("LEFT_ARROW","RIGHT_ARROW","RET","NUMPAD_ENTER","ESC","LEFTMOUSE","RIGHTMOUSE"):
@@ -8796,11 +10585,11 @@ def register():
 def unregister():
     global _preview_focus_region
     native.ScrollView.stop()
-    _gpu.pop("selection_masks",None)
+    _clear_mask_textures()
     _preview_focus_region=None
     _pending_images.clear()
     _menu_textures.clear()
-    for tick in (_fade_tick, _hover_tick, _animate,_blink,_curve_tick,_preview_idle_tick,_start_image_previews):
+    for tick in (_fade_tick, _hover_tick, _tip_tick, _pass_hold_tick, _animate,_blink,_curve_tick,_preview_idle_tick,_start_image_previews):
         if bpy.app.timers.is_registered(tick):
             bpy.app.timers.unregister(tick)
     _sleep_animation()

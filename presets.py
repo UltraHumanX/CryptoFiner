@@ -18,7 +18,8 @@ from . import grade, ops, props
 DEFAULT_FOLDER = os.path.expanduser("~/Desktop/Development/color presets")
 LOOK_VALUES = ("grain","g_exposure", "g_temperature", "g_tint", "g_brightness", "g_contrast", "g_gamma",
                "g_offset", "g_hue", "g_saturation", "g_highlights", "g_shadows", "g_whites", "g_blacks",
-               "level_black", "level_white", "level_middle", "vignette", "vignette_size", "vignette_soft",
+               "level_black", "level_white", "level_middle", "vignette_enabled",
+               "vignette", "vignette_size", "vignette_soft",
                "glare", "glare_strength", "glare_threshold", "glare_size", "glare_saturation", "glare_tint",
                "curves")
 
@@ -93,8 +94,8 @@ def _plain(values):
     for key, value in values.items():
         if isinstance(value, dict):
             out[key] = _plain(value)
-        elif key in ("stops","layers"):
-            out[key] = [_plain(stop) for stop in value]
+        elif key in ("stops", "layers", "selections"):
+            out[key] = [_plain(record) for record in value]
         elif isinstance(value, (str, bool, int, float)):
             out[key] = value
         else:
@@ -140,7 +141,10 @@ def _validate_gradient(data):
     if not isinstance(data, dict):
         raise ValueError("Expected a fill")
     for key, value in data.items():
-        if key in ops.GRADIENT_VALUES or key == "fade":
+        if key == "tint_source":
+            if type(value) is not bool:
+                raise ValueError("Invalid " + key)
+        elif key in ops.GRADIENT_VALUES or key == "fade":
             _validate_field(props.CCB_Gradient, key, value)
         elif key in ("image_path", "image_name"):
             if not isinstance(value, str) or "\0" in value:
@@ -179,6 +183,11 @@ def _validate(values, look):
         raise ValueError("Expected a preset object")
     values.pop("g_vibrance", None)
     values.pop("vibrance", None)
+    if not look:
+        # Older recipes supplied gains without a separate mute flag.
+        for key in grade.LIGHT_PASSES:
+            if "light_" + key in values:
+                values.setdefault("light_muted_" + key, False)
     owner = props.CCB_Settings if look else props.CCB_Mask
     gradients = []
     for key, value in values.items():
@@ -186,6 +195,17 @@ def _validate(values, look):
             if not isinstance(value, list):
                 raise ValueError("Expected a list of layers")
             gradients.extend(value)
+        elif not look and key == "selection_index":
+            _validate_field(owner, key, value)
+        elif not look and key == "selections":
+            from . import selection_colors
+            if not isinstance(value, list) or len(value) > selection_colors.LIMIT:
+                raise ValueError("Invalid selection colors")
+            for rule in value:
+                if not isinstance(rule, dict) or set(rule) != set(selection_colors.FIELDS):
+                    raise ValueError("Incomplete selection color")
+                for field, part in rule.items():
+                    _validate_field(props.CCB_SelectionColor, field, part)
         elif key in ("grad1", "grad2") or (not look and key == "ramp"):
             gradients.append(value)
         elif key in (LOOK_VALUES if look else ops.MASK_VALUES) or key in (
@@ -275,6 +295,8 @@ class CCB_OT_apply_preset(bpy.types.Operator):
             _validate(values, self.kind == "LOOK")
             if self.kind == "LOOK":
                 values.setdefault("grain",0.)
+                if "vignette" in values:
+                    values.setdefault("vignette_enabled", values["vignette"] != 0)
                 curves = values.pop("curves", "")
                 snapshots.append((settings, dict(_plain(_look_values(settings)), look=settings.look)))
                 ops._set_mask_values(settings, values)
@@ -299,7 +321,7 @@ class CCB_OT_apply_preset(bpy.types.Operator):
         except (TypeError, AttributeError, ValueError, KeyError, RuntimeError, OSError, OverflowError) as e:
             props.muted = True
             for target, original in snapshots:
-                curve = original.pop("curves", None)
+                curve = original.pop("curves", None) if target == settings else None
                 ops._set_mask_values(target, original)
                 if curve is not None:
                     grade.set_curve(context.scene, curve, refresh=False)

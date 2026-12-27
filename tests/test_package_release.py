@@ -7,7 +7,7 @@ import zipfile
 
 root = Path(__file__).resolve().parents[1]
 sys.path.insert(0, str(root))
-from tools.catalog import catalog, runtime_sections
+from tools.catalog import MSVC_SECTIONS, catalog, runtime_sections
 
 
 def verify(version, data):
@@ -22,13 +22,19 @@ def check(path):
     version = tomllib.loads(files["blender_manifest.toml"].decode())["version"]
     verify(version, data)
     original = (root / "cf310.dll").read_bytes()
-    assert runtime_sections(original, stripped=False) == runtime_sections(
-        files["cf310.dll"], stripped=True)
+    sections = runtime_sections(original, stripped=False)
+    assert sections == runtime_sections(files["cf310.dll"], stripped=True)
+    unstripped = original
+    if sections.keys() == MSVC_SECTIONS:
+        assert files["cf310.dll"] == original
+        # MSVC already omits the COFF symbol table. Simulate a nonzero symbol count.
+        count = int.from_bytes(original[60:64], "little") + 16
+        unstripped = original[:count] + b"\x01" + original[count+1:]
     for name, blob in files.items():
         if name != "cf310.dll":
             assert blob == (root / name).read_bytes().replace(b"\r\n", b"\n")
     for name, value in (("debug.log", b"log"), ("panel.py", None),
-                        ("cf310.dll", original), ("cf310.dll", files["cf310.dll"] + b"junk"),
+                        ("cf310.dll", unstripped), ("cf310.dll", files["cf310.dll"] + b"junk"),
                         ("__init__.py", b"bl_info = {'version': (0,0,0)}")):
         altered = io.BytesIO()
         with zipfile.ZipFile(altered, "w") as archive:

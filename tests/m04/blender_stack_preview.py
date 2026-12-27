@@ -2,6 +2,7 @@
 import os
 import hashlib
 import sys
+import tempfile
 import time
 from pathlib import Path
 import numpy as np
@@ -15,20 +16,30 @@ def check_outputs(scene, image, item):
     bpy, ops, p = f.bpy, f.ops, f.p
     from importlib import import_module
     clip = import_module(f.addon.__name__+".clipboard_image")
-    folder = Path(ops.out_dir(f.settings))
+    folder = Path(ops.working_root(f.settings))
     tree = f.grade.tree_of(scene)
     links = [n for n in tree.nodes if n.type=="IMAGE" and n.image==image]
     assert len(links)>=len(item.layers), len(links)
     assert all(g.image==image for g in item.layers) and tuple(image.size)==(6622,3157)
-    def digest(path):
+    def digest(path, *, live=True):
         source=bpy.data.images.load(str(path),check_existing=False)
         try:
             assert tuple(source.size)==(2000,2000)
             pixels=np.empty(len(source.pixels),np.float32)
             source.pixels.foreach_get(pixels)
+            if live and os.getenv("CF_FRAMES"):
+                target=Path(os.environ["CF_FRAMES"])/("export-"+Path(path).stem+".npy")
+                if not target.exists():
+                    np.save(target,pixels.reshape(2000,2000,4))
             return hashlib.sha256(pixels).hexdigest()
         finally:
             bpy.data.images.remove(source)
+    if hasattr(f, "fixed_input"):
+        viewer = ops.graded_image()
+        pixels = np.empty((2000, 2000, 4), np.float32)
+        viewer.pixels.foreach_get(pixels.ravel())
+        fixed, changed = f.fixed_input("export-viewer", pixels)
+        del pixels
     saved=folder/"test-save.png"
     assert bpy.ops.crypto_color.save_graded(filepath=str(saved))=={"FINISHED"}
     sent=[]
@@ -39,7 +50,7 @@ def check_outputs(scene, image, item):
     finally:
         ops.run_in_photoshop=original
     assert len(sent)==1 and sent[0].is_file()
-    captured=[digest(saved),digest(folder/"graded.png")]
+    captured=[digest(saved),digest(sent[0].parent/"graded.png")]
     if sys.platform=="win32":
         viewer=ops.graded_image()
         assert p._raw_viewer(scene,viewer) and not f.addon.output.active(scene)
@@ -61,15 +72,34 @@ def check_outputs(scene, image, item):
             assert time.monotonic()<deadline
             yield .05
     viewer=ops.graded_image()
-    for path,fast in ((saved,True),(folder/"graded.png",False)):
+    for path,fast in ((saved,True),(sent[0].parent/"graded.png",False)):
         ops._save_render(viewer,scene,str(path),"PNG16",fast=fast)
-    assert captured==[digest(saved),digest(folder/"graded.png")]
+    assert captured==[digest(saved),digest(sent[0].parent/"graded.png")]
     if sys.platform=="win32":
         pixels=np.empty(len(viewer.pixels),np.float32)
         viewer.pixels.foreach_get(pixels)
         assert copied==clip.encode(pixels.reshape(2000,2000,4),[])
         f.result["copy_original"]=True
+    f.result["output_pixels"] = captured
     f.result.update(save_original=True,photoshop_payload=True)
+    if hasattr(f, "fixed_input"):
+        control = f.result["export_control"] = dict(viewer_changed=changed, pixels=[])
+        proxy = bpy.data.images.new("Export control", width=2000, height=2000,
+                                    alpha=True, float_buffer=True)
+        try:
+            proxy.alpha_mode = "PREMUL"
+            proxy.pixels.foreach_set(fixed.ravel())
+            proxy.update()
+            check = np.empty_like(fixed)
+            proxy.pixels.foreach_get(check.ravel())
+            np.testing.assert_array_equal(check, fixed)
+            with tempfile.TemporaryDirectory() as temp:
+                for fast in (True, False):
+                    path = Path(temp) / ("save.png" if fast else "send.png")
+                    ops._save_render(proxy, scene, str(path), "PNG16", fast=fast)
+                    control["pixels"].append(digest(path, live=False))
+        finally:
+            bpy.data.images.remove(proxy)
 
 
 def exercise():
@@ -161,12 +191,19 @@ def exercise():
         yield .35
         generation = f.grade._compositing["started"]
         images = []
+        hover_ms = []
         for mode in ("MULTIPLY","SCREEN"):
             option = next(k for k,*_ in ui.hits if k[0]=="option" and ui.sheet[2][k[1]][0]==mode)
-            f.g.test_select(None,f.ctx,f.hit(option))
-            f.area.tag_redraw()
-            yield .18
-            assert ui.blend_shown and ui.blend_shown[:2]==(key,mode)
+            begin = time.monotonic()
+            ui.keep_hover = time.perf_counter()+2
+            while not (ui.blend_shown and ui.blend_shown[:2]==(key,mode)):
+                assert time.monotonic()-begin < 1, (count,paint,mode,ui.hover,
+                    getattr(ui,"blend_failed",False),f.grade.busy(),list(d._ready))
+                if ui.hover != option:
+                    f.g.test_select(None,f.ctx,f.hit(option))
+                f.area.tag_redraw()
+                yield .01
+            hover_ms.append(round(1000*(time.monotonic()-begin),2))
             replay = ui.blend_shown[2]
             assert replay["stationary_tex"] is atlas
             images.append(np.array(replay["output"].read(),dtype=np.float32,copy=True))
@@ -181,26 +218,47 @@ def exercise():
         assert ui.drag_preview and ui.drag_preview["stationary_tex"] is atlas
         original = layer.opacity
         frames = []
-        ticks = []
+        inputs = {}
+        intervals = []
+        requested = 0
         try:
-            for i in range(32):
-                last = d.draws
-                p._set_fill_value(st,path,layer,"opacity",20+(i*17)%65)
-                if paint=="IMAGE":
-                    p._set_fill_value(st,path,layer,"image_x",10*np.sin(i*.27))
-                f.area.tag_redraw()
-                yield .007
-                if d.draws != last:
-                    ticks.append(time.perf_counter())
-                assert ui.drag_preview and ui.drag_preview["stationary_tex"] is atlas
-            assert len(ticks)>5, len(ticks)
-            for opacity in (20,85):
-                p._set_fill_value(st,path,layer,"opacity",opacity)
+            x0, y0 = layer.image_x, layer.image_y
+            for index, opacity in enumerate((20,85,original)):
+                begin = layer.opacity
+                steps = (72, 84, 24)[index]
+                requested += steps
+                previous = time.perf_counter()
+                for i in range(1,steps+1):
+                    last = d.draws
+                    t = f.ease(i/steps)
+                    p._set_fill_value(st,path,layer,"opacity",begin+(opacity-begin)*t)
+                    if paint=="IMAGE":
+                        angle = np.pi*(index+t) if index<2 else 2*np.pi
+                        p._set_fill_value(st,path,layer,"image_x",x0+14*np.sin(angle))
+                        p._set_fill_value(st,path,layer,"image_y",y0+6*(1-np.cos(angle)))
+                    f.area.tag_redraw()
+                    yield 1/60
+                    if d.draws != last:
+                        now = time.perf_counter()
+                        intervals.append(1000*(now-previous))
+                        previous = now
+                    assert ui.drag_preview and ui.drag_preview["stationary_tex"] is atlas
+                if index == 2:
+                    break
+                assert len(intervals)>5, len(intervals)
                 f.area.tag_redraw()
                 yield .08
                 assert ui.drag_preview and ui.drag_preview["stationary_tex"] is atlas
                 frames.append(np.array(ui.drag_preview["output"].read(), dtype=np.float32, copy=True))
+                if hasattr(f, "replay_layer"):
+                    f.replay_layer(ui.drag_preview, paint, count, index, inputs)
+            inputs.clear()
             assert not np.array_equal(*frames[:2]), (count,paint)
+            assert all(np.isfinite(frame).all() for frame in frames)
+            hashes = [hashlib.sha256(frame).hexdigest() for frame in frames]
+            if os.getenv("CF_FRAMES"):
+                for index,frame in enumerate(frames):
+                    np.save(Path(os.environ["CF_FRAMES"])/f"stack-{paint}-{count}-{index}",frame)
             assert generation == f.grade._compositing["started"]
         finally:
             p._set_fill_value(st,path,layer,"opacity",original)
@@ -208,7 +266,8 @@ def exercise():
             d.finish(scene,ui)
         del frames
         results.append(dict(count=count,paint=paint,ready_ms=ready_ms,press_ms=press_ms,
-                            draws=len(ticks),p95_ms=round(float(np.percentile(np.diff(ticks)*1000,95)),2)))
+                            pixels=hashes, hover_ms=hover_ms, intervals_ms=intervals, requested=requested,
+                            draws=len(intervals),p95_ms=round(float(np.percentile(intervals,95)),2)))
         del atlas
         yield .15
         while f.grade.busy():

@@ -1,37 +1,111 @@
+from contextlib import contextmanager
+import sys
+
 import bpy
 from bpy.props import (BoolProperty, CollectionProperty, EnumProperty, FloatProperty,
                        FloatVectorProperty, IntProperty, StringProperty)
 
 from . import grade
 
-_pending_update = False
+_live_updates = {}  # scene session UID -> (PSD path, pending timer)
 muted = False  # set while operators rewrite colours in bulk
 
 
+@contextmanager
+def mute_updates():
+    """Suppress RNA callbacks until the outermost batch completes."""
+    global muted
+    previous = muted
+    muted = True
+    try:
+        yield
+    finally:
+        muted = previous
+
+
+def _cancel_live_update(uid):
+    pending = _live_updates.pop(uid, None)
+    if pending and bpy.app.timers.is_registered(pending[1]):
+        bpy.app.timers.unregister(pending[1])
+
+
+@bpy.app.handlers.persistent
+def _clear_live_updates(*_):
+    for uid in tuple(_live_updates):
+        _cancel_live_update(uid)
+
+
+def _live_target_changed(self, context):
+    # Even switching off and back on before the timer fires cancels the edit.
+    uid = self.id_data.session_uid
+    pending = _live_updates.get(uid)
+    if pending and (not self.live or self.psd_path != pending[0]):
+        _cancel_live_update(uid)
+
+
 def _live_update(self, context):
-    """Colour changed in the list: push it to Photoshop shortly after the user
-    stops dragging, so the picker doesn't spawn a script per mouse move."""
-    global _pending_update
-    settings = context.scene.crypto_color
-    if muted or not settings.live or not settings.psd_path or _pending_update:
+    """Coalesce edits per owning scene without retaining an RNA reference."""
+    if muted:
         return
-    _pending_update = True
+    uid = self.id_data.session_uid
+    settings = self.id_data.crypto_color
+    path = settings.psd_path
+    _live_target_changed(settings, context)
+    if not settings.live or not path or uid in _live_updates:
+        return
 
     def fire():
-        global _pending_update
-        _pending_update = False
+        if _live_updates.get(uid) != (path, fire):
+            return None
+        del _live_updates[uid]
+        scene = next((s for s in bpy.data.scenes if s.session_uid == uid), None)
+        if scene is None or not scene.crypto_color.live or scene.crypto_color.psd_path != path:
+            return None
+        from . import ops
         try:
-            bpy.ops.crypto_color.update_photoshop()
-        except RuntimeError:
-            pass
+            ops.update_photoshop(scene, bpy.context)
+        except Exception as exc:
+            print("CryptoFiner Live Sync failed:", exc)
         return None
 
     bpy.app.timers.register(fire, first_interval=0.6)
+    _live_updates[uid] = path, fire
 
 
 def _grade_update(self, context):
     if not muted:
         grade.request(self.id_data)
+
+
+def _vignette_enabled(self, value, is_set):
+    # Older scenes used the amount alone. Keep that behavior until the first
+    # explicit switch edit, including when the amount is animated.
+    return value if is_set else self.vignette != 0
+
+
+def _configure_light_pass(self, context):
+    if not muted:
+        from . import ops
+        # AUTO on Metal rounds intermediate Selection Colors passes to half.
+        # Choose precision before rendering so the unedited plate, selection
+        # and reset all use the same precision. Respect an existing FULL.
+        render = self.id_data.render
+        if not self.light_pass and self.light_restore_auto:
+            if render.compositor_precision == "FULL":
+                render.compositor_precision = "AUTO"
+            self.light_restore_auto = False
+        elif (self.light_pass and sys.platform == "darwin" and render.engine == "CYCLES"
+              and render.compositor_precision == "AUTO"):
+            render.compositor_precision = "FULL"
+            self.light_restore_auto = True
+        ops.configure_lighting(context)
+        grade.request(self.id_data)
+
+
+def _light_gain(label):
+    return FloatProperty(name=label, default=100., min=0., max=400., precision=1,
+                         description="Contribution in percent, 100 preserves the original light",
+                         update=_grade_update)
 
 
 def _color_update(self, context):
@@ -96,7 +170,6 @@ class CCB_Gradient(bpy.types.PropertyGroup):
     stops: CollectionProperty(type=CCB_Stop)
     kind: EnumProperty(name="Gradient", default="LINEAR", update=_grade_update, items=SAVED_SHAPES, options={"HIDDEN"})
     mode: EnumProperty(name="Blend mode", default="NORMAL", update=_grade_update, items=MODES)
-    tint_source: BoolProperty(name="Preserve lighting",default=False,update=_grade_update)
     paint: EnumProperty(name="Fill", default="GRADIENT", update=_grade_update,
         items=[("SOLID","Solid",""),("GRADIENT","Gradient",""),("IMAGE","Image","Use the active render UV map")])
     image: bpy.props.PointerProperty(type=bpy.types.Image, name="Image", update=_grade_update)
@@ -113,7 +186,53 @@ class CCB_Gradient(bpy.types.PropertyGroup):
     fade: FloatProperty(default=0.0, min=0.0, max=100.0)  # in old files only, becomes alpha_b on opening
 
 
+def _selection_update(self, context):
+    if not muted:
+        grade.request(self.id_data, ("light",))
+
+
+class CCB_SelectionColor(bpy.types.PropertyGroup):
+    source_color: FloatVectorProperty(name="Diffuse Color", size=3, min=0.)
+    replacement: FloatVectorProperty(name="Replace Color", subtype="COLOR_GAMMA", size=3,
+                                     min=0., max=1., update=_selection_update)
+    strength: FloatProperty(name="Amount", default=100., min=0., max=100., update=_selection_update)
+    tolerance: FloatProperty(name="Tolerance", default=11., min=0., max=100., update=_selection_update)
+    softness: FloatProperty(name="Feather", default=10., min=0., max=100., update=_selection_update)
+    hue_shift: FloatProperty(name="Hue", min=-180., max=180., update=_selection_update)
+    chroma: FloatProperty(name="Saturation", min=-100., max=100., update=_selection_update)
+    lightness: FloatProperty(name="Lightness", min=-100., max=100., update=_selection_update)
+
+
 class CCB_Mask(bpy.types.PropertyGroup):
+    selections: CollectionProperty(type=CCB_SelectionColor)
+    selection_index: IntProperty(default=0, min=0, max=7)
+    level_black: FloatProperty(name="Black Point", min=0.0, max=100.0, update=_grade_update)
+    level_white: FloatProperty(name="White Point", default=100.0, min=0.0, max=100.0, update=_grade_update)
+    level_middle: FloatProperty(name="Midtones", default=1.0, min=0.1, max=5.0, update=_grade_update,
+                                description="Values above one brighten the image")
+    curves: StringProperty()  # Four RGB mapping curves, carried with the object across mask reordering.
+    light_enabled: BoolProperty(name="Light Pass", default=True, update=_grade_update)
+    light_muted_diffuse_direct: BoolProperty(name="Mute Direct Light", default=False, update=_grade_update)
+    light_muted_diffuse_indirect: BoolProperty(name="Mute Bounce Light", default=False, update=_grade_update)
+    light_muted_glossy_direct: BoolProperty(name="Mute Highlights", default=False, update=_grade_update)
+    light_muted_glossy_indirect: BoolProperty(name="Mute Reflections", default=False, update=_grade_update)
+    light_muted_transmission_direct: BoolProperty(name="Mute Transmission Direct", default=False, update=_grade_update)
+    light_muted_transmission_indirect: BoolProperty(name="Mute Transmission Indirect", default=False, update=_grade_update)
+    light_muted_emission: BoolProperty(name="Mute Emission", default=False, update=_grade_update)
+    light_diffuse_direct: _light_gain("Direct Light")
+    light_diffuse_indirect: _light_gain("Bounce Light")
+    light_glossy_direct: _light_gain("Highlights")
+    light_glossy_indirect: _light_gain("Reflections")
+    light_transmission_direct: _light_gain("Transmission Direct")
+    light_transmission_indirect: _light_gain("Transmission Indirect")
+    light_emission: _light_gain("Emission")
+    light_color_diffuse_direct: _gamma_color("Light Tint", (1., 1., 1.))
+    light_color_diffuse_indirect: _gamma_color("Bounce Tint", (1., 1., 1.))
+    light_color_glossy_direct: _gamma_color("Highlight Tint", (1., 1., 1.))
+    light_color_glossy_indirect: _gamma_color("Reflection Tint", (1., 1., 1.))
+    light_color_transmission_direct: _gamma_color("Transmission Direct Tint", (1., 1., 1.))
+    light_color_transmission_indirect: _gamma_color("Transmission Indirect Tint", (1., 1., 1.))
+    light_color_emission: _gamma_color("Emission Tint", (1., 1., 1.))
     name: StringProperty()
     hash: StringProperty()
     pixels: IntProperty()
@@ -195,6 +314,9 @@ VIEWS = [(v, v, "") for v in ("AgX", "ACES 2.0", "ACES 1.3", "Filmic", "Khronos 
 
 
 class CCB_Settings(bpy.types.PropertyGroup):
+    light_restore_auto: BoolProperty(default=False, options={"HIDDEN"})
+    light_pass: BoolProperty(name="Cycles Light Passes", default=False, update=_configure_light_pass,
+        description="Enable light passes. On Mac this uses full compositor precision until disabled")
     # Persistent graph ownership survives disable/re-enable and file reloads.
     grade_initialized: BoolProperty(default=False, options={"HIDDEN"})
     grade_view: EnumProperty(name="View Transform", items=VIEWS, default="ACES 2.0", update=_grade_update,
@@ -204,8 +326,6 @@ class CCB_Settings(bpy.types.PropertyGroup):
     scene_gamma: FloatProperty(default=1.0)
     scene_device: StringProperty()
     scene_viewports: StringProperty()
-    compare: BoolProperty(name="Before / After", update=_grade_update,
-                          description="Bypass grading")
     status: StringProperty()
     look: StringProperty()  # the look last applied
     g_exposure: FloatProperty(name="Exposure", soft_min=-3.0, soft_max=3.0, update=_grade_update,
@@ -237,6 +357,8 @@ class CCB_Settings(bpy.types.PropertyGroup):
                                 description="Values above one brighten the image")
     curves: StringProperty()  # the curve while its node is gone: points of the four curves, as JSON
     grain: FloatProperty(name="Grain",min=0,max=100,default=0,update=_grade_update)
+    vignette_enabled: BoolProperty(name="Vignette", default=False, get_transform=_vignette_enabled,
+                                   update=_grade_update)
     vignette: FloatProperty(name="Vignette", min=-100.0, max=100.0, update=_grade_update,
                             description="Negative values darken the edges")
     vignette_size: FloatProperty(name="Size", default=60.0, min=0.0, max=140.0, update=_grade_update,
@@ -277,16 +399,19 @@ class CCB_Settings(bpy.types.PropertyGroup):
         items=[("PNG", "PNG", "Lossless with transparency"),
                ("JPEG", "JPEG", "JPEG quality 11")],
         default="PNG")
-    out_dir: StringProperty(name="Output Directory", subtype="DIR_PATH", default="//ps_color/",
-                            description="Destination for the render, masks and PSD")
-    min_pixels: IntProperty(name="Minimum Area", default=64, min=1,
+    out_dir: StringProperty(name="Working Files", subtype="DIR_PATH", default="//CryptoFiner/",
+                            description="Render data and masks, separate from saved images")
+    previous_count: IntProperty(name="Keep Previous Renders", default=1, min=0, max=2)
+    export_dir: StringProperty(name="Last Export Folder", subtype="DIR_PATH", options={"HIDDEN"})
+    min_pixels: IntProperty(name="Minimum Mask Size", default=1, min=1,
                             description="Exclude masks below this pixel count")
+    mask_read_size: IntProperty(default=1, min=1, options={"HIDDEN","SKIP_SAVE"})
     opacity: FloatProperty(name="Fill Opacity", default=100.0, min=0.0, max=100.0,
                            subtype="PERCENTAGE", description="Solid Color layer opacity")
     tolerance: FloatProperty(name="Tolerance", default=0.3, min=0.0, max=1.0,
                              description="Hue or lightness matching threshold. Zero allows any distance")
     auto_match: BoolProperty(name="Auto Match", default=True)
-    live: BoolProperty(name="Live Sync", default=False,
+    live: BoolProperty(name="Live Sync", default=False, update=_live_target_changed,
                        description="Sync fill colors to Photoshop as you edit")
     items: CollectionProperty(type=CCB_Mask)
     stash: CollectionProperty(type=CCB_Mask)  # masks gone from the render, until they come back
@@ -294,22 +419,25 @@ class CCB_Settings(bpy.types.PropertyGroup):
     rules: CollectionProperty(type=CCB_Rule)
     rule_index: IntProperty()
     show_rules: BoolProperty(default=True)
-    psd_path: StringProperty(subtype="FILE_PATH")
+    psd_path: StringProperty(subtype="FILE_PATH", update=_live_target_changed)
     data_version: IntProperty(default=0)
     author: StringProperty(name="Author",
                            description="Value for $author, defaults to the OS user")
 
 
-classes = (CCB_Stop, CCB_Gradient, CCB_Mask, CCB_Rule, CCB_Settings)
+classes = (CCB_Stop, CCB_Gradient, CCB_SelectionColor, CCB_Mask, CCB_Rule, CCB_Settings)
 
 
 def register():
     for c in classes:
         bpy.utils.register_class(c)
     bpy.types.Scene.crypto_color = bpy.props.PointerProperty(type=CCB_Settings)
+    bpy.app.handlers.load_pre.append(_clear_live_updates)
 
 
 def unregister():
+    bpy.app.handlers.load_pre.remove(_clear_live_updates)
+    _clear_live_updates()
     del bpy.types.Scene.crypto_color
     for c in reversed(classes):
         bpy.utils.unregister_class(c)

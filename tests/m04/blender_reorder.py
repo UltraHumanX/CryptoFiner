@@ -20,9 +20,10 @@ def exercise():
     s.layer="CryptoObject"
     scene.cycles.device="GPU"
     prefs=ctx.preferences.addons["cycles"].preferences
-    prefs.compute_device_type="OPTIX"
+    prefs.compute_device_type="METAL" if sys.platform=="darwin" else "OPTIX"
     prefs.refresh_devices()
-    for device in prefs.devices:device.use=device.type=="OPTIX" and "5080" in device.name
+    for device in prefs.devices:
+        device.use=device.type==prefs.compute_device_type and (sys.platform=="darwin" or "5080" in device.name)
     assert any(d.use for d in prefs.devices)
     assert bpy.ops.render.render()=={"FINISHED"}
     deadline=clock()+75
@@ -105,9 +106,9 @@ def exercise():
         f.g.invoke(None,ctx,f.event(*pos))
         assert ui.press==key,ui.press
         times=[t,clock()]
-        for n in range(1,17):
-            f.g.modal(None,ctx,f.event(pos[0],round(pos[1]+(dst-src)*52*ui.overlay_scale*n/16)),set())
-            yield .008
+        for n in range(1,37):
+            f.g.modal(None,ctx,f.event(pos[0],round(pos[1]+(dst-src)*52*ui.overlay_scale*f.ease(n/36))),set())
+            yield 1/60
             times.append(clock())
         assert ui.drag_target==dst,(src,dst,ui.drag_target)
         t=clock()

@@ -46,25 +46,26 @@ with tempfile.TemporaryDirectory(suffix="-CryptoFiner") as tmp, ExitStack() as c
     ops._temporary_render[beauty] = files._identity(beauty)
     ops._mask_source = ops._source_key(scene)
     assert bpy.ops.wm.save_as_mainfile(filepath=one) == {"FINISHED"}
-    destination = base / "one" / "ps_color"
+    destination = Path(ops.out_dir(scene.crypto_color))
+    assert destination.parent == base / "one" / "CryptoFiner" / "Current"
     assert (destination / "beauty.png").read_bytes() == b"reference"
     assert not beauty.exists()
     beauty.write_bytes(b"other")
     files.transfer_render({beauty: files._identity(beauty)}, destination)
     assert beauty.read_bytes() == b"other" and (destination / "beauty.png").read_bytes() == b"reference"
     first = current()
-    assert first.parent.parent == base / "one" / "masks" and first.read_bytes() == b"mask"
+    assert first.parent.parent == base / "one" / "CryptoFiner" / "Current" / "masks" and first.read_bytes() == b"mask"
     assert not source.exists() and item.mask_file.startswith("//")
     assert bpy.ops.wm.save_as_mainfile(filepath=copy, copy=True) == {"FINISHED"}
     assert current() == first and first.exists()
     assert bpy.ops.wm.save_as_mainfile(filepath=two) == {"FINISHED"}
     second = current()
-    assert second.parent.parent == base / "two" / "masks" and first.exists()
+    assert second.parent.parent == base / "two" / "CryptoFiner" / "Current" / "masks" and first.exists()
     assert bpy.ops.wm.save_as_mainfile(filepath=two) == {"FINISHED"}
     assert current() == second
     for name in (one, two, copy):
         bpy.ops.wm.open_mainfile(filepath=name)
-        assert current().parent.parent == Path(name).parent / "masks", current()
+        assert current().parent.parent == Path(name).parent / "CryptoFiner" / "Current" / "masks", current()
         assert current().read_bytes() == b"mask"
     bpy.ops.wm.open_mainfile(filepath=two)
     scene = bpy.context.scene

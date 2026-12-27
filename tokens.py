@@ -120,11 +120,6 @@ def resolve(path, scene, now=None, frame_hashes=False):
 KEY = "ccb_token_path"
 
 
-def _file_output_nodes(scene):
-    return [n for tree in grade.compositor_trees(scene) for n in tree.nodes
-            if n.bl_idname == "CompositorNodeOutputFile"]
-
-
 def _node_fields(node):
     # Blender 5: directory + file_name; older: base_path
     return [f for f in ("directory", "file_name", "base_path") if hasattr(node, f)]
@@ -140,7 +135,7 @@ def _apply(scene, frame_hashes):
     if template:
         scene[KEY] = template
         r.filepath = resolve(template, scene, _started, frame_hashes)
-    for node in _file_output_nodes(scene):
+    for node in grade.file_output_nodes(scene):
         for field in _node_fields(node):
             key = KEY + "_" + field
             template = node.get(key) or (getattr(node, field) if has_tokens(getattr(node, field)) else None)
@@ -162,7 +157,7 @@ def _on_render_init(scene, *_):
 
 @persistent
 def _on_render_pre(scene, *_):
-    if KEY in scene or any(k.startswith(KEY) for n in _file_output_nodes(scene) for k in n.keys()):
+    if KEY in scene or any(k.startswith(KEY) for n in grade.file_output_nodes(scene) for k in n.keys()):
         _apply(scene, frame_hashes=True)
 
 
@@ -174,7 +169,7 @@ def _restore(scene, *_):
         if KEY in sc:
             sc.render.filepath = sc[KEY]
             del sc[KEY]
-        for node in _file_output_nodes(sc):
+        for node in grade.file_output_nodes(sc):
             for field in _node_fields(node):
                 key = KEY + "_" + field
                 if key in node:

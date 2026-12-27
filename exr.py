@@ -6,6 +6,8 @@ import os
 import struct
 import zlib
 from concurrent.futures import ThreadPoolExecutor
+from types import MappingProxyType
+from typing import NamedTuple
 
 import numpy as np
 from . import native
@@ -59,8 +61,10 @@ def _parse_part(buf, pos):
             part["channels"] = _parse_chlist(value)
         elif name == "compression":
             part["compression"] = value[0]
-        elif name == "dataWindow":
-            part["dataWindow"] = struct.unpack("<iiii", value)
+        elif name in ("dataWindow", "displayWindow"):
+            part[name] = struct.unpack("<iiii", value)
+        elif name == "multiView":
+            part["multiView"] = True
         elif name == "chunkCount":
             part["chunkCount"] = struct.unpack("<i", value)[0]
         elif atype == "string":
@@ -184,22 +188,10 @@ def _undo_zip(data, expected):
     return out
 
 
-def _read_part(buf, part, multipart, wanted, result,check):
+def _read_part(buf, part, multipart, keep, line_bytes, result, check):
     xmin, ymin, xmax, ymax = part["dataWindow"]
     width, height = xmax - xmin + 1, ymax - ymin + 1
 
-    # Byte layout of one scanline: channels in header order, each `width` values.
-    layout = []
-    line_bytes = 0
-    for name, ptype, xs, ys in part["channels"]:
-        if xs != 1 or ys != 1:
-            raise ExrError("Subsampled channels are not supported")
-        dt = PIXEL_DTYPES[ptype]
-        layout.append((_full_name(part, name), dt, line_bytes))
-        line_bytes += dt.itemsize * width
-    keep = [c for c in layout if wanted is None or wanted(c[0])]
-    if not keep:
-        return
     comp = part["compression"]
     if part["metadata"].get("type", "scanlineimage") != "scanlineimage":
         raise ExrError("Tiled EXR is not supported")
@@ -241,12 +233,151 @@ def read_channels(path, wanted=None, buf=None,check=lambda:None):
     if buf is None:
         buf=read_file(path, check)
     header = read_header(buf)
-    result = {}
-    budget=MAX_OUTPUT_BYTES
+    return header, _read_validated(buf, header, wanted, check)
+
+
+def _read_validated(buf, header, wanted, check):
+    """Internal only. Always pair the buffer with its own read_header result."""
+    budget = MAX_OUTPUT_BYTES
+    selected = []
     for part in header["parts"]:
         check()
-        x,y,X,Y=part["dataWindow"]
-        budget-=(X-x+1)*(Y-y+1)*sum(PIXEL_DTYPES[t].itemsize for name,t,*_ in part["channels"] if wanted is None or wanted(_full_name(part,name)))
-        if budget<0:raise ExrError("Channel allocation exceeds limit")
-        _read_part(buf, part, header["multipart"], wanted, result,check)
-    return header, result
+        x, y, X, Y = part["dataWindow"]
+        width, height = X - x + 1, Y - y + 1
+        # All channels contribute to row stride. Only selected planes allocate.
+        keep = []
+        line_bytes = 0
+        for channel, ptype, xs, ys in part["channels"]:
+            if xs != 1 or ys != 1:
+                raise ExrError("Subsampled channels are not supported")
+            dtype = PIXEL_DTYPES[ptype]
+            name = _full_name(part, channel)
+            if wanted is None or wanted(name):
+                keep.append((name, dtype, line_bytes))
+                budget -= width * height * dtype.itemsize
+                if budget < 0:
+                    raise ExrError("Channel allocation exceeds limit")
+            line_bytes += width * dtype.itemsize
+        if keep:
+            selected.append((part, keep, line_bytes))
+    result = {}
+    for part, keep, line_bytes in selected:
+        check()
+        _read_part(buf, part, header["multipart"], keep, line_bytes, result, check)
+    return result
+
+
+class PassSnapshot(NamedTuple):
+    """Untransformed top-down EXR planes. No assumptions about pass semantics."""
+    data_window: tuple
+    display_window: tuple
+    combined: tuple
+    passes: MappingProxyType
+
+
+class _PassPlan(NamedTuple):
+    wanted: set
+    data_window: tuple
+    display_window: tuple
+    beauty: tuple
+    groups: dict
+
+
+def _pass_snapshot(path, layer, names, check):
+    buf = read_file(path, check)
+    header = read_header(buf)
+    plan = _pass_plan(header, layer, names, check)
+    channels = _read_validated(buf, header, plan.wanted.__contains__, check)
+    del buf
+    snapshot = _freeze_passes(plan, channels, check)
+    return snapshot, sum(plane.nbytes for plane in channels.values())
+
+
+def _pass_plan(header, layer, names, check):
+    check()
+    beauty = tuple(f"{layer}.Combined.{c}" for c in "RGBA")
+    groups = {name: tuple(f"{layer}.{name}.{c}" for c in "RGB") for name in names}
+    missing = set(beauty)
+    for group in groups.values():
+        missing.update(group)
+    wanted = missing.copy()
+    windows = set()
+    for part in header["parts"]:
+        check()
+        if "multiView" in part or "view" in part["metadata"]:
+            raise ExrError("Multiview pass snapshots are not supported")
+        for channel, dtype, _, _ in part["channels"]:
+            full = _full_name(part, channel)
+            if full in wanted:
+                if dtype not in (1, 2):
+                    raise ExrError(f"Expected HALF or FLOAT channel: {full}")
+                missing.remove(full)
+                windows.add((part["dataWindow"], part.get("displayWindow")))
+    if missing:
+        raise ExrError(f"Missing pass channel: {min(missing)}")
+    if len(windows) != 1:
+        raise ExrError("Unaligned pass windows")
+    data, display = windows.pop()
+    if not display or display[0] > display[2] or display[1] > display[3]:
+        raise ExrError("Invalid or missing display window")
+    return _PassPlan(wanted, data, display, beauty, groups)
+
+
+def _freeze_passes(plan, channels, check):
+    wanted, data, display, beauty, groups = plan
+    for name in wanted:
+        plane = channels[name]
+        for row in range(0, len(plane), 256):
+            check()
+            if not np.isfinite(plane[row:row+256]).all():
+                raise ExrError(f"Non-finite pass channel: {name}")
+        plane.setflags(write=False)
+        # A read-only buffer also prevents setflags(write=True) on the returned view.
+        channels[name] = np.frombuffer(memoryview(plane).toreadonly(), plane.dtype).reshape(plane.shape)
+    passes = {name: tuple(channels[c] for c in group) for name, group in groups.items()}
+    return PassSnapshot(data, display, tuple(channels[c] for c in beauty), MappingProxyType(passes))
+
+
+def _source_stamp(path):
+    stat = os.stat(path)
+    return stat.st_dev, stat.st_ino, stat.st_size, stat.st_mtime_ns, stat.st_ctime_ns
+
+
+class PassCache:
+    """One lazy snapshot per owner. Hold the returned snapshot across gestures.
+
+    read() checks source identity on each call. Clear on explicit source reload.
+    The retention limit is separate from the decoder's hard allocation limit.
+    """
+    def __init__(self, max_bytes=256 << 20):
+        if not isinstance(max_bytes, int) or max_bytes < 0:
+            raise ValueError("Invalid pass cache size")
+        self._max_bytes = max_bytes
+        self.clear()
+
+    def clear(self):
+        self._entry = None
+
+    def read(self, path, view_layer, pass_names, check=lambda: None):
+        """Read exact layer-local RGB names and the matching Combined RGBA."""
+        check()
+        if not isinstance(view_layer, str) or not view_layer or isinstance(pass_names, str):
+            raise ValueError("Expected a view layer and a collection of pass names")
+        names = frozenset(pass_names)
+        if any(not isinstance(n, str) or not n or "." in n or n == "Combined" for n in names):
+            raise ValueError("Expected unqualified RGB pass names")
+        path = os.path.abspath(path)
+        stamp = _source_stamp(path)
+        key = path, stamp, view_layer, names
+        entry = self._entry
+        if entry and entry[0] == key:
+            return entry[1]
+        self.clear()
+        del entry
+        snapshot, size = _pass_snapshot(path, view_layer, sorted(names), check)
+        check()
+        if stamp != _source_stamp(path):
+            raise ExrError("EXR changed while reading passes")
+        if size <= self._max_bytes:
+            self._entry = key, snapshot
+        return snapshot

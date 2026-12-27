@@ -84,7 +84,7 @@ def exercise():
     f.area.tag_redraw()
     yield .4
     for name in ("light","gradients","levels","effects","settings","light"):
-        key=("section",name)
+        key=("open_settings",) if name=="settings" else ("section",name)
         if not any(k==key for k,*_ in ui.hits):
             ui.scroll=0 if name=="light" else ui.scroll_max
             f.area.tag_redraw()
@@ -94,6 +94,9 @@ def exercise():
         yield .14
         assert ui.anim.generation>gen and ui.box and f.hit(("fold",)),name
         yield .46
+        if name=="settings":
+            f.click(("close_settings",))
+            yield .45
     f.click(("looks",))
     yield .35
     assert ui.sheet and ui.sheet_box

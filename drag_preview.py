@@ -88,9 +88,21 @@ def _needs_warm(key):
     return (ready is None or ready[0]!=key) and _warm_attempt.get(slot)!=key
 
 
+def _viewer_key(scene,viewer):
+    return (scene.session_uid,ops.mask_map_version,grade._compositing['started'],
+            grade._compositing['finished'],viewer.session_uid,tuple(viewer.size))
+
+
+def _check_viewer(viewer):
+    # Replacing or resizing the Viewer need not start a compositor job.
+    if _viewer_cache is not None and _viewer_cache[0][-2:]!=(viewer.session_uid,tuple(viewer.size)):
+        clear_cache()
+
+
 def _viewer_pixels(scene,viewer):
     global _viewer_cache
-    key=(scene.session_uid,ops.mask_map_version,grade._compositing['started'],grade._compositing['finished'],tuple(viewer.size))
+    _check_viewer(viewer)
+    key=_viewer_key(scene,viewer)
     if _viewer_cache is None or _viewer_cache[0]!=key:
         pixels=np.empty((viewer.size[1],viewer.size[0],4),np.float32)
         viewer.pixels.foreach_get(pixels.ravel())
@@ -98,12 +110,19 @@ def _viewer_pixels(scene,viewer):
     return _viewer_cache[1]
 
 
-def _signature(scene):
+def _signature(scene, moving=None):
     s=scene.crypto_color
     owners=[]
     for owner in (s,*s.items):
         data=ops.stack_values(owner)
         data.pop('layer_index',None)
+        if moving is not None and owner == s:
+            # Only these fields are baked into the gradient tile. Every
+            # other dependency, including layer order and mode, must match.
+            layer=data['layers'][moving]
+            for field in ('angle','scale','offset','color_a','color_b','alpha_a','alpha_b',
+                          'pos_a','pos_b','stops','opacity'):
+                layer.pop(field)
         data.update(grad1=ops.gradient_values(owner.grad1),grad2=ops.gradient_values(owner.grad2))
         if owner!=s:
             data.update(name=owner.name,enabled=owner.enabled,feather=owner.feather,bbox=tuple(owner.bbox),
@@ -112,16 +131,36 @@ def _signature(scene):
                         saturation=owner.saturation,keep=owner.keep_light,fill_type=owner.fill_type,
                         ramp=ops.gradient_values(owner.ramp))
         owners.append(data)
-    return (ops._prefix_signature(scene),s.grain,s.compare,s.scene_gamma,repr(owners))
+    return (ops._prefix_signature(scene),s.grain,s.scene_gamma,repr(owners))
+
+
+def _replay_factors(scene, alpha, prefix):
+    """Private per-build lookup. Native compositor masks take precedence."""
+    factors = {}
+    session = ops.lighting_for(scene) if scene.crypto_color.light_pass else None
+    if (session is not None and session.mask_version == ops.mask_map_version
+            and session.mixer.base.shape[:2] == alpha.shape and session.preview_factors):
+        factors.update(session.preview_factors)
+    if prefix is not None and prefix[0][0] == scene.session_uid and prefix[1].shape[:2] == alpha.shape:
+        for item in scene.crypto_color.items:
+            native = prefix[2].get(item.name)
+            if native is not None and native[0] == item.feather:
+                factors[item.name] = native
+    return factors
 
 
 def _coverage(item, alpha, factors):
     cached = factors.get(item.name)
     if cached is not None and cached[0] == item.feather:
-        return cached[1], cached[2]
+        _, mask, window = cached
+        if mask.shape == alpha[window].shape:
+            return mask, window
     stored = ops.preview_masks.get(item.name)
     if stored is not None:
-        return gradient_mask.factor(*stored, alpha, item.feather)
+        coverage = gradient_mask.factor(*stored, alpha, item.feather)
+        if coverage is not None:
+            factors[item.name] = (item.feather, *coverage)
+        return coverage
 
 
 def _line(g, box, size):
@@ -166,7 +205,7 @@ def _sample_ramp(g, box, size, window, half, mask):
     return np.ascontiguousarray(np.concatenate((color,opacity[...,None]),axis=2)[::-1])
 
 
-def _mask_in_roi(coverage, window, active):
+def _intersection(coverage, window, active):
     if coverage is None:
         return None
     factor,(yy,xx) = coverage
@@ -179,20 +218,50 @@ def _mask_in_roi(coverage, window, active):
     selected = active[top-y.start:bottom-y.start,left-x.start:right-x.start]
     if not np.any((part != 0) & (selected != 0)):
         return False
-    mask = np.zeros_like(active)
-    mask[top-y.start:bottom-y.start,left-x.start:right-x.start] = part
-    return mask
+    return part, (slice(top-y.start,bottom-y.start),slice(left-x.start,right-x.start))
+
+
+def _tile_pixels(tile, bounds):
+    """Only the moving fill and the current feather need padded rectangles."""
+    if not tile:
+        return tile
+    part, region = tile
+    if region == bounds:
+        return part
+    rows, cols = bounds
+    result = np.zeros((rows.stop-rows.start, cols.stop-cols.start), part.dtype)
+    src, dst = [], []
+    for source, target in zip(region, bounds):
+        begin, end = max(source.start,target.start), min(source.stop,target.stop)
+        if begin >= end:
+            return result
+        src.append(slice(begin-source.start,end-source.start))
+        dst.append(slice(begin-target.start,end-target.start))
+    result[tuple(dst)] = part[tuple(src)]
+    return result
+
+
+def _raw_tile(coverage, window, active):
+    # Share one exact, zero-copy intersection across both atlases and all layers.
+    overlap = _intersection(coverage, window, active)
+    if not overlap:
+        return overlap
+    part, (rows, cols) = overlap
+    y, x = _tile_window(part)
+    return part[y,x], (slice(rows.start+y.start,rows.start+y.stop),
+                       slice(cols.start+x.start,cols.start+x.stop))
 
 
 def _clean_base(settings):
     src = ops.preview_source
-    if (src is None or src[0] != (settings.grade_view,settings.grade_look,settings.scene_exposure,settings.scene_gamma)
+    if (src is None or grade.light_edits(settings) or src[0] != (settings.grade_view,settings.grade_look,settings.scene_exposure,settings.scene_gamma)
             or settings.g_temperature or settings.g_tint or settings.g_exposure or settings.g_hue
-            or settings.g_saturation != 1 or settings.vignette or settings.glare or grade._tones_in_use(settings)):
+            or settings.g_saturation != 1 or (settings.vignette_enabled and settings.vignette)
+            or settings.glare or grade._tones_in_use(settings)):
         return None
     for item in settings.items:
         if item.enabled and (item.temperature or item.tint or item.exposure or
-                item.mix_mode == "RAW" and (grade._material_tint(item) or item.fill or item.hue or item.saturation != 1)):
+                item.mix_mode == "RAW" and (item.fill or item.hue or item.saturation != 1)):
             return None
     return src[1]
 
@@ -208,51 +277,51 @@ def _mapped_image(settings, owner_index, layer_index):
     return texture is None or texture.is_linked
 
 
-def _operations(settings, selected, alpha, factors, window, active):
+def _operations(settings, selected, alpha, factors, window, active, raw_tiles=None):
     """Display order, including layer-group boundaries and actual intersections."""
     operations = []
     found = False
     for i,owner in enumerate((settings,*settings.items),-1):
         if i >= 0 and not owner.enabled:
             continue
-        mask = None if i < 0 else _mask_in_roi(_coverage(owner,alpha,factors),window,active)
-        if mask is False:
-            continue
-        if i >= 0 and mask is None:
-            return None
+        mask = domain = None
+        if i >= 0:
+            tile = _raw_tile(_coverage(owner,alpha,factors),window,active)
+            if tile is False:
+                continue
+            if tile is None:
+                return None
+            mask,domain = tile
+            if raw_tiles is not None:
+                raw_tiles[owner.name] = tile
         box = (0.,0.,1.,1.) if i < 0 else tuple(owner.bbox)
-        tint = grade._material_tint(owner) if i >= 0 else None
-        if selected is not None and tint == selected:
-            return None  # scene-linear material tint is upstream of the display cache
         if i >= 0 and owner.mix_mode != "RAW":
-            amount = (tint.opacity*owner.stack_opacity/100 if tint.enabled else 0.) if tint else (0. if owner.fill_type == "GRADIENT" else owner.fill)
+            amount = 0.0 if owner.fill_type == "GRADIENT" else owner.fill
             if selected is None or amount or owner.hue or owner.saturation != 1:
-                operations.append(dict(kind=4,mask=mask,amount=amount/100,brand=tuple(tint.color_a if tint else owner.color),
+                operations.append(dict(kind=4,mask=mask,domain=domain,amount=amount/100,brand=tuple(owner.color),
                                        hue=owner.hue,saturation=owner.saturation,neutral=tuple(owner.neutral),keep=owner.keep_light/100,owner=owner.name))
         legacy = [owner.grad1, owner.grad2]
         if i >= 0 and owner.fill_type == "GRADIENT":
             legacy.insert(0,owner.ramp)
         for g in legacy:
             if g == selected or (g.opacity and (g.enabled or i >= 0 and g == owner.ramp)):
-                operations.append(dict(kind=int(g == selected),fill=g,box=box,mask=mask,domain=mask,owner=owner.name if i>=0 else ''))
+                operations.append(dict(kind=int(g == selected),fill=g,box=box,mask=mask,domain=domain,owner=owner.name if i>=0 else ''))
                 found |= g == selected
-        layers = [g for j,g in enumerate(owner.layers) if g != tint and
-                  (g == selected or g.enabled and g.opacity and
-                   (g.paint != "IMAGE" or g.image and _mapped_image(settings,i,j)))]
+        layers = [g for j,g in enumerate(owner.layers)
+                  if g == selected or g.enabled and g.opacity and
+                  (g.paint != "IMAGE" or g.image and _mapped_image(settings,i,j))]
         if not layers or not owner.stack_opacity and selected is not None:
             continue
         mode = -1 if owner.stack_mode == "PASS" else FILL_MODES[owner.stack_mode]
         operations.append(dict(kind=2,mode=mode))
         for g in layers:
-            operations.append(dict(kind=int(g == selected),fill=g,box=box,mask=mask if mode == -1 else None,domain=mask,owner=owner.name if i>=0 else ''))
+            operations.append(dict(kind=int(g == selected),fill=g,box=box,mask=mask if mode == -1 else None,domain=domain,owner=owner.name if i>=0 else ''))
             found |= g == selected
-        operations.append(dict(kind=3,mode=mode,amount=owner.stack_opacity/100,mask=mask if mode != -1 else None,owner=owner.name if i>=0 else ''))
+        operations.append(dict(kind=3,mode=mode,amount=owner.stack_opacity/100,mask=mask if mode != -1 else None,domain=domain,owner=owner.name if i>=0 else ''))
     return operations if found or selected is None else None
 
 
-def _tile_window(domain, shape):
-    if domain is None:
-        return slice(0,shape[0]),slice(0,shape[1])
+def _tile_window(domain):
     # Only the extrema matter. Dense masks used to allocate two int64
     # arrays as long as the number of covered pixels for every layer.
     covered=domain!=0
@@ -346,7 +415,6 @@ def _handoff(scene,key,g,adjustment,control):
     edit=key[0]
     prior=previous['edit_key']
     if (prior[:2]!=edit[:2] or prior[3]=='feather' or edit[3]=='feather'
-            or previous.get('adjustment')=='material_tint' or adjustment=='material_tint'
             or previous.get('curve_override') is not None or 'uv' in previous):
         return
     entering=edit[3]=='fill'
@@ -368,7 +436,7 @@ def _handoff(scene,key,g,adjustment,control):
     if not 0<=index<len(owner.layers):return
     fill=owner.layers[index]
     if ((entering and fill!=g) or fill.paint not in {'SOLID','GRADIENT'} or not fill.enabled
-            or not owner.stack_opacity or grade._material_tint(owner)==fill):
+            or not owner.stack_opacity):
         return
     full=previous
     if not previous.get('live_fill') and not is_global_adjustment(previous):
@@ -408,6 +476,73 @@ def _handoff(scene,key,g,adjustment,control):
     return full
 
 
+def _curve_target(state,settings,path):
+    # A full-frame replay can carry a local gesture. Its edit_key and path
+    # describe the cached framebuffer, not the owner of the moving point.
+    state.pop('curve_override',None)
+    state.pop('curve_draw',None)
+    index=path[1] if state.get('adjustment')=='curves' and path[0]=='mask' else None
+    state['curve_index']=index
+    state['curve_target']=settings.items[index].name if index is not None else None
+
+
+def prime_curve_light(scene,index,cache):
+    """Upload the changed pass while the curve timer waits for the Viewer."""
+    from . import light_preview
+    session=ops.lighting_for(scene)
+    if session is None:return
+    entry=_ready.get('local') if index is not None else None
+    if not entry or entry[0][0][2]!=('mask',index):
+        entry=_ready.get('global')
+    if not entry:return
+    key,state=entry
+    if (key[0][:2]!=(scene.session_uid,ops.mask_map_version) or not state.get('fixed')
+            or not state.get('raw_input') or state.get('feather_tiles')):
+        return
+    for edit in grade.light_edits(scene.crypto_color):
+        owner,term,_=edit
+        if term!='selection' and edit not in state['light_edits']:
+            state.setdefault('light_base_tex',state['under_tex'])
+            return light_preview.warm(state,cache,session,owner,term,split=True)
+
+
+def _curve_after_light(scene,viewer,key):
+    """Recalibrate a warmed replay after a light-only commit, outside the draw callback."""
+    from . import raw_preview
+    if ops.raw_preview_source is None or not viewer.has_data or ops.lighting_for(scene) is None:
+        return
+    slots=('global',) if key[0][2]==('picture',) else ('local','global')
+    for slot in slots:
+        entry=_ready.get(slot)
+        if entry is None:continue
+        prior,state=entry
+        # Blender 5.3 may run the additional settle job scheduled by grade.
+        jobs=key[1]-prior[1]
+        if (prior[0][:2]!=key[0][:2] or prior[0]!=key[0] and not is_global_adjustment(state)
+                or jobs not in (1,2) or key[2]-prior[2]!=jobs or not state.get('fixed')
+                or not state.get('raw_input') or state.get('feather_tiles') or 'released' in state
+                or state.get('viewer_key',())[-2:]!=(viewer.session_uid,tuple(viewer.size))):
+            continue
+        signature=_signature(scene)
+        # Light edits are the final prefix field. Everything baked into the
+        # texture atlas, the curve tables and the numeric uniforms must match.
+        prefix=signature[0]
+        if (state.get('grade_prefix')!=prefix[:-1] or state['light_edits']==prefix[-1]
+                or state['grain']!=signature[1]/100
+                or state['fixed']!=_static_inputs(scene,raw_preview.key(scene),signature)):
+            continue
+        x,y=state['offset']
+        w,h=state['output'].width,state['output'].height
+        pixels=_viewer_pixels(scene,viewer)[y:y+h,x:x+w]
+        del _ready[slot]
+        state.pop('raw_previous_tex',None)
+        state.pop('shown',None)
+        state.update(base=pixels,light_start=prefix[-1],light_edits=prefix[-1],
+                     revision=key[1],viewer_key=_viewer_key(scene,viewer),prepared=False,
+                     current=None,control=True,adjustment='curves')
+        return state
+
+
 def begin(context, ui, g, path=None, *, adjustment=None, all_objects=False, targets=(), use_ready=True, ready_only=False):
     global _reuse
     ui.drag_preview = None
@@ -416,10 +551,11 @@ def begin(context, ui, g, path=None, *, adjustment=None, all_objects=False, targ
     control = path is not None
     path = path if control else ui.edit
     if (not path or path[0] not in {"mask","picture"} or g is not None and not g.enabled and path[-1] != "ramp"
+            or path[0]=='mask' and (len(path)<2 or not 0<=path[1]<len(settings.items))
             or g is not None and g.paint == "GRADIENT" and g.kind not in {"LINEAR","RADIAL"}
             or not control and (g is None or g.paint != "GRADIENT")
             or settings.grain and scene.render.compositor_device != "GPU"
-            or settings.compare or settings.scene_gamma != 1
+            or settings.scene_gamma != 1
             or ops.owners_of(scene) is None or scene.view_settings.view_transform != "Raw"
             or scene.view_settings.exposure != 0 or scene.view_settings.gamma != 1
             or scene.render.use_border and scene.render.use_crop_to_border
@@ -429,6 +565,7 @@ def begin(context, ui, g, path=None, *, adjustment=None, all_objects=False, targ
     alpha = ops.preview_masks.get(None)
     if viewer is None or context.space_data.image != viewer or alpha is None:
         return
+    _check_viewer(viewer)
     size = alpha.shape[::-1]
     if size != (scene.render.resolution_x,scene.render.resolution_y) or alpha.size > 4096**2:
         return
@@ -442,6 +579,7 @@ def begin(context, ui, g, path=None, *, adjustment=None, all_objects=False, targ
             shared=_handoff(scene,key,g,adjustment,control)
             if shared is not None:
                 _reuse=None
+                _curve_target(shared,settings,path)
                 ui.drag_preview=shared
                 return
             if _reuse[1].get('live_fill'):
@@ -458,13 +596,13 @@ def begin(context, ui, g, path=None, *, adjustment=None, all_objects=False, targ
                 previous.update(control=control,adjustment=adjustment,carry=True,prepared=True)
                 ui.drag_preview=previous
                 return
-        if (_reuse is not None and key[0][3]=="adjustment" and len(path)<=2 and adjustment!="material_tint"
+        if (_reuse is not None and key[0][3]=="adjustment" and len(path)<=2
                 and (grade.busy() or ready_now is None or ready_now[0]!=key)):
             signature,previous=_reuse
             full=previous if is_global_adjustment(previous) else None
             ready_global=_ready.get('global')
             if (full is None and ready_global is not None and previous['edit_key'][3]=='adjustment'
-                    and len(previous['edit_key'][2])==2 and previous.get('adjustment')!='material_tint'
+                    and len(previous['edit_key'][2])==2
                     and ready_global[0][1]==previous['revision']):
                 full=ready_global[1]
             if (full is not None and full['edit_key'][:2]==key[0][:2]
@@ -473,8 +611,28 @@ def begin(context, ui, g, path=None, *, adjustment=None, all_objects=False, targ
                 if full is not previous:_ready.pop('global',None)
                 full.pop('released',None)
                 full.update(control=control,adjustment=adjustment,carry=True,prepared=True)
+                _curve_target(full,settings,path)
+                if full is not previous:
+                    # A light drag updates only the underlay. Catch up the
+                    # preceding cropped edit before that fast path runs.
+                    from . import raw_preview
+                    if previous.get('curve_override') is not None:
+                        full['curve_values']=raw_preview.curve_table(scene,full)
+                    full['raw_values']=raw_preview.parameters(scene,full)
+                    full['raw_revision']+=1
                 ui.drag_preview=full
                 return
+        if adjustment=='curves':
+            # The curve timer retries when the Viewer settles. Do not evict
+            # that gesture's immutable inputs while the job is in flight.
+            if grade.busy():return
+            if ready_now is None or ready_now[0]!=key:
+                state=_curve_after_light(scene,viewer,key)
+                if state is not None:
+                    _reuse=None
+                    _curve_target(state,settings,path)
+                    ui.drag_preview=state
+                    return
         _prune_ready(scene)
         slot=_ready_slot(key)
         ready=_ready.pop(slot,None)
@@ -483,6 +641,7 @@ def begin(context, ui, g, path=None, *, adjustment=None, all_objects=False, targ
             _reuse=None
             state=ready[1]
             state.update(control=control,adjustment=adjustment,current=None,prepared=True)
+            _curve_target(state,settings,path)
             ui.drag_preview=state
             return
         _reuse=None
@@ -499,22 +658,26 @@ def begin(context, ui, g, path=None, *, adjustment=None, all_objects=False, targ
             return
     prefix = ops.display_prefix
     raw_input=adjustment is not None
+    if grade.light_edits(settings) and ops.lighting_for(scene) is None:
+        return
     if not raw_input and prefix is not None and prefix[0] == ops._prefix_signature(scene):
-        source,factors = prefix[1:]
+        source = prefix[1]
     else:
-        source,factors = _clean_base(settings),{}
+        source = _clean_base(settings)
         if raw_input or source is None:
             from . import raw_preview
             colorspace=raw_preview.key(scene)
             if colorspace is None or ops.raw_preview_source is None:
                 return
             source=ops.raw_preview_source
-            factors=prefix[2] if prefix is not None else {}
             raw_input=True
     if source is None or source.shape[:2] != alpha.shape:
         return
     owner = settings.items[path[1]] if path[0] == "mask" else settings
     feather_names=set(targets or (owner.name,)) if adjustment=='feather' and path[0]=='mask' else set()
+    if not raw_input and prefix is not None and source is not prefix[1]:
+        prefix = None
+    factors = _replay_factors(scene, alpha, prefix)
     actual_factors=factors
     if feather_names:
         factors=dict(factors)
@@ -535,7 +698,9 @@ def begin(context, ui, g, path=None, *, adjustment=None, all_objects=False, targ
         active,window = np.ones_like(alpha), (slice(0,size[1]),slice(0,size[0]))
     if not active.any():
         return
-    operations = _operations(settings,g,alpha,factors,window,active)
+    raw_domains = {} if raw_input else None
+    full_domain = slice(0,active.shape[0]),slice(0,active.shape[1])
+    operations = _operations(settings,g,alpha,factors,window,active,raw_domains)
     if operations is None:
         return
     if not operations:
@@ -565,7 +730,7 @@ def begin(context, ui, g, path=None, *, adjustment=None, all_objects=False, targ
                     continue
         elif op['kind'] not in (3,4) or op.get('mask') is None:
             continue
-        tiles.append((i,_tile_window(op.get('domain',op.get('mask')),active.shape)))
+        tiles.append((i,op['domain'] or full_domain))
     packed=_pack_tiles(tiles,active.shape)
     if packed is None:
         return
@@ -605,7 +770,7 @@ def begin(context, ui, g, path=None, *, adjustment=None, all_objects=False, targ
                 return
             if kind == 1:
                 unit_weight = mask is None
-                weight = mask if mask is not None else active
+                weight = _tile_pixels((mask,op['domain']),full_domain) if mask is not None else active
                 metadata[0,i] = kind,FILL_MODES[fill.mode],-1,0
                 continue
             if i in aliases:
@@ -615,7 +780,7 @@ def begin(context, ui, g, path=None, *, adjustment=None, all_objects=False, targ
             slot,(ty,tx),(ax,ay)=tile_map[i]
             tile_shape=(ty.stop-ty.start,tx.stop-tx.start)
             tile_window=(slice(y.start+ty.start,y.start+ty.stop),slice(x.start+tx.start,x.start+tx.stop))
-            tile_mask=mask[ty,tx] if mask is not None and not op['dynamic_mask'] else None
+            tile_mask=None if op['dynamic_mask'] else mask
             metadata[0,i] = kind,FILL_MODES[fill.mode],slot,0
             metadata[4,i] = ax,ay,tx.start,active.shape[0]-ty.stop
             metadata[5,i,:2] = tile_shape[1],tile_shape[0]
@@ -637,7 +802,7 @@ def begin(context, ui, g, path=None, *, adjustment=None, all_objects=False, targ
             if mask is not None:
                 slot,(ty,tx),(ax,ay)=tile_map[i]
                 value = np.zeros((ty.stop-ty.start,tx.stop-tx.start,4),np.float32)
-                value[...,3] = mask[ty,tx][::-1]
+                value[...,3] = mask[::-1]
                 metadata[4,i] = ax,ay,tx.start,active.shape[0]-ty.stop
                 metadata[5,i,:2] = value.shape[1],value.shape[0]
                 samples.append((value,(ax,ay)))
@@ -663,19 +828,12 @@ def begin(context, ui, g, path=None, *, adjustment=None, all_objects=False, targ
         colorspace=raw_preview.key(scene)
         raw_tiles=[]
         feather_tiles={}
-        for item in settings.items:
-            if not item.enabled:
-                continue
-            mask=_mask_in_roi(_coverage(item,alpha,factors),window,active)
-            if mask is None:
-                return
-            if mask is not False:
-                tile=_tile_window(mask,active.shape)
-                if item.name in feather_names:
-                    actual=_mask_in_roi(_coverage(item,alpha,actual_factors),window,active)
-                    mask=np.zeros_like(active) if actual is False else actual
-                    if mask is None:return
-                raw_tiles.append((item.name,mask,tile))
+        for name,(mask,tile) in raw_domains.items():
+            if name in feather_names:
+                actual=_intersection(_coverage(settings.items[name],alpha,actual_factors),window,active)
+                if actual is None:return
+                mask=np.zeros_like(mask) if actual is False else _tile_pixels(actual,tile)
+            raw_tiles.append((name,mask,tile))
         pack=_pack_tiles([(name,tile) for name,_,tile in raw_tiles],active.shape)
         if pack is None:
             return
@@ -687,7 +845,7 @@ def begin(context, ui, g, path=None, *, adjustment=None, all_objects=False, targ
         raw_atlas=np.zeros((rh,rw),np.float32)
         for (name,mask,(ty,tx)),(ax,ay) in zip(raw_tiles,positions):
             w,h=tx.stop-tx.start,ty.stop-ty.start
-            raw_atlas[ay:ay+h,ax:ax+w]=mask[ty,tx][::-1]
+            raw_atlas[ay:ay+h,ax:ax+w]=mask[::-1]
             raw_masks.append((name,(ax,ay,tx.start,active.shape[0]-ty.stop),(w,h)))
             if name in feather_names:
                 feather_tiles[name]=(ax,ay,ty,tx)
@@ -695,6 +853,7 @@ def begin(context, ui, g, path=None, *, adjustment=None, all_objects=False, targ
         for i,op in enumerate(operations):
             if op['dynamic_mask']:
                 metadata[5,i,2]=mask_slots[op['owner']]
+        state['light_start']=state['light_edits']=grade.light_edits(settings)
         state.update(raw_input=True,adjustment=adjustment,colorspace=colorspace,raw_masks=raw_masks,
                      raw_atlas=raw_atlas,post_indices=post_indices,stack_indices=stack_indices,metadata=metadata.copy(),raw_revision=0,
                      mode_slots={op['fill'].as_pointer():i for i,op in enumerate(operations) if op['kind']==0},
@@ -702,8 +861,9 @@ def begin(context, ui, g, path=None, *, adjustment=None, all_objects=False, targ
         if feather_tiles:
             state['raw_atlas_current']=raw_atlas.copy()
         state['bloom']=state['bloom_old']=raw_preview.bloom_values(settings)
-        state['raw_old']=state['raw_values']=raw_preview.parameters(scene,state)
+        _curve_target(state,settings,path)
         state['curve_old']=state['curve_values']=raw_preview.curve_table(scene,state)
+        state['raw_old']=state['raw_values']=raw_preview.parameters(scene,state)
     state['workspace_bytes']=workspace
     state['edit_key']=key[0]
     ui.drag_preview = state
@@ -717,8 +877,25 @@ def adjust(scene,ui,*,curve=None):
             (grade.busy() or state['revision']!=grade._compositing['started'])):
         ui.drag_preview=None
         return False
+    if state['adjustment']=='light':
+        if ops.lighting_for(scene) is None or not state.get('raw_input'):
+            ui.drag_preview=None
+            return False
+        state['light_edits']=grade.light_edits(scene.crypto_color)
+        # Keep grading, atlas and curve textures intact. During the gesture
+        # only the per-pass RGB multiplier changes.
+        revision=state['raw_revision']
+        if state.get('raw_uploaded')==revision:state['raw_uploaded']=revision+1
+        state['raw_revision']=revision+1
+        state['current']=state['origin']
+        return True
     from . import raw_preview
     if curve is not None:
+        index=state.get('curve_index')
+        if index is not None and (not 0<=index<len(scene.crypto_color.items)
+                or scene.crypto_color.items[index].name!=state['curve_target']):
+            ui.drag_preview=None
+            return False
         state['curve_override']=curve
         state['curve_values']=raw_preview.curve_table(scene,state)
     state['raw_values']=raw_preview.parameters(scene,state)
@@ -726,10 +903,9 @@ def adjust(scene,ui,*,curve=None):
     for item in scene.crypto_color.items:
         i=state['post_indices'].get(item.name)
         if i is not None:
-            tint=grade._material_tint(item)
-            amount=(tint.opacity*item.stack_opacity/100 if tint.enabled else 0.) if tint else (0. if item.fill_type=='GRADIENT' else item.fill)
+            amount = 0.0 if item.fill_type == "GRADIENT" else item.fill
             state['metadata'][0,i,3]=amount/100.
-            state['metadata'][1,i]=(*tuple(tint.color_a if tint else item.color),item.hue)
+            state['metadata'][1,i]=(*item.color,item.hue)
             state['metadata'][2,i]=(*item.neutral,item.saturation)
             state['metadata'][3,i,0]=item.keep_light/100
         end=state['stack_indices'].get(item.name)
@@ -740,12 +916,12 @@ def adjust(scene,ui,*,curve=None):
             stored=ops.preview_masks.get(item.name)
             if stored is None:return False
             changed=gradient_mask.factor(*stored,ops.preview_masks[None],item.feather)
-            mask=_mask_in_roi(changed,state['mask_window'],state['mask_active'])
+            ax,ay,ty,tx=tile
+            mask=_tile_pixels(_intersection(changed,state['mask_window'],state['mask_active']),(ty,tx))
             if mask is None:
                 return False
-            ax,ay,ty,tx=tile
             w,h=tx.stop-tx.start,ty.stop-ty.start
-            state['raw_atlas_current'][ay:ay+h,ax:ax+w]=0. if mask is False else mask[ty,tx][::-1]
+            state['raw_atlas_current'][ay:ay+h,ax:ax+w]=0. if mask is False else mask[::-1]
     end=state['stack_indices'].get('')
     if end is not None:
         state['metadata'][0,end,3]=scene.crypto_color.stack_opacity/100
@@ -790,11 +966,13 @@ def finish(scene, ui, *, request=True):
             if state["control"] or state["original_ramp"] != state["ramp"]:
                 # Commit the same single stack as the non-preview slider.
                 # A handle shared with another edit falls back to full sync
-                # in grade.request, as do tint and topology changes there.
+                # in grade.request, as do topology changes.
                 path=state["path"]
                 if (is_fill_preview(state) and not state["edit_key"][4]
                         and str(path[-1]).startswith("layer:")):
                     grade.request_fill(scene,path)
+                elif state.get("adjustment")=="light":
+                    grade.request(scene,("light",))
                 else:
                     grade.request(scene)
             else:
@@ -993,14 +1171,18 @@ def _shader(display, uv=False, colorspace=None, *, indexed=None):
         info.sampler(7,"FLOAT_2D","stationary")
         info.sampler(8,"FLOAT_2D","operations")
         info.sampler(9,"FLOAT_2D","rawGlow" if colorspace is not None else "correctionMap")
+        # Declare wide vectors first. Blender checks the padded push constant
+        # size after every declaration, including UV and raw replay variants.
+        for key in ("firstLine","lastLine","params"):
+            info.push_constant("VEC4",key)
         info.push_constant("VEC2","imageSize")
+        if colorspace is not None:
+            info.push_constant('VEC2','fullSize')
         info.push_constant("FLOAT","grainAmount")
         info.push_constant("INT","grainDimensions")
         info.push_constant("INT","newCount")
         info.push_constant("INT","calibrate")
         info.push_constant("INT","bounded")
-        for key in ("firstLine","lastLine","params"):
-            info.push_constant("VEC4",key)
         ramp_source = _RAMP_SOURCE
         if uv:
             uv_preview.configure(info)
@@ -1217,7 +1399,6 @@ def _shader(display, uv=False, colorspace=None, *, indexed=None):
             info.sampler(11,'FLOAT_2D','rawMasks')
             info.sampler(12,'FLOAT_2D','rawCurve')
             info.sampler(13,'FLOAT_2D','rawPrevious')
-            info.push_constant('VEC2','fullSize')
             info.push_constant('INT','rawBaseline')
             ocio_code,ocio_textures=raw_preview.shader_source(info,colorspace)
             start=fragment.index('        void main(){')
@@ -1311,6 +1492,24 @@ def _viewer_texture(pixels):
     return _texture(pixels)
 
 
+def _viewer_region(scene,viewer,x,y,w,h,*,full=False):
+    """Share only a settled, immutable Viewer slice. Predictions stay private."""
+    key=_viewer_key(scene,viewer)
+    width,height=key[-1]
+    if x<0 or y<0 or min(w,h)<=0 or x+w>width or y+h>height:
+        raise ValueError("Preview region outside the Viewer")
+    for _,state in _ready.values():
+        if state.get('viewer_key')!=key or state['offset']!=(x,y):continue
+        texture=state['base_tex']
+        if (texture.width,texture.height)==(w,h):return texture
+    pixels=_viewer_pixels(scene,viewer)[y:y+h,x:x+w]
+    # Full precision is already charged in the replay workspace. Avoid a
+    # second CPU pass over large light previews between consecutive edits.
+    if full or scene.crypto_color.light_pass and w*h>=1024**2:
+        return _texture(pixels)
+    return _viewer_texture(pixels)
+
+
 def _warm_target(settings,ui):
     hover=ui.hover or ()
     if hover and hover[0]=='slider' and len(hover)>2 and hover[1] in {'mask','picture'}:
@@ -1339,8 +1538,6 @@ def _warm_target(settings,ui):
             index=int(path[-1][6:])
             if index<len(owner.layers):
                 g=owner.layers[index]
-                if path[0]=='mask' and grade._material_tint(owner)==g:
-                    return tuple(path),None,'material_tint',False,()
                 return tuple(path),g,None,False,()
     if ui.tab=='picture':
         return ('picture',),None,'warm',False,()
@@ -1364,8 +1561,7 @@ def _layer_warm_target(settings):
     if not item.layers:return None
     index=min(item.layer_index,len(item.layers)-1)
     path=('mask',settings.index,f'layer:{index}')
-    g=item.layers[index]
-    return (path,None,'material_tint',False,()) if grade._material_tint(item)==g else (path,g,None,False,())
+    return path,item.layers[index],None,False,()
 
 
 def _global_layer_warm_target(settings):
@@ -1384,12 +1580,11 @@ def _rebase(scene,state,g,adjustment):
         target=uv_preview._preview_size(tuple(g.image.size),state['size'],state['box'],g.image_scale)
         if target!=(state.get('fill_proxy') or tuple(g.image.size)):return False
     viewer=ops.viewer_image()
-    if viewer is None or not viewer.has_data:
+    if viewer is None or not viewer.has_data or tuple(viewer.size)!=state['size']:
         return False
-    pixels=_viewer_pixels(scene,viewer)
     x,y=state['offset']
     w,h=state['output'].width,state['output'].height
-    state['base_tex']=_viewer_texture(pixels[y:y+h,x:x+w])
+    state['base_tex']=_viewer_region(scene,viewer,x,y,w,h)
     state['revision']=grade._compositing['started']
     state.pop('released',None)
     state.pop('carry',None)
@@ -1405,6 +1600,9 @@ def _rebase(scene,state,g,adjustment):
         if 'uv' in state:
             state['uv']=state['original_uv']=uv_preview.transform(g)
     if state.get('raw_input'):
+        state.pop('curve_override',None)
+        state.pop('curve_draw',None)
+        state['light_start']=state['light_edits']=grade.light_edits(scene.crypto_color)
         state['raw_old']=state['raw_values']
         state['curve_old']=state['curve_values']
         state['bloom_old']=state['bloom']
@@ -1431,16 +1629,82 @@ def _static_inputs(scene,colorspace,signature):
             tuple(ops.raw_preview_source.shape),scene.render.resolution_x,scene.render.resolution_y)
 
 
+def _refresh_global_gradient(scene,colorspace,cache):
+    """Update one global ramp in the retired parent after an isolated edit."""
+    if _reuse is None or 'global' not in _ready:return
+    signature,edited=_reuse
+    marker=edited.get('gradient_static')
+    if marker is None or edited.get('live_fill'):return
+    prior,parent=_ready['global']
+    key=_ready_key(scene,('picture',),None,'warm',False,())
+    if (prior==key or prior[0]!=key[0] or prior[1]!=edited['revision']
+            or edited['edit_key'][:2]!=key[0][:2] or parent.get('released') is not None
+            or parent['stationary_tex'] is not edited['stationary_tex']
+            or not parent.get('fixed') or parent.get('feather_tiles')):return
+    layers=scene.crypto_color.layers
+    index=int(edited['edit_key'][2][-1][6:])
+    if not 0<=index<len(layers):return
+    g=layers[index]
+    if (not g.enabled or not g.opacity or g.paint!='GRADIENT'
+            or marker!=(g.as_pointer(),_signature(scene,index))
+            or signature!=_signature(scene)):return
+    fixed=_static_inputs(scene,colorspace,signature)
+    old=parent['fixed']
+    # The layer snapshot at fixed[1] was checked above, excluding just
+    # the baked fields. Never reuse dirty images or a changed render setup.
+    if not fixed or old[0]!=fixed[0] or old[2:]!=fixed[2:]:return
+    i=parent['mode_slots'].get(g.as_pointer())
+    if i is None:return
+    data=parent['metadata']
+    ax,ay,tx,ty=map(int,data[4,i])
+    w,h=parent['size']
+    if (tx,ty)!=(0,0) or tuple(data[5,i,:2])!=(w,h):return
+    sample=_stationary_ramp(g,(0.,0.,1.,1.),(w,h),(slice(0,h),slice(0,w)),parent['half_coords'],None)
+    if not _update_stationary_ramp(cache,parent['stationary_tex'],(ax,ay),sample):return
+    # No stale sibling may become readable. The ordinary refresh path will
+    # fetch the new Viewer and regenerate the prediction before publication.
+    del _ready['global']
+    parent['fixed']=fixed
+    _refresh['global']=(key,parent)
+    # A crop made from this exact parent already sees the updated tile.
+    # Retire it until its own Viewer region and baseline have been refreshed.
+    if 'local' in _ready:
+        local_key,crop=_ready['local']
+        if (local_key[0][:2]==prior[0][:2] and local_key[1:]==prior[1:]
+                and crop.get('raw_input') and crop.get('fixed')==old
+                and crop.get('stationary_tex') is parent['stationary_tex']
+                and crop['mode_slots'].get(g.as_pointer())==i
+                and not crop.get('feather_tiles') and 'released' not in crop):
+            del _ready['local']
+            crop['fixed']=fixed
+            _refresh['local']=((local_key[0],*key[1:]),crop)
+
+
 def _retain_siblings(scene,colorspace):
     revision=(grade._compositing['started'],grade._compositing['finished'])
     generation=(scene.session_uid,ops.mask_map_version)
     for slot,(key,_) in tuple(_refresh.items()):
         if key[0][:2]!=generation or key[1:]!=revision:
             del _refresh[slot]
-    if _reuse is None or not _ready:return
+    if not _ready:return
+    if _reuse is None:
+        # Bypass and Reset Light have no released slider to rebase. Keep only
+        # the previous generation's immutable inputs. Warmup rechecks the full
+        # static signature before rebuilding the prediction from new light values.
+        entry=_ready.get("global")
+        if entry is None:return
+        key,state=entry
+        if (key[0][:2]!=generation or key[1:]!=(revision[0]-1,revision[1]-1)
+                or not is_global_adjustment(state) or not state.get("fixed")
+                or state.get("feather_tiles") or "released" in state
+                or state.get("light_edits",())==grade.light_edits(scene.crypto_color)):
+            return
+        _refresh["global"]=((key[0],*revision),state)
+        del _ready["global"]
+        return
     signature,edited=_reuse
     if (edited['edit_key'][3]!='adjustment' or edited['edit_key'][:2]!=generation
-            or edited.get('adjustment')=='material_tint' or not edited.get('fixed')):return
+            or not edited.get('fixed')):return
     if not any(k[1:]!=revision for k,_ in _ready.values()):return
     if signature!=_signature(scene):return
     fixed=_static_inputs(scene,colorspace,signature)
@@ -1461,14 +1725,27 @@ def _refresh_parameters(scene,state,adjustment):
     if not viewer or not viewer.has_data or tuple(viewer.size)!=state['size']:return False
     x,y=state['offset']
     w,h=state['output'].width,state['output'].height
-    state['base_tex']=_viewer_texture(_viewer_pixels(scene,viewer)[y:y+h,x:x+w])
+    # The full-frame layer and its parent share one texture on rebase.
+    # A single float32 upload costs at most the two former float16 copies
+    # and avoids scanning all channels on the main thread between gestures.
+    shared=(_reuse and _reuse[1].get('gradient_static') and is_global_adjustment(state)
+            and state['stationary_tex'] is _reuse[1].get('stationary_tex'))
+    state['base_tex']=_viewer_region(scene,viewer,x,y,w,h,full=shared)
     state.pop('curve_override',None)
+    state['light_start']=state['light_edits']=grade.light_edits(scene.crypto_color)
     state.pop('raw_previous_tex',None)
     state.pop('shown',None)
+    parent=_ready.get('global')
+    if parent and parent[0]==_ready_key(scene,('picture',),None,'warm',False,()):
+        # A cropped replay uses the same lookup rows as this settled frame.
+        # The next curve edit replaces the table instead of mutating it.
+        for field in ('curve_values','curve_old','curve_rows','curve_old_tex'):
+            state[field]=parent[1][field]
+    else:
+        state['curve_values']=state['curve_old']=raw_preview.curve_table(scene,state)
+        state['curve_old_tex']=_texture(state['curve_old'])
     state['raw_values']=state['raw_old']=raw_preview.parameters(scene,state)
-    state['curve_values']=state['curve_old']=raw_preview.curve_table(scene,state)
     state['raw_old_tex']=_texture(state['raw_old'])
-    state['curve_old_tex']=_texture(state['curve_old'])
     state['bloom']=state['bloom_old']=raw_preview.bloom_values(scene.crypto_color)
     state['grain']=scene.crypto_color.grain/100
     state['raw_revision']+=1
@@ -1481,15 +1758,15 @@ def _local_from_global(scene,key,adjustment,colorspace):
     from . import raw_preview
     path=key[0][2]
     entry=_ready.get('global')
-    if (key[0][4] or len(path)!=2 or adjustment=='material_tint' or not entry
+    if (key[0][4] or len(path)!=2 or not entry
             or entry[0]!=_ready_key(scene,('picture',),None,'warm',False,())):
         return
     full=entry[1]
     settings=scene.crypto_color
     owner=settings.items[path[1]]
-    if (not owner.enabled or settings.glare or settings.compare or not _same_parent(scene,full,colorspace)):
+    if (not owner.enabled or settings.glare or not _same_parent(scene,full,colorspace)):
         return
-    factors=ops.display_prefix[2] if ops.display_prefix is not None else {}
+    factors=_replay_factors(scene,ops.preview_masks[None],ops.display_prefix)
     coverage=_coverage(owner,ops.preview_masks[None],factors)
     if coverage is None:return
     active,(ys,xs)=coverage
@@ -1506,13 +1783,14 @@ def _local_from_global(scene,key,adjustment,colorspace):
     state={k:full[k] for k in (
         'version','scene','revision','half_coords','size','grain','grain_dimensions','bounded',
         'raw_input','colorspace','post_indices','stack_indices','mode_slots','bloom','bloom_old',
-        'curve_old','curve_values','stationary_tex','raw_masks_tex','curve_old_tex','ramp','original_ramp')}
+        'curve_old','curve_values','curve_rows','stationary_tex','raw_masks_tex','curve_old_tex','ramp','original_ramp')}
     state.update(workspace_bytes=active.size*84,control=True,path=path,edit_key=key[0],adjustment=adjustment,feather_tiles={},
                  raw_revision=0,shape=0,origin=(0.,0.,0.,0.),box=tuple(owner.bbox),offset=(x,y),
                  mask_active=active,mask_window=(ys,xs),raw_masks=masks,metadata=metadata)
     state['raw_old']=state['raw_values']=raw_preview.parameters(scene,state)
     state['raw_old_tex']=_texture(state['raw_old'])
-    state['base_tex']=_viewer_texture(_viewer_pixels(scene,ops.viewer_image())[rows,xs])
+    state['base_tex']=_viewer_region(scene,ops.viewer_image(),x,y,active.shape[1],active.shape[0])
+    state['light_start']=state['light_edits']=grade.light_edits(settings)
     state['under_tex']=_texture(ops.raw_preview_source[ys,xs][::-1])
     state['weight_tex']=_texture(active[::-1],'R32F')
     return _allocate_replay(state)
@@ -1550,7 +1828,7 @@ def _layer_from_parent(scene,key,g,colorspace):
     if (local.get('feather_tiles') or settings.glare
             or (not full and (not owner.enabled or owner.stack_mode!='PASS')) or not owner.stack_opacity
             or not g.enabled or not g.opacity or g.mode not in FILL_MODES
-            or settings.compare or not _same_parent(scene,local,colorspace)):
+            or not _same_parent(scene,local,colorspace)):
         return
     workspace=local['mask_active'].size*84
     if not _fits_replay(workspace,0,local['stationary_tex']):return
@@ -1567,13 +1845,20 @@ def _layer_from_parent(scene,key,g,colorspace):
     state={k:local[k] for k in (
         'version','scene','revision','half_coords','box','size','offset','grain','grain_dimensions',
         'bounded','raw_input','colorspace','raw_masks','post_indices','stack_indices','mask_window',
-        'mask_active','bloom','bloom_old','raw_old','raw_values','curve_old','curve_values',
+        'mask_active','bloom','bloom_old','raw_old','raw_values','curve_old','curve_values','curve_rows',
         'base_tex','under_tex','weight_tex','stationary_tex','raw_masks_tex','raw_old_tex','curve_old_tex')}
     ramp=_ramp(g)
     state.update(workspace_bytes=workspace,control=True,path=path,edit_key=key[0],adjustment=None,feather_tiles={},raw_revision=0,
                  mode_slots={k:v for k,v in local['mode_slots'].items() if v!=i},
                  shape=int(g.kind=='RADIAL'),origin=_line(g,state['box'],state['size']),
                  ramp=ramp,original_ramp=ramp,metadata=metadata)
+    if full and g.paint=='GRADIENT' and local.get('fixed'):
+        index=int(path[-1][6:])
+        state['gradient_static']=(g.as_pointer(),_signature(scene,index))
+    if local.get('light_edits') and display is None:
+        # Do not let a fill retain writable ping-pong targets from its parent.
+        state['under_tex']=local['light_base_tex']
+        state['light_start']=state['light_edits']=local['light_edits']
     if display is not None:
         # Match begin's display-space input while sharing the unchanged atlas.
         state['raw_input']=False
@@ -1591,7 +1876,6 @@ def before_delete(scene,owner,index):
     global _deleted_fill
     _deleted_fill=None
     if grade.busy() or owner.stack_mode!='PASS' or not _ready:return
-    if not index and hasattr(owner,'mix_mode') and grade._material_tint(owner):return
     revision=grade._compositing['started'],grade._compositing['finished']
     if not any(k[1:]==revision for k,_ in _ready.values()):return
     pointers=[g.as_pointer() for g in owner.layers]
@@ -1601,7 +1885,7 @@ def before_delete(scene,owner,index):
 
 def after_delete(scene,owner,previous):
     global _deleted_fill
-    if not previous or (hasattr(owner,'mix_mode') and grade._material_tint(owner)):return
+    if not previous:return
     revision,pointer,remaining,before,image=previous
     remap=dict(zip(remaining,(g.as_pointer() for g in owner.layers)))
     _deleted_fill=revision,pointer,remap,before,_signature(scene),image
@@ -1660,7 +1944,6 @@ def mark_picked_fill(scene,path,fill):
     _picked_fill=None
     if not _ready or grade.busy() or not fill or not fill.enabled or not fill.opacity:return
     if fill.paint not in {'SOLID','GRADIENT'} or not str(path[-1]).startswith('layer:'):return
-    if path[0]=='mask' and grade._material_tint(scene.crypto_color.items[path[1]])==fill:return
     key=_ready_key(scene,path,fill,None,False,())
     if not any(k[1:]==key[1:] and k[0][:2]==key[0][:2] for k,_ in _ready.values()):return
     _picked_fill=key,fill.as_pointer(),_signature(scene)
@@ -1716,7 +1999,7 @@ def _refresh_picked_fill(scene,colorspace,cache):
                 if path[0]=='mask':
                     box=tuple(owner.bbox)
                     if owner.stack_mode=='PASS':
-                        factors=ops.display_prefix[2] if ops.display_prefix is not None else {}
+                        factors=_replay_factors(scene,ops.preview_masks[None],ops.display_prefix)
                         coverage=_coverage(owner,ops.preview_masks[None],factors)
                         if coverage is None:continue
                         factor,(ys,xs)=coverage
@@ -1730,14 +2013,26 @@ def _refresh_picked_fill(scene,colorspace,cache):
         w,h=state['output'].width,state['output'].height
         roi=x,y,w,h
         if roi not in bases:
-            bases[roi]=_viewer_texture(_viewer_pixels(scene,viewer)[y:y+h,x:x+w])
+            bases[roi]=_viewer_region(scene,viewer,x,y,w,h)
         state['base_tex']=bases[roi]
+        state['viewer_key']=_viewer_key(scene,viewer)
         for field in ('shown','calibrated','correction_tex','raw_previous_tex'):
             state.pop(field,None)
         state['revision']=revision[0]
         if state.get('raw_input'):state['fixed']=new
         _ready[slot]=((prior[0],*revision),state)
     return bool(bases)
+
+
+def _prime_viewer(scene,viewer):
+    """Separate large settled Viewer reads from replay uploads, including rebase."""
+    source=ops.raw_preview_source
+    if (scene.crypto_color.light_pass and viewer.has_data
+            and tuple(viewer.size)==source.shape[1::-1] and source.nbytes>=16*1024**2
+            and (_viewer_cache is None or _viewer_cache[0]!=_viewer_key(scene,viewer))):
+        _viewer_pixels(scene,viewer)
+        return True
+    return False
 
 
 def warmup(context,ui,cache,*,global_only=False,blend_path=None):
@@ -1749,8 +2044,10 @@ def warmup(context,ui,cache,*,global_only=False,blend_path=None):
         return
     if grade.busy() or ops.rendering() or ui.press or getattr(ui,'drag_preview',None):
         return
-    if context.space_data.image!=ops.viewer_image():
+    viewer=ops.viewer_image()
+    if viewer is None or context.space_data.image!=viewer:
         return
+    _check_viewer(viewer)
     from . import raw_preview
     colorspace=raw_preview.key(scene)
     if colorspace is None:
@@ -1761,6 +2058,7 @@ def warmup(context,ui,cache,*,global_only=False,blend_path=None):
     if _picked_fill and _refresh_picked_fill(scene,colorspace,cache):return True
     if _deleted_fill:_retain_after_delete(scene,colorspace)
     _retain_siblings(scene,colorspace)
+    _refresh_global_gradient(scene,colorspace,cache)
     _prune_ready(scene)
     program=('drag_raw',False,colorspace)
     if program not in cache and ('warmup_failed',program) not in cache:
@@ -1790,6 +2088,12 @@ def warmup(context,ui,cache,*,global_only=False,blend_path=None):
             targets.append(_object_warm_target(settings))
         targets.extend((preferred,_object_warm_target(settings),_layer_warm_target(settings),
                         _global_layer_warm_target(settings)))
+    # Only the focused Viewer may choose the shared light texture working set.
+    if (not global_only and not blend_path and "global" in _ready
+            and (getattr(ui,"advanced",None) or ui.tab=='mask')):
+        entry,full=_ready["global"]
+        if entry==_ready_key(scene,*global_target) and _warm_lighting(scene,ui,cache,full):
+            return True
     slots=set()
     for candidate in targets:
         if candidate is None:continue
@@ -1803,6 +2107,10 @@ def warmup(context,ui,cache,*,global_only=False,blend_path=None):
     else:return
     path,g,adjustment,all_objects,targets=target
     slot=_ready_slot(key)
+    # Prime the CPU snapshot on its own idle draw. Do not mark the target
+    # attempted or hold a partial replay. A press can still begin immediately.
+    if slot=='global' and not blend_path and _prime_viewer(scene,viewer):
+        return True
     _warm_attempt[slot]=key
     _ready.pop(slot,None)
     state=None
@@ -1833,10 +2141,18 @@ def warmup(context,ui,cache,*,global_only=False,blend_path=None):
             if old is not None and (old.width*old.height*16 > LIMIT or _reuse[0]!=_signature(scene)):
                 _reuse=None
             old=None
+        if (slot=='global' and not blend_path and ops.preview_masks.get(None) is not None
+                and uv_preview.prime_window(scene.crypto_color,ops.preview_masks[None])):
+            # Only the immutable UV window is cached. Recheck all dependencies
+            # on the next draw before creating or publishing any replay.
+            _warm_attempt.pop(slot,None)
+            return True
         dummy=SimpleNamespace(edit=path,wipe=None,clip=False,drag_preview=None)
         begin(context,dummy,g,path,adjustment=adjustment,all_objects=all_objects,targets=targets,use_ready=False)
         state=dummy.drag_preview
     if state is not None:
+        if 'base' in state and scene.crypto_color.light_pass and state['base'].size>=4*1024**2:
+            state['full_viewer']=True
         state['current']=state['origin']
         viewport=gpu.state.viewport_get()
         try:
@@ -1848,7 +2164,9 @@ def warmup(context,ui,cache,*,global_only=False,blend_path=None):
         if state.get('raw_input'):
             signature=_signature(scene)
             state['fixed']=_static_inputs(scene,colorspace,signature)
+            state['grade_prefix']=signature[0][:-1]
             state['snapshot']=(colorspace,signature) if not state['fixed'] else None
+        state['viewer_key']=_viewer_key(scene,viewer)
         _ready[slot]=(key,state)
     return True
 
@@ -1965,7 +2283,7 @@ def _stationary_atlas(samples,size,cache):
 def _upload(state,cache,*,warm=False):
     h,w=state['weight'].shape
     # A cold gesture must not wait for the whole Viewer precision scan.
-    upload_base=_viewer_texture if warm else _texture
+    upload_base=_viewer_texture if warm and not state.pop('full_viewer',False) else _texture
     state['base_tex']=upload_base(state.pop('base'))
     weight=state.pop('weight')
     if state.pop('unit_weight',False):
@@ -2000,6 +2318,62 @@ def _bind_glow(shader,state,cache,values):
     shader.uniform_sampler('rawGlow',glow)
 
 
+def _warm_lighting(scene,ui,cache,state):
+    """Prepare at most one source plane on an idle frame, prioritising hover."""
+    hover=ui.hover or ()
+    target=getattr(ui,"advanced",None)
+    selection=(ui.tab=='mask' and ui.open.get('mask_selection') or
+               hover and (hover[0] in {'selection_swatch','selection_color','selection_pick'}
+                          or hover[1:2]==('selection',)))
+    if selection:
+        settings=scene.crypto_color
+        if not 0<=settings.index<len(settings.items):return
+        target=(settings.layer,settings.items[settings.index].name)
+    if not target:return
+    session=ops.lighting_for(scene)
+    if not session or target[0]!=session.layer or target[1] not in session.names:return
+    from . import light_preview
+    index=session.names.index(target[1])
+    preferred=(hover[-1].removeprefix('light_') if hover and hover[0] in {'slider','light_color'}
+               and isinstance(hover[-1],str) else None)
+    keys=[]
+    if target==getattr(ui,"advanced",None):
+        item=scene.crypto_color.items.get(target[1])
+        if item is None:return
+        profile=session.profiles[index]
+        visible=profile.visible(item,ui.all_passes==target)
+        keys=[key for key in grade.LIGHT_PASSES if key in visible]
+        keys.sort(key=lambda key:(key!=preferred,-profile.influence[key]))
+    if selection:
+        position=1 if keys and keys[0]==preferred else 0
+        keys[position:position]=light_preview.SELECTION_PLANES
+    if not keys:return
+    state.setdefault('light_base_tex',state['under_tex'])
+    return light_preview.warm_next(state,cache,session,index,keys)
+
+
+def _light_input(state,cache):
+    edits=state['light_edits']
+    if 'raw_previous_tex' not in state and state['light_start']!=edits:
+        # A cold grab may arrive before the idle prediction. Calibrate on
+        # the original light values before drawing the first moved frame.
+        state['light_edits']=state['light_start']
+        try:_render(state,cache,warm=True)
+        finally:
+            state['light_edits']=edits
+            state.pop('shown',None)
+    if state.get('light_uploaded',())==edits:return
+    from . import light_preview
+    session=ops.lighting
+    if session is None or state['version']!=ops.mask_map_version:
+        raise ValueError("Light pass generation expired")
+    state.setdefault('light_base_tex',state['under_tex'])
+    state['under_tex']=light_preview.mix(state,cache,session,edits)
+    state['light_uploaded']=edits
+    state.pop('bloom_revision',None)
+    state.pop('bloom_threshold',None)
+
+
 def _render(state,cache,*,warm=False):
     global draws
     uv='uv' in state
@@ -2012,6 +2386,11 @@ def _render(state,cache,*,warm=False):
         cache[program]=_shader(False,uv,state['colorspace'] if raw else None)
     if 'output' not in state:
         _upload(state,cache,warm=warm)
+    elif 'base' in state:
+        # The retry timer can read the Viewer but only a draw may upload it.
+        state['base_tex']=_texture(state.pop('base'))
+    if raw and 'light_edits' in state:
+        _light_input(state,cache)
     w,h=state['output'].width,state['output'].height
     x,y=state['offset']
     if state.get('uploaded') != state['ramp']:
@@ -2122,12 +2501,6 @@ def mode_replay(scene,path,fill,value):
     """Borrow a finished replay. A hover never builds a cache or writes RNA."""
     if value not in FILL_MODES or not fill or not fill.enabled or not fill.opacity:
         return
-    # Preserve-lighting tint is evaluated before the cached display stack.
-    # A display-only replay would misrepresent a switch back to that mode.
-    if path[0]=='mask' and path[-1]=='layer:0' and fill.tint_source and fill.paint=='SOLID':
-        owner=scene.crypto_color.items[path[1]]
-        if owner.stack_mode=='PASS' and value==('NORMAL' if owner.mix_mode=='RAW' else 'COLOR'):
-            return
     pointer=fill.as_pointer()
     generation=(scene.session_uid,ops.mask_map_version)
     revision=(grade._compositing['started'],grade._compositing['finished'])

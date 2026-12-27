@@ -58,8 +58,8 @@ def exercise():
     s.index=next(i for i,g in enumerate(s.items) if g==item)
     for base,owner in ((("mask",s.index),item),(("picture",),s)):
         ui.tab="picture" if owner==s else "layers"
-        ui.open["gradients"]=True
-        ui.open["color"]=False
+        ui.open.update(light=False, gradients=True)
+        ui.scroll=0.
         p.props.muted=True
         try:
             while len(owner.layers)<3:

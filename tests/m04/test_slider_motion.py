@@ -4,10 +4,12 @@ from pathlib import Path
 import sys
 from types import SimpleNamespace as NS
 import unittest
+from unittest.mock import patch
 
 ROOT = Path(__file__).resolve().parents[2]
 sys.path.insert(0, str(ROOT))
 import motion
+import native
 
 
 class Slider(unittest.TestCase):
@@ -36,7 +38,7 @@ class Slider(unittest.TestCase):
             self.writes.append(value)
             setattr(owner, prop, value)
 
-        env = dict(ui=self.ui, FINE=.1, _owner=lambda st, path: st,
+        env = dict(ui=self.ui, native=native, FINE=.1, _owner=lambda st, path: st,
                    _targets=lambda *_: [], _set_fill_value=write,
                    _undo_step=lambda: self.undo.append(self.owner.grain))
         exec(self.code, env)
@@ -52,6 +54,23 @@ class Slider(unittest.TestCase):
     def position(self, dt):
         self.now += dt
         return self.ui.anim.slider_position(self.track, self.owner.grain / 100.)
+
+    @patch.object(native, "lib", None)
+    def test_detents_follow_logical_pixels_and_shift_bypasses_them(self):
+        # A midpoint may represent zero, gamma 1, or 100% on a 0–400% rail.
+        for lo,hi,d in ((-3.,3.,0.),(.2,3.,1.),(0.,400.,100.),(0.,100.,None)):
+            for center in ([.5] if lo else [0.] if d is None else [0.,.5]):
+                for sign in ((-1,1) if center else (1,)):
+                    for px in (0,1,2,3,4,5,6,8,9,10,31,62):
+                        t=center+sign*px/124
+                        actual=self.p._ununit(t,lo,hi,d,dragging=True)
+                        pos=self.p._unit(actual,lo,hi,d)
+                        fine=self.p._ununit(t,lo,hi,d,True,dragging=True)
+                        self.assertAlmostEqual(self.p._unit(fine,lo,hi,d),t)
+                        if px<=4:self.assertAlmostEqual(pos,center)
+                        elif px<9:self.assertTrue(0<abs(pos-center)<abs(t-center))
+                        else:self.assertAlmostEqual(pos,t)
+        self.assertAlmostEqual(self.p._ununit(.02,0.,100.,None),2.)
 
     def test_double_click_preserves_selected_value_and_single_undo(self):
         self.press(80)

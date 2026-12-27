@@ -23,7 +23,7 @@ class Handoff(unittest.TestCase):
                         metadata=self.table,mode_slots={123:1},raw_masks=[("red",(),())],
                         raw_previous_tex=object(),raw_revision=5,size=(4,3),offset=(0,0))
         self.env=dict(ops=NS(preview_masks={None:np.ones((3,4))}),_reuse=("same",self.state),
-                      _signature=lambda scene:"same",grade=NS(_material_tint=lambda owner:None),
+                      _signature=lambda scene:"same",
                       _line=lambda *args:(1,2,3,4),_ramp=lambda g:(),FILL_MODES={"NORMAL":0})
         exec(compile(tree,str(src),"exec"),self.env)
 

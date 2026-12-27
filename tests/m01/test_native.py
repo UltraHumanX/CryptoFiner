@@ -44,6 +44,31 @@ assert (u == 77).all() and (f == 77).all()
 assert lib.murmur(None, 1, 42) == 0
 assert lib.murmur(b"", 0, 42) == 0x087FCD5C
 
+
+def undo_reference():
+    # One predictor spans both halves. Check every tail and both parities,
+    # with unaligned input/output, overflow, and guards around the destination.
+    rng = np.random.default_rng(854)
+    for n in (*range(161), 4095, 4096, 4097, 131071):
+        src = rng.integers(0, 256, n + 1, dtype=np.uint8)[1:]
+        dst = np.full(n + 11, 77, np.uint8)
+        for value in (None, 0, 128, 255):
+            if value is not None:
+                src.fill(value)
+            delta = src - np.uint8(128)
+            delta[:1] = src[:1]
+            decoded = np.cumsum(delta, dtype=np.uint8)
+            expected = np.full_like(dst, 77)
+            half = (n + 1) // 2
+            expected[3:3+n:2] = decoded[:half]
+            expected[4:3+n:2] = decoded[half:]
+            dst.fill(77)
+            lib.undo(ptr(src), ptr(dst) + 3, n)
+            np.testing.assert_array_equal(dst, expected)
+
+
+undo_reference()
+
 keys = np.array([3,5], np.uint32)
 ids = np.array([3,3,5,5], np.uint32)
 cov = np.ones(4, np.float32)
@@ -76,6 +101,39 @@ assert lib.roi(*wide_args) and np.all(crop == 1)
 pointers[1] = pointers[0]
 lib.scatter(*args)
 assert not planes.any()
+
+
+def scatter_reference():
+    # Duplicate keys use the last plane. Runs cross rows and have holes on both edges.
+    rng = np.random.default_rng(841)
+    keys = np.array([7, 3, 7, 0xFFFFFFFF], np.uint32)
+    for w in (1, 7, 31, 64, 257):
+        n = w * 13
+        ids = rng.choice(np.array([0, 3, 7, 8, 0xFFFFFFFF], np.uint32), n)
+        ids[w-1:4*w] = 7
+        cov = rng.random(n, dtype=np.float32)
+        cov[::5] = np.resize(np.array([0, -1, np.inf, -np.inf, np.nan], np.float32), len(cov[::5]))
+        cov[w-1] = 0
+        planes = rng.random((len(keys), n), dtype=np.float32)
+        boxes = np.tile(np.array([13, 0, w, 0], np.uintp), (len(keys), 1))
+        pointers = np.array([ptr(p) for p in planes], np.uintp)
+        expected, bounds = planes.copy(), boxes.copy()
+        slots = {key: i for i, key in enumerate(keys)}
+        for _ in range(2):
+            for pos, (key, value) in enumerate(zip(ids, cov)):
+                if key not in slots or not np.isfinite(value) or value <= 0:
+                    continue
+                i = slots[key]
+                expected[i, pos] += value
+                y, x = divmod(pos, w)
+                a, b, l, r = bounds[i]
+                bounds[i] = min(a, y), max(b, y+1), min(l, x), max(r, x+1)
+            lib.scatter(ptr(ids), ptr(cov), n, w, ptr(keys), ptr(pointers), ptr(boxes), len(keys))
+            assert planes.tobytes() == expected.tobytes()
+            assert boxes.tobytes() == bounds.tobytes()
+
+
+scatter_reference()
 
 raw = np.ones((2,4),np.float32)
 raw[:,:3] = np.finfo(np.float32).max
@@ -148,6 +206,19 @@ for actual, fallback in zip(native_result,fallback_result):
 assert native.drag(1,2,1,100) == 0
 for backend in (None,lib):
     native.lib = backend
+    for sign in (-1.,1.):
+        samples=[]
+        for quarter in range(249):
+            distance=quarter*.25
+            x=sign*distance/62.
+            value=native.drag(x,-1.,1.,124.)
+            assert value==lib.cf_drag(x,-1.,1.,124.,0)
+            assert native.drag(x,-1.,1.,124.,True)==x
+            if distance<=4.:assert value==0.
+            elif distance<9.:assert 0.<abs(value)<abs(x)
+            else:assert value==x
+            samples.append(abs(value))
+        assert samples==sorted(samples)
     try:
         native.masks({"i":np.zeros(1,np.float32),"a":np.zeros(1,np.float32)},
                      [("i","a")],{},1,counted)
