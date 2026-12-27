@@ -2,7 +2,9 @@
 
 ## 0.8.5 - Windows x64 and macOS on Apple Silicon (stable)
 
-[Release](https://github.com/UltraHumanX/CryptoFiner/releases/tag/v0.8.5) · [Windows x64](https://github.com/UltraHumanX/CryptoFiner/releases/download/v0.8.5/CryptoFiner-0.8.5-Windows-x64.zip) · [macOS Apple Silicon](https://github.com/UltraHumanX/CryptoFiner/releases/download/v0.8.5/CryptoFiner-0.8.5-macOS-arm64.zip) · [Source](https://github.com/UltraHumanX/CryptoFiner/tree/93eeb0292de9c8b039d834f50e130e06e87f3172)
+[Release](https://github.com/UltraHumanX/CryptoFiner/releases/tag/v0.8.5) · [Windows x64](https://github.com/UltraHumanX/CryptoFiner/releases/download/v0.8.5/CryptoFiner-0.8.5-Windows-x64.zip) · [macOS Apple Silicon](https://github.com/UltraHumanX/CryptoFiner/releases/download/v0.8.5/CryptoFiner-0.8.5-macOS-arm64.zip) · [Windows source](https://github.com/UltraHumanX/CryptoFiner/tree/93eeb0292de9c8b039d834f50e130e06e87f3172) · [macOS source](https://github.com/UltraHumanX/CryptoFiner/tree/7534a681d1f79d699c7b134581fd372fdd8a9999)
+
+**macOS fix.** Send to Photoshop now passes the script as UTF-8 text. Scenes with Windows working paths use the project folder on Mac without changing the saved Windows path.
 
 ### Relight Your Render, Object by Object
 

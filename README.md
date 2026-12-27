@@ -17,7 +17,9 @@ Relight a single object, change a material color, replace a label using its UVs,
 | Windows x64 | [Download ZIP](https://github.com/UltraHumanX/CryptoFiner/releases/download/v0.8.5/CryptoFiner-0.8.5-Windows-x64.zip) | [Download ZIP](https://github.com/UltraHumanX/CryptoFiner/releases/download/v0.8.2/CryptoFiner-0.8.2-Windows-x64.zip) |
 | macOS Apple Silicon | [Download ZIP](https://github.com/UltraHumanX/CryptoFiner/releases/download/v0.8.5/CryptoFiner-0.8.5-macOS-arm64.zip) | [Download ZIP](https://github.com/UltraHumanX/CryptoFiner/releases/download/v0.8.2/CryptoFiner-0.8.2-macOS-arm64.zip) |
 
-Blender 5.3 or newer is required. Intel Macs are unsupported. Photoshop integration on macOS remains untested.
+Blender 5.3 or newer is required. Intel Macs are unsupported.
+
+**macOS 0.8.5 update.** If you installed the original Mac ZIP, reinstall the updated ZIP using **Install from Disk** and restart Blender. **Send to Photoshop** now works with Photoshop 2027. After reopening a scene, render once with **F12** to recreate the image and masks.
 
 [All releases](https://github.com/UltraHumanX/CryptoFiner/releases) contain the previous installation ZIPs.
 
@@ -27,7 +29,7 @@ Blender 5.3 or newer is required. Intel Macs are unsupported. Photoshop integrat
 | Release | Asset | SHA-256 |
 | --- | --- | --- |
 | v0.8.5 | CryptoFiner-0.8.5-Windows-x64.zip | `68697ca6c1ab25ea4128cd9b47df522318cf47ae4f6b2b0751a247999f0ddab3` |
-| v0.8.5 | CryptoFiner-0.8.5-macOS-arm64.zip | `4decf2263f5d74610c128526dfaf68054613e55b13fe8b5e56a5c6b0e6f81dbc` |
+| v0.8.5 | CryptoFiner-0.8.5-macOS-arm64.zip | `8545bdd2ad5c21ac475827f3ddbc22e131e8e094e90933a5f70edfa320b470bf` |
 | v0.8.4 | CryptoFiner-0.8.4-Windows-x64.zip | `a005747d1f4a7923c52b41241bf0021ce785125d7e2582a3225e692466ee4c6b` |
 | v0.8.4 | CryptoFiner-0.8.4-macOS-arm64.zip | `2e499cdd2d240db2e8f6830f82631e27825c7af5c77d4cb620b31721c8e6ca46` |
 | v0.8.3 | CryptoFiner-0.8.3-macOS-arm64.zip | `26fa06d90ed5fdfe415d0c57021ed8d97ce82c0b852bae1751da9b1241f665cc` |
@@ -59,7 +61,7 @@ Blender 5.3 or newer is required. Intel Macs are unsupported. Photoshop integrat
 
 </details>
 
-For the stable 0.8.5 source, see [v0.8.5](https://github.com/UltraHumanX/CryptoFiner/tree/v0.8.5).
+[Windows source](https://github.com/UltraHumanX/CryptoFiner/tree/93eeb0292de9c8b039d834f50e130e06e87f3172) · [macOS source](https://github.com/UltraHumanX/CryptoFiner/tree/7534a681d1f79d699c7b134581fd372fdd8a9999)
 
 ## Quick start
 
